@@ -1,31 +1,35 @@
-From 0aa4443ebe40a63923966c0793eabc24cf33e5e6 Mon Sep 17 00:00:00 2001
+From 3d8516a2b752b96a0fb4b8af4d376aa475069c7a Mon Sep 17 00:00:00 2001
 From: overlay-build <overlay-build@users.noreply.github.com>
-Date: Mon, 21 Dec 2026 09:57:26 -0600
-Subject: [PATCH] feat: trust an optional extra CA file for outbound TLS
+Date: Mon, 21 Dec 2026 10:10:20 -0600
+Subject: [PATCH] feat(tls): trust an optional extra CA file for outbound TLS
 
-If /userdata/jetkvm/extra-ca.pem exists, its certificates are added to the
-compiled-in root pool used by http.DefaultTransport and the fallback roots.
-A missing or unusable file changes nothing.
+Devices that talk to a cloud or OIDC provider behind a private CA fail the
+TLS handshake, because only the compiled-in public roots are trusted.
+
+If /userdata/jetkvm/extra-ca.pem exists, its certificates are added to a copy
+of the compiled-in roots, which http.DefaultTransport and the fallback roots
+then use. A missing or unusable file changes nothing.
 ---
- extra_ca.go      |  84 ++++++++++++++++++++++
- extra_ca_test.go | 176 +++++++++++++++++++++++++++++++++++++++++++++++
+ extra_ca.go      |  73 +++++++++++++++++++
+ extra_ca_test.go | 183 +++++++++++++++++++++++++++++++++++++++++++++++
  main.go          |   7 +-
- 3 files changed, 266 insertions(+), 1 deletion(-)
+ 3 files changed, 262 insertions(+), 1 deletion(-)
  create mode 100644 extra_ca.go
  create mode 100644 extra_ca_test.go
 
 diff --git a/extra_ca.go b/extra_ca.go
 new file mode 100644
-index 00000000..050d0444
+index 00000000..55aaa45c
 --- /dev/null
 +++ b/extra_ca.go
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,73 @@
 +package kvm
 +
 +import (
 +	"crypto/tls"
 +	"crypto/x509"
 +	"encoding/pem"
++	"io"
 +	"net/http"
 +	"os"
 +
@@ -49,12 +53,11 @@ index 00000000..050d0444
 +		return base, 0
 +	}
 +	defer f.Close()
-+	data := make([]byte, extraCAMaxBytes+1)
-+	n, _ := readFull(f, data)
-+	if n == 0 || n > extraCAMaxBytes {
++	// Read one byte more than the limit to tell a too large file from one that fits.
++	data, err := io.ReadAll(io.LimitReader(f, extraCAMaxBytes+1))
++	if err != nil || len(data) == 0 || len(data) > extraCAMaxBytes {
 +		return base, 0
 +	}
-+	data = data[:n]
 +
 +	var certs []*x509.Certificate
 +	for {
@@ -73,23 +76,12 @@ index 00000000..050d0444
 +	if len(certs) == 0 {
 +		return base, 0
 +	}
++	// Clone: ServerCertPool is shared (MQTT uses it too), so it must not be modified.
 +	pool := base.Clone()
 +	for _, cert := range certs {
 +		pool.AddCert(cert)
 +	}
 +	return pool, len(certs)
-+}
-+
-+func readFull(f *os.File, buf []byte) (int, error) {
-+	total := 0
-+	for total < len(buf) {
-+		n, err := f.Read(buf[total:])
-+		total += n
-+		if err != nil {
-+			return total, err
-+		}
-+	}
-+	return total, nil
 +}
 +
 +// useRootPoolForDefaultTransport makes http.DefaultTransport verify servers
@@ -106,10 +98,10 @@ index 00000000..050d0444
 +}
 diff --git a/extra_ca_test.go b/extra_ca_test.go
 new file mode 100644
-index 00000000..7be29b74
+index 00000000..c1a2da05
 --- /dev/null
 +++ b/extra_ca_test.go
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,183 @@
 +package kvm
 +
 +import (
@@ -128,6 +120,8 @@ index 00000000..7be29b74
 +	"path/filepath"
 +	"testing"
 +	"time"
++
++	"github.com/gwatts/rootcerts"
 +)
 +
 +type testCA struct {
@@ -223,8 +217,13 @@ index 00000000..7be29b74
 +	if n != 3 {
 +		t.Fatalf("got %d, want 3", n)
 +	}
-+	if len(pool.Subjects()) <= 3 { //nolint:staticcheck
-+		t.Fatal("combined pool lost the compiled-in roots")
++	// The combined pool is exactly the compiled-in roots plus the three certificates.
++	want := rootcerts.ServerCertPool().Clone()
++	want.AddCert(a.cert)
++	want.AddCert(b.cert)
++	want.AddCert(c.cert)
++	if !pool.Equal(want) {
++		t.Fatal("combined pool is not the compiled-in roots plus the extra certificates")
 +	}
 +	// The shared compiled-in pool is not changed by loading the file.
 +	other := newTestCA(t, "other")
