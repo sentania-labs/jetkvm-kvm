@@ -1,9 +1,10 @@
 # Self-hosted build of the JetKVM app
 
 This fork builds the JetKVM device app from upstream `dev` plus the upstream
-pull requests named in `overlay-prs.txt`, until upstream ships them. It holds
-no code of its own: the only additions are `overlay-prs.txt`, `SELFHOST.md`
-and `.github/workflows/overlay.yml`, so syncing `selfhost` with upstream never
+pull requests named in `overlay-prs.txt`, until upstream ships them. Its only
+code of its own is the patch files in `overlay-patches/` (see below). The
+additions are `overlay-prs.txt`, `overlay-patches/`, `SELFHOST.md` and
+`.github/workflows/overlay.yml`, so syncing `selfhost` with upstream never
 conflicts.
 
 ## What is built
@@ -20,6 +21,24 @@ A merge conflict, a PR that vanished or already merged upstream, or a failed
 build fails the run and publishes nothing. If upstream `dev` and every PR head
 are unchanged since the last release, nothing is published. On pull requests
 the workflow builds without publishing.
+
+## Own patches
+
+`overlay-patches/*.patch` are `git format-patch` files, applied with `git am`
+in file name order after the PRs are merged. A patch that does not apply fails
+the run and publishes nothing. Their SHA-256s are part of the inputs hash and
+are listed in the release notes.
+
+Today there is one: `0001` lets the app trust an optional extra CA file,
+`/userdata/jetkvm/extra-ca.pem` (PEM, one or more certificates). Its
+certificates are added to the compiled-in public roots for the cloud, OIDC,
+OTA and other `http.DefaultTransport` clients and for NetBird and other users
+of Go's fallback roots. A missing or unusable file changes nothing. MQTT uses
+its own pool and does not see it. Without the file the app behaves as upstream.
+
+To drop a patch, delete its file (or all of them to remove the fork's only
+code). To add or refresh one, commit it on top of upstream `dev` plus the
+listed PRs and run `git format-patch -1`.
 
 ## Version
 

@@ -1,0 +1,313 @@
+From 0aa4443ebe40a63923966c0793eabc24cf33e5e6 Mon Sep 17 00:00:00 2001
+From: overlay-build <overlay-build@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:57:26 -0600
+Subject: [PATCH] feat: trust an optional extra CA file for outbound TLS
+
+If /userdata/jetkvm/extra-ca.pem exists, its certificates are added to the
+compiled-in root pool used by http.DefaultTransport and the fallback roots.
+A missing or unusable file changes nothing.
+---
+ extra_ca.go      |  84 ++++++++++++++++++++++
+ extra_ca_test.go | 176 +++++++++++++++++++++++++++++++++++++++++++++++
+ main.go          |   7 +-
+ 3 files changed, 266 insertions(+), 1 deletion(-)
+ create mode 100644 extra_ca.go
+ create mode 100644 extra_ca_test.go
+
+diff --git a/extra_ca.go b/extra_ca.go
+new file mode 100644
+index 00000000..050d0444
+--- /dev/null
++++ b/extra_ca.go
+@@ -0,0 +1,84 @@
++package kvm
++
++import (
++	"crypto/tls"
++	"crypto/x509"
++	"encoding/pem"
++	"net/http"
++	"os"
++
++	"github.com/gwatts/rootcerts"
++)
++
++// extraCAPath is an optional PEM file with additional root certificates that
++// outbound TLS (cloud, OIDC, OTA, ...) trusts next to the compiled-in roots.
++var extraCAPath = "/userdata/jetkvm/extra-ca.pem"
++
++const extraCAMaxBytes = 1 << 20
++
++// rootPoolWithExtraCA returns the compiled-in root pool plus the certificates
++// in the PEM file at path, and how many were added. A missing, unreadable,
++// oversized, empty or unparsable file adds nothing; individual entries that do
++// not parse are skipped. The shared compiled-in pool is never modified.
++func rootPoolWithExtraCA(path string) (*x509.CertPool, int) {
++	base := rootcerts.ServerCertPool()
++	f, err := os.Open(path)
++	if err != nil {
++		return base, 0
++	}
++	defer f.Close()
++	data := make([]byte, extraCAMaxBytes+1)
++	n, _ := readFull(f, data)
++	if n == 0 || n > extraCAMaxBytes {
++		return base, 0
++	}
++	data = data[:n]
++
++	var certs []*x509.Certificate
++	for {
++		var block *pem.Block
++		block, data = pem.Decode(data)
++		if block == nil {
++			break
++		}
++		if block.Type != "CERTIFICATE" {
++			continue
++		}
++		if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
++			certs = append(certs, cert)
++		}
++	}
++	if len(certs) == 0 {
++		return base, 0
++	}
++	pool := base.Clone()
++	for _, cert := range certs {
++		pool.AddCert(cert)
++	}
++	return pool, len(certs)
++}
++
++func readFull(f *os.File, buf []byte) (int, error) {
++	total := 0
++	for total < len(buf) {
++		n, err := f.Read(buf[total:])
++		total += n
++		if err != nil {
++			return total, err
++		}
++	}
++	return total, nil
++}
++
++// useRootPoolForDefaultTransport makes http.DefaultTransport verify servers
++// against pool.
++func useRootPoolForDefaultTransport(pool *x509.CertPool) {
++	t, ok := http.DefaultTransport.(*http.Transport)
++	if !ok {
++		return
++	}
++	if t.TLSClientConfig == nil {
++		t.TLSClientConfig = &tls.Config{}
++	}
++	t.TLSClientConfig.RootCAs = pool
++}
+diff --git a/extra_ca_test.go b/extra_ca_test.go
+new file mode 100644
+index 00000000..7be29b74
+--- /dev/null
++++ b/extra_ca_test.go
+@@ -0,0 +1,176 @@
++package kvm
++
++import (
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/pem"
++	"math/big"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++type testCA struct {
++	cert *x509.Certificate
++	key  *ecdsa.PrivateKey
++	pem  []byte
++}
++
++func newTestCA(t *testing.T, name string) *testCA {
++	t.Helper()
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	tmpl := &x509.Certificate{
++		SerialNumber:          big.NewInt(time.Now().UnixNano()),
++		Subject:               pkix.Name{CommonName: name},
++		NotBefore:             time.Now().Add(-time.Hour),
++		NotAfter:              time.Now().Add(time.Hour),
++		IsCA:                  true,
++		BasicConstraintsValid: true,
++		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
++	}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cert, err := x509.ParseCertificate(der)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return &testCA{cert, key, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
++}
++
++func (ca *testCA) serverCert(t *testing.T) tls.Certificate {
++	t.Helper()
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	tmpl := &x509.Certificate{
++		SerialNumber: big.NewInt(time.Now().UnixNano()),
++		Subject:      pkix.Name{CommonName: "localhost"},
++		DNSNames:     []string{"localhost"},
++		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
++		NotBefore:    time.Now().Add(-time.Hour),
++		NotAfter:     time.Now().Add(time.Hour),
++		KeyUsage:     x509.KeyUsageDigitalSignature,
++		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++	}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
++}
++
++func writeFile(t *testing.T, data []byte) string {
++	t.Helper()
++	p := filepath.Join(t.TempDir(), "extra-ca.pem")
++	if err := os.WriteFile(p, data, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	return p
++}
++
++func TestRootPoolWithExtraCAFileProblemsChangeNothing(t *testing.T) {
++	cases := map[string]string{
++		"absent":    filepath.Join(t.TempDir(), "nope.pem"),
++		"empty":     writeFile(t, nil),
++		"garbage":   writeFile(t, []byte("not a certificate\n")),
++		"bad pem":   writeFile(t, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("junk")})),
++		"directory": t.TempDir(),
++	}
++	for name, path := range cases {
++		t.Run(name, func(t *testing.T) {
++			pool, n := rootPoolWithExtraCA(path)
++			if n != 0 || pool == nil {
++				t.Fatalf("got %d extra certs, pool %v", n, pool)
++			}
++		})
++	}
++}
++
++func TestRootPoolWithExtraCACountsAndKeepsBasePool(t *testing.T) {
++	a, b, c := newTestCA(t, "a"), newTestCA(t, "b"), newTestCA(t, "c")
++	path := writeFile(t, append(append(append([]byte("# comment\n"), a.pem...), b.pem...), c.pem...))
++	_, one := rootPoolWithExtraCA(writeFile(t, a.pem))
++	if one != 1 {
++		t.Fatalf("one cert: got %d", one)
++	}
++	pool, n := rootPoolWithExtraCA(path)
++	if n != 3 {
++		t.Fatalf("got %d, want 3", n)
++	}
++	if len(pool.Subjects()) <= 3 { //nolint:staticcheck
++		t.Fatal("combined pool lost the compiled-in roots")
++	}
++	// The shared compiled-in pool is not changed by loading the file.
++	other := newTestCA(t, "other")
++	if _, err := other.cert.Verify(x509.VerifyOptions{Roots: rootPoolWithoutExtra()}); err == nil {
++		t.Fatal("unrelated CA verifies against the base pool")
++	}
++}
++
++func rootPoolWithoutExtra() *x509.CertPool {
++	pool, _ := rootPoolWithExtraCA(filepath.Join(os.TempDir(), "extra-ca-does-not-exist.pem"))
++	return pool
++}
++
++func TestExtraCAIsTrustedOnlyWithTheFile(t *testing.T) {
++	ca := newTestCA(t, "test ca")
++	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(http.StatusNoContent)
++	}))
++	srv.TLS = &tls.Config{Certificates: []tls.Certificate{ca.serverCert(t)}}
++	srv.StartTLS()
++	defer srv.Close()
++
++	get := func(pool *x509.CertPool) error {
++		client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
++		resp, err := client.Get(srv.URL)
++		if err == nil {
++			resp.Body.Close()
++		}
++		return err
++	}
++
++	without, n := rootPoolWithExtraCA(filepath.Join(t.TempDir(), "missing.pem"))
++	if n != 0 {
++		t.Fatalf("got %d", n)
++	}
++	if err := get(without); err == nil {
++		t.Fatal("server signed by the test CA is trusted without the file")
++	}
++	with, n := rootPoolWithExtraCA(writeFile(t, ca.pem))
++	if n != 1 {
++		t.Fatalf("got %d, want 1", n)
++	}
++	if err := get(with); err != nil {
++		t.Fatalf("server signed by the test CA is not trusted with the file: %v", err)
++	}
++}
++
++func TestUseRootPoolForDefaultTransport(t *testing.T) {
++	tr, ok := http.DefaultTransport.(*http.Transport)
++	if !ok {
++		t.Skip("default transport is not an *http.Transport")
++	}
++	saved := tr.TLSClientConfig
++	defer func() { tr.TLSClientConfig = saved }()
++	tr.TLSClientConfig = nil
++	pool := x509.NewCertPool()
++	useRootPoolForDefaultTransport(pool)
++	if tr.TLSClientConfig == nil || tr.TLSClientConfig.RootCAs != pool {
++		t.Fatal("default transport does not use the pool")
++	}
++}
+diff --git a/main.go b/main.go
+index 83bd6184..1adbb4c8 100644
+--- a/main.go
++++ b/main.go
+@@ -83,7 +83,8 @@ func Main() {
+ 
+ 	// NetBird uses the system pool for gRPC and relay connections. On devices
+ 	// without an OS certificate bundle, use the same roots as the HTTP client.
+-	x509.SetFallbackRoots(rootcerts.ServerCertPool())
++	rootPool, extraCAs := rootPoolWithExtraCA(extraCAPath)
++	x509.SetFallbackRoots(rootPool)
+ 	err = rootcerts.UpdateDefaultTransport()
+ 	if err != nil {
+ 		logger.Warn().Err(err).Msg("failed to load Root CA certificates")
+@@ -91,6 +92,10 @@ func Main() {
+ 	logger.Info().
+ 		Int("ca_certs_loaded", len(rootcerts.Certs())).
+ 		Msg("loaded Root CA certificates")
++	if extraCAs > 0 {
++		useRootPoolForDefaultTransport(rootPool)
++		logger.Info().Int("extra_ca_certs_loaded", extraCAs).Str("path", extraCAPath).Msg("loaded extra CA certificates")
++	}
+ 
+ 	initOta()
+ 

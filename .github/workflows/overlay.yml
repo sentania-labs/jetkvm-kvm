@@ -66,6 +66,14 @@ jobs:
           done <<<"$list"
           set +f
 
+          # The fork's own patches, read before the checkout moves away from selfhost
+          patch_dir="$RUNNER_TEMP/overlay-patches"
+          rm -rf "$patch_dir"
+          mkdir -p "$patch_dir"
+          if compgen -G 'overlay-patches/*.patch' >/dev/null; then
+            cp overlay-patches/*.patch "$patch_dir"/
+          fi
+
           git fetch --quiet "$UPSTREAM_URL" refs/heads/dev
           dev_sha=$(git rev-parse FETCH_HEAD)
           git checkout --quiet --detach "$dev_sha"
@@ -118,6 +126,19 @@ jobs:
             fi
             key="$key pr$pr=$fetched"
             summary="$summary"$'\n'"- PR $pr: \`$fetched\`"
+          done
+
+          # Apply the fork's patches on top, in file name order. One that does not apply fails the run.
+          for patch in "$patch_dir"/*.patch; do
+            [ -e "$patch" ] || continue
+            psha=$(sha256sum "$patch" | cut -d' ' -f1)
+            if ! git am --quiet "$patch"; then
+              git am --abort || true
+              echo "::error::patch $(basename "$patch") does not apply on top of dev and the listed PRs. Update or drop it in overlay-patches/."
+              exit 1
+            fi
+            key="$key patch:$(basename "$patch")=$psha"
+            summary="$summary"$'\n'"- patch $(basename "$patch"): \`$psha\`"
           done
 
           inputs=$(printf '%s' "$key" | sha256sum | cut -d' ' -f1)
