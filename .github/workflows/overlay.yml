@@ -1,0 +1,194 @@
+name: overlay
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Publish even if the inputs match the last published build
+        type: boolean
+        default: false
+  pull_request:
+    branches: [selfhost]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: overlay-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/jetkvm/kvm.git
+  UPSTREAM_REPO: jetkvm/kvm
+
+jobs:
+  build:
+    name: Merge and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      skip: ${{ steps.merge.outputs.skip }}
+      version: ${{ steps.merge.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Merge upstream dev and the listed PRs
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          cp overlay-prs.txt "$RUNNER_TEMP/overlay-prs.txt"
+
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --quiet upstream dev
+          dev_sha=$(git rev-parse upstream/dev)
+          git checkout --quiet --detach "$dev_sha"
+          git config user.name "overlay-build"
+          git config user.email "overlay-build@users.noreply.github.com"
+
+          key="dev=$dev_sha"
+          summary="- upstream dev: \`$dev_sha\`"
+          while read -r pr; do
+            if ! info=$(gh api "repos/$UPSTREAM_REPO/pulls/$pr" --jq '[.state, .merged, .head.sha] | @tsv'); then
+              echo "::error::PR $pr cannot be read from $UPSTREAM_REPO (vanished?). Fix or drop it from overlay-prs.txt."
+              exit 1
+            fi
+            read -r state merged _ <<<"$info"
+            if [ "$merged" = "true" ]; then
+              echo "::error::PR $pr is already merged upstream. Drop it from overlay-prs.txt."
+              exit 1
+            fi
+            if [ "$state" != "open" ]; then
+              echo "::error::PR $pr is closed without being merged. Drop it from overlay-prs.txt."
+              exit 1
+            fi
+            git fetch --quiet upstream "pull/$pr/head"
+            fetched=$(git rev-parse FETCH_HEAD)
+            if ! git merge --no-ff --no-edit -m "Merge upstream PR $pr" "$fetched"; then
+              echo "::error::PR $pr does not merge cleanly onto the tree so far."
+              exit 1
+            fi
+            key="$key pr$pr=$fetched"
+            summary="$summary"$'\n'"- PR $pr: \`$fetched\`"
+          done < <(sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$RUNNER_TEMP/overlay-prs.txt")
+
+          inputs=$(printf '%s' "$key" | sha256sum | cut -d' ' -f1)
+          base=$(sed -n 's/^VERSION := \([0-9][0-9.]*\)$/\1/p' Makefile)
+          [ -n "$base" ] || { echo "::error::no VERSION in Makefile"; exit 1; }
+          version="${base}-dev$(date -u +%Y%m%d%H%M)"
+
+          skip=false
+          if [ "${{ github.event_name }}" != "pull_request" ] && [ "$FORCE" != "true" ]; then
+            last=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .body 2>/dev/null || true)
+            if grep -qx "inputs: $inputs" <<<"$last"; then
+              skip=true
+              echo "Inputs match the last published build; nothing to do."
+            fi
+          fi
+          {
+            echo "skip=$skip"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "## Overlay inputs"
+            echo "$summary"
+            echo "- version: \`$version\`"
+            echo "- skip: $skip"
+          } >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "Built from upstream dev plus open upstream PRs:"
+            echo
+            echo "$summary"
+            echo
+            echo "inputs: $inputs"
+          } > "$RUNNER_TEMP/release-notes.md"
+
+      - name: Prepare Docker build context
+        if: steps.merge.outputs.skip != 'true'
+        run: ./scripts/ci_helper.sh prepare
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        if: steps.merge.outputs.skip != 'true'
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        if: steps.merge.outputs.skip != 'true'
+        with:
+          context: ${{ env.DOCKER_BUILD_CONTEXT_DIR }}
+          file: ${{ env.DOCKER_BUILD_CONTEXT_DIR }}/Dockerfile.build
+          tags: ${{ env.DOCKER_BUILD_TAG }}
+          push: false
+          load: true
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: steps.merge.outputs.skip != 'true'
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: "**/package-lock.json"
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        if: steps.merge.outputs.skip != 'true'
+        with:
+          go-version: "1.26.10"
+
+      - name: Build the device UI
+        if: steps.merge.outputs.skip != 'true'
+        run: make frontend
+      - name: Build the app (release build, as dev_deploy.sh -i)
+        if: steps.merge.outputs.skip != 'true'
+        run: ./scripts/ci_helper.sh make build_release VERSION="${{ steps.merge.outputs.version }}"
+      - name: Build the cloud UI for this version
+        if: steps.merge.outputs.skip != 'true'
+        run: ./scripts/build_cloud_ui.sh -v "${{ steps.merge.outputs.version }}" -o out
+
+      - name: Collect release files
+        if: steps.merge.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          cp bin/jetkvm_app out/jetkvm_app
+          cp "$RUNNER_TEMP/release-notes.md" out/release-notes.md
+          cd out
+          sha256sum jetkvm_app > jetkvm_app.sha256
+          ls -l
+          cat ./*.sha256
+          {
+            echo "## Checksums"
+            echo '```'
+            cat ./*.sha256
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.merge.outputs.skip != 'true'
+        with:
+          name: overlay-${{ steps.merge.outputs.version }}
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build
+    if: github.event_name != 'pull_request' && needs.build.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: overlay-${{ needs.build.outputs.version }}
+          path: out
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd out
+          gh release create "release/$VERSION" \
+            jetkvm_app jetkvm_app.sha256 \
+            "jetkvm-cloud-ui-$VERSION.tar.gz" "jetkvm-cloud-ui-$VERSION.tar.gz.sha256" \
+            -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$VERSION" --notes-file release-notes.md --latest

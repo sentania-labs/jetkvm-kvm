@@ -1,0 +1,8 @@
+# Upstream jetkvm/kvm pull requests merged on top of upstream `dev`, in order.
+# One PR number per line; text after # is a comment. This is the only list.
+#
+# To drop a PR (it merged upstream, or you no longer want it): delete its line.
+# The build fails with a message when a listed PR is already merged or closed.
+#
+# 1944: cloud login tokens are checked against the cloud's own OIDC issuer
+1944
