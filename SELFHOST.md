@@ -30,11 +30,18 @@ the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
 Today there is one: `0001` lets the app trust an optional extra CA file,
-`/userdata/jetkvm/extra-ca.pem` (PEM, one or more certificates). Its
-certificates are added to the compiled-in public roots for the cloud, OIDC,
-OTA and other `http.DefaultTransport` clients and for NetBird and other users
-of Go's fallback roots. A missing or unusable file changes nothing. MQTT uses
-its own pool and does not see it. Without the file the app behaves as upstream.
+`/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
+trusted for all outbound TLS from the device, next to the compiled-in public
+roots: everything that uses the default HTTP transport (cloud, OIDC, OTA,
+downloads, the Tailscale control connection) and the fallback roots (NetBird).
+The one exception is MQTT, which stays on the compiled-in roots (known limit).
+Without the file the app behaves as upstream.
+
+The file decides which CAs the device trusts, so keep it and `/userdata/jetkvm`
+owned by root and not writable by group or others (mode 0600 or 0644). Only a
+regular file of at most 1 MiB is read: a symlink, FIFO or directory is
+ignored. Certificates that are not CAs, duplicates and ones already compiled
+in are skipped; the startup log says how many were added and skipped.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev` plus the
