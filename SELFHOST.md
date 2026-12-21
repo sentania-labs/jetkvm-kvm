@@ -10,7 +10,7 @@ conflicts.
 
 The workflow (daily and on manual dispatch) fetches upstream `dev`, merges
 each listed PR head in order, and builds what `./dev_deploy.sh -i` installs
-(`make build_release`). A release `release/<version>` is published with:
+(`make build_release`). A prerelease `release/<version>` is published with:
 
 - `jetkvm_app` and `jetkvm_app.sha256`
 - `jetkvm-cloud-ui-<version>.tar.gz` and its `.sha256`: the cloud UI for that
@@ -49,3 +49,15 @@ three files above and use official releases.
 - GitHub disables scheduled workflows after 60 days without repository
   activity. If builds stop appearing, re-enable the workflow in the Actions
   tab (or start it once by hand).
+- The tag `release/<version>` marks the workflow commit on `selfhost`, not
+  the merged source, which is never pushed; GitHub's source archive for the
+  release is therefore not what was built. The release notes list the exact
+  upstream `dev` SHA, each PR head SHA and the merged tree SHA.
+- The release is a prerelease so it is never "latest". To find the newest
+  build, list releases and take the first (the cloud image needs only the
+  direct download URL of a known version).
+- Before upload the workflow checks the outputs (`jetkvm_app` is a non-empty
+  32-bit ARM ELF containing the version string, the UI tarball has
+  `index.html`, checksums match). Upstream's build recipes themselves are not
+  patched, so a failure they swallow (for example a gzip error that `find -exec`
+  hides) is caught only when it shows up in those checks.
