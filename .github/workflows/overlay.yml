@@ -1,0 +1,290 @@
+name: overlay
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Publish even if the inputs match the last published build
+        type: boolean
+        default: false
+  pull_request:
+    branches: [selfhost]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('overlay-{0}', github.ref) || 'overlay-publish' }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/jetkvm/kvm.git
+  UPSTREAM_REPO: jetkvm/kvm
+
+jobs:
+  build:
+    name: Merge and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      skip: ${{ steps.merge.outputs.skip }}
+      version: ${{ steps.merge.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Merge upstream dev and the listed PRs
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          # Parse the list first, as its own checked step: a read or parse
+          # failure must stop the run, an empty list is fine.
+          [ -f overlay-prs.txt ] || { echo "::error::overlay-prs.txt is missing"; exit 1; }
+          list=$(sed -e 's/#.*//' overlay-prs.txt)
+          prs=()
+          set -f
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            [ -n "$line" ] || continue
+            if ! [[ "$line" =~ ^[1-9][0-9]{0,6}$ ]]; then
+              echo "::error::overlay-prs.txt: '$line' is not a single PR number"
+              exit 1
+            fi
+            for seen in "${prs[@]:-}"; do
+              [ "$seen" != "$line" ] || { echo "::error::overlay-prs.txt lists $line twice"; exit 1; }
+            done
+            prs+=("$line")
+          done <<<"$list"
+          set +f
+
+          # The fork's own patches, read before the checkout moves away from selfhost
+          patch_dir="$RUNNER_TEMP/overlay-patches"
+          rm -rf "$patch_dir"
+          mkdir -p "$patch_dir"
+          if compgen -G 'overlay-patches/*.patch' >/dev/null; then
+            cp overlay-patches/*.patch "$patch_dir"/
+          fi
+
+          git fetch --quiet "$UPSTREAM_URL" refs/heads/dev
+          dev_sha=$(git rev-parse FETCH_HEAD)
+          git checkout --quiet --detach "$dev_sha"
+          git config user.name "overlay-build"
+          git config user.email "overlay-build@users.noreply.github.com"
+
+          key="dev=$dev_sha"
+          summary="- upstream dev: \`$dev_sha\`"
+          for pr in "${prs[@]:-}"; do
+            [ -n "$pr" ] || continue
+            if ! info=$(gh api "repos/$UPSTREAM_REPO/pulls/$pr" --jq '[.state, (.merged | tostring), .head.sha, .base.ref] | @tsv'); then
+              echo "::error::PR $pr cannot be read from $UPSTREAM_REPO (vanished?). Fix or drop it from overlay-prs.txt."
+              exit 1
+            fi
+            read -r state merged api_head base_ref <<<"$info"
+            if [ "$merged" != "false" ] && [ "$merged" != "true" ] || ! [[ "$api_head" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::PR $pr: incomplete API answer: $info"
+              exit 1
+            fi
+            if [ "$base_ref" != "dev" ]; then
+              echo "::error::PR $pr targets '$base_ref', not dev."
+              exit 1
+            fi
+            if [ "$merged" = "true" ]; then
+              echo "::error::PR $pr is already merged upstream. Drop it from overlay-prs.txt."
+              exit 1
+            fi
+            if [ "$state" != "open" ]; then
+              echo "::error::PR $pr is closed without being merged. Drop it from overlay-prs.txt."
+              exit 1
+            fi
+            git fetch --quiet "$UPSTREAM_URL" "refs/pull/$pr/head"
+            fetched=$(git rev-parse FETCH_HEAD)
+            if [ "$fetched" != "$api_head" ]; then
+              echo "::error::PR $pr changed while it was read (API $api_head, fetched $fetched). Run again."
+              exit 1
+            fi
+            rc=0
+            git merge-base --is-ancestor "$fetched" "$dev_sha" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "::error::PR $pr is already contained in upstream dev. Drop it from overlay-prs.txt."
+              exit 1
+            elif [ "$rc" -ne 1 ]; then
+              echo "::error::git failed while checking PR $pr (status $rc)"
+              exit 1
+            fi
+            if ! git merge --no-ff --no-edit -m "Merge upstream PR $pr" "$fetched"; then
+              echo "::error::PR $pr does not merge cleanly onto the tree so far."
+              exit 1
+            fi
+            key="$key pr$pr=$fetched"
+            summary="$summary"$'\n'"- PR $pr: \`$fetched\`"
+          done
+
+          # Apply the fork's patches on top, in file name order. One that does not apply fails the run.
+          for patch in "$patch_dir"/*.patch; do
+            [ -e "$patch" ] || continue
+            psha=$(sha256sum "$patch" | cut -d' ' -f1)
+            if ! git am --quiet "$patch"; then
+              git am --abort || true
+              echo "::error::patch $(basename "$patch") does not apply on top of dev and the listed PRs. Update or drop it in overlay-patches/."
+              exit 1
+            fi
+            key="$key patch:$(basename "$patch")=$psha"
+            summary="$summary"$'\n'"- patch $(basename "$patch"): \`$psha\`"
+          done
+
+          inputs=$(printf '%s' "$key" | sha256sum | cut -d' ' -f1)
+          [ "$(grep -c '^VERSION := ' Makefile)" -eq 1 ] || { echo "::error::Makefile must have exactly one VERSION line"; exit 1; }
+          base=$(sed -n 's/^VERSION := //p' Makefile)
+          [[ "$base" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "::error::bad Makefile VERSION '$base'"; exit 1; }
+          version="${base}-dev$(date -u +%Y%m%d%H%M)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dev[0-9]{12}$ ]] || { echo "::error::bad version '$version'"; exit 1; }
+          tree=$(git rev-parse 'HEAD^{tree}')
+
+          skip=false
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            # Newest overlay release: a successful, well-formed list answer is required.
+            rels=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50")
+            jq -e 'type == "array"' <<<"$rels" >/dev/null || { echo "::error::unexpected releases answer"; exit 1; }
+            last=$(jq -r '[.[] | select((.draft | not) and (.tag_name | test("^release/[0-9]+\\.[0-9]+\\.[0-9]+-dev[0-9]{12}$")))] | (.[0].body // "")' <<<"$rels")
+            if [ "$FORCE" != "true" ] && grep -qx "inputs: $inputs" <<<"$last"; then
+              skip=true
+              echo "Inputs match the last published build; nothing to do."
+            fi
+            if [ "$skip" = false ] && jq -e --arg t "release/$version" 'any(.[]; .tag_name == $t)' <<<"$rels" >/dev/null; then
+              echo "::error::release/$version already exists; run again in a minute."
+              exit 1
+            fi
+          fi
+          {
+            echo "skip=$skip"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "## Overlay inputs"
+            echo "$summary"
+            echo "- merged tree: \`$tree\`"
+            echo "- version: \`$version\`"
+            echo "- skip: $skip"
+          } >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "Built from upstream dev plus open upstream PRs:"
+            echo
+            echo "$summary"
+            echo "- merged tree: \`$tree\`"
+            echo
+            echo "The tag release/$version marks the workflow commit on selfhost, not the merged"
+            echo "source (the merge is never pushed). The inputs above are the exact source."
+            echo
+            echo "inputs: $inputs"
+          } > "$RUNNER_TEMP/release-notes.md"
+
+      - name: Prepare Docker build context
+        if: steps.merge.outputs.skip != 'true'
+        run: ./scripts/ci_helper.sh prepare
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        if: steps.merge.outputs.skip != 'true'
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        if: steps.merge.outputs.skip != 'true'
+        with:
+          context: ${{ env.DOCKER_BUILD_CONTEXT_DIR }}
+          file: ${{ env.DOCKER_BUILD_CONTEXT_DIR }}/Dockerfile.build
+          tags: ${{ env.DOCKER_BUILD_TAG }}
+          push: false
+          load: true
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: steps.merge.outputs.skip != 'true'
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: "**/package-lock.json"
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        if: steps.merge.outputs.skip != 'true'
+        with:
+          go-version: "1.26.10"
+
+      - name: Build the device UI
+        if: steps.merge.outputs.skip != 'true'
+        run: make frontend
+      - name: Build the app (release build, as dev_deploy.sh -i)
+        if: steps.merge.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.merge.outputs.version }}
+        run: ./scripts/ci_helper.sh make build_release VERSION="$VERSION"
+      - name: Build the cloud UI for this version
+        if: steps.merge.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.merge.outputs.version }}
+        run: ./scripts/build_cloud_ui.sh -v "$VERSION" -o out
+
+      - name: Collect release files
+        if: steps.merge.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.merge.outputs.version }}
+        run: |
+          set -euo pipefail
+          # The upstream recipes are not patched; check what they produced.
+          [ -f bin/jetkvm_app ] && [ -s bin/jetkvm_app ] || { echo "::error::jetkvm_app missing or empty"; exit 1; }
+          file bin/jetkvm_app | grep -q 'ELF 32-bit LSB.*ARM' || { echo "::error::jetkvm_app is not a 32-bit ARM ELF"; exit 1; }
+          grep -aqF -- "$VERSION" bin/jetkvm_app || { echo "::error::jetkvm_app does not contain $VERSION"; exit 1; }
+          tar -tzf "out/jetkvm-cloud-ui-$VERSION.tar.gz" | grep -qx 'index.html' || { echo "::error::UI tarball has no index.html"; exit 1; }
+          cp bin/jetkvm_app out/jetkvm_app
+          cp "$RUNNER_TEMP/release-notes.md" out/release-notes.md
+          cd out
+          sha256sum jetkvm_app > jetkvm_app.sha256
+          sha256sum -c jetkvm_app.sha256 "jetkvm-cloud-ui-$VERSION.tar.gz.sha256"
+          ls -l
+          cat ./*.sha256
+          {
+            echo "## Checksums"
+            echo '```'
+            cat ./*.sha256
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.merge.outputs.skip != 'true'
+        with:
+          name: overlay-${{ steps.merge.outputs.version }}
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/selfhost' && needs.build.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: overlay-${{ needs.build.outputs.version }}
+          path: out
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd out
+          for f in jetkvm_app jetkvm_app.sha256 "jetkvm-cloud-ui-$VERSION.tar.gz" "jetkvm-cloud-ui-$VERSION.tar.gz.sha256" release-notes.md; do
+            [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] || { echo "::error::$f missing or empty"; exit 1; }
+          done
+          sha256sum -c jetkvm_app.sha256 "jetkvm-cloud-ui-$VERSION.tar.gz.sha256"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/release/$VERSION" >/dev/null 2>&1; then
+            echo "::error::tag release/$VERSION already exists"; exit 1
+          fi
+          gh release create "release/$VERSION" \
+            jetkvm_app jetkvm_app.sha256 \
+            "jetkvm-cloud-ui-$VERSION.tar.gz" "jetkvm-cloud-ui-$VERSION.tar.gz.sha256" \
+            -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$VERSION" --notes-file release-notes.md --prerelease

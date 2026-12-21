@@ -1,0 +1,89 @@
+# Self-hosted build of the JetKVM app
+
+This fork builds the JetKVM device app from upstream `dev` plus the upstream
+pull requests named in `overlay-prs.txt`, until upstream ships them. Its only
+code of its own is the patch files in `overlay-patches/` (see below). The
+additions are `overlay-prs.txt`, `overlay-patches/`, `SELFHOST.md` and
+`.github/workflows/overlay.yml`, so syncing `selfhost` with upstream never
+conflicts.
+
+## What is built
+
+The workflow (daily and on manual dispatch) fetches upstream `dev`, merges
+each listed PR head in order, and builds what `./dev_deploy.sh -i` installs
+(`make build_release`). A prerelease `release/<version>` is published with:
+
+- `jetkvm_app` and `jetkvm_app.sha256`
+- `jetkvm-cloud-ui-<version>.tar.gz` and its `.sha256`: the cloud UI for that
+  version, built from the same merged tree (`scripts/build_cloud_ui.sh`)
+
+A merge conflict, a PR that vanished or already merged upstream, or a failed
+build fails the run and publishes nothing. If upstream `dev` and every PR head
+are unchanged since the last release, nothing is published. On pull requests
+the workflow builds without publishing.
+
+## Own patches
+
+`overlay-patches/*.patch` are `git format-patch` files, applied with `git am`
+in file name order after the PRs are merged. A patch that does not apply fails
+the run and publishes nothing. Their SHA-256s are part of the inputs hash and
+are listed in the release notes.
+
+Today there is one: `0001` lets the app trust an optional extra CA file,
+`/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
+trusted for all outbound TLS from the device, next to the compiled-in public
+roots: everything that uses the default HTTP transport (cloud, OIDC, OTA,
+downloads, the Tailscale control connection) and the fallback roots (NetBird).
+The one exception is MQTT, which stays on the compiled-in roots (known limit).
+Without the file the app behaves as upstream.
+
+The file decides which CAs the device trusts, so keep it and `/userdata/jetkvm`
+owned by root and not writable by group or others (mode 0600 or 0644). Only a
+regular file of at most 1 MiB is read: a symlink, FIFO or directory is
+ignored. Certificates that are not CAs, duplicates and ones already compiled
+in are skipped; the startup log says how many were added and skipped.
+
+To drop a patch, delete its file (or all of them to remove the fork's only
+code). To add or refresh one, commit it on top of upstream `dev` plus the
+listed PRs and run `git format-patch -1`.
+
+## Version
+
+`<Makefile VERSION>-dev<UTC yyyymmddHHMM>`, for example `0.5.13-dev202612211200`.
+By semver rules a prerelease is lower than the release it precedes, so the
+official release of that version (and anything newer) still wins on update.
+
+## Installing
+
+Copy `jetkvm_app` to the device as `/userdata/jetkvm/jetkvm_app.update` and
+reboot, as `dev_deploy.sh -i` does. Check the SHA-256 first.
+
+## Retiring this fork
+
+When upstream has merged the PRs, remove their lines from `overlay-prs.txt`.
+When the list is empty and you no longer need a build of `dev`, delete the
+three files above and use official releases.
+
+## Trust and operation
+
+- Listing a PR number trusts its author for every future commit to that PR:
+  the next run builds whatever its head is then. Each release records the
+  exact upstream `dev` and PR head SHAs in its notes (`inputs:` line is their
+  hash); check them before installing.
+- Publishing only happens on `selfhost`, from the schedule or a manual run,
+  and only in a separate job. The build job has read-only permissions.
+- GitHub disables scheduled workflows after 60 days without repository
+  activity. If builds stop appearing, re-enable the workflow in the Actions
+  tab (or start it once by hand).
+- The tag `release/<version>` marks the workflow commit on `selfhost`, not
+  the merged source, which is never pushed; GitHub's source archive for the
+  release is therefore not what was built. The release notes list the exact
+  upstream `dev` SHA, each PR head SHA and the merged tree SHA.
+- The release is a prerelease so it is never "latest". To find the newest
+  build, list releases and take the first (the cloud image needs only the
+  direct download URL of a known version).
+- Before upload the workflow checks the outputs (`jetkvm_app` is a non-empty
+  32-bit ARM ELF containing the version string, the UI tarball has
+  `index.html`, checksums match). Upstream's build recipes themselves are not
+  patched, so a failure they swallow (for example a gzip error that `find -exec`
+  hides) is caught only when it shows up in those checks.
