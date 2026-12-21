@@ -37,3 +37,15 @@ reboot, as `dev_deploy.sh -i` does. Check the SHA-256 first.
 When upstream has merged the PRs, remove their lines from `overlay-prs.txt`.
 When the list is empty and you no longer need a build of `dev`, delete the
 three files above and use official releases.
+
+## Trust and operation
+
+- Listing a PR number trusts its author for every future commit to that PR:
+  the next run builds whatever its head is then. Each release records the
+  exact upstream `dev` and PR head SHAs in its notes (`inputs:` line is their
+  hash); check them before installing.
+- Publishing only happens on `selfhost`, from the schedule or a manual run,
+  and only in a separate job. The build job has read-only permissions.
+- GitHub disables scheduled workflows after 60 days without repository
+  activity. If builds stop appearing, re-enable the workflow in the Actions
+  tab (or start it once by hand).

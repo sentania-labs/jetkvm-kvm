@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: overlay-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
+  group: ${{ github.event_name == 'pull_request' && format('overlay-{0}', github.ref) || 'overlay-publish' }}
   cancel-in-progress: false
 
 env:
@@ -44,23 +44,39 @@ jobs:
           FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
-          cp overlay-prs.txt "$RUNNER_TEMP/overlay-prs.txt"
 
-          git remote add upstream "$UPSTREAM_URL"
-          git fetch --quiet upstream dev
-          dev_sha=$(git rev-parse upstream/dev)
+          # Parse the list first, as its own checked step: a read or parse
+          # failure must stop the run, an empty list is fine.
+          [ -f overlay-prs.txt ] || { echo "::error::overlay-prs.txt is missing"; exit 1; }
+          lines=$(sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' overlay-prs.txt)
+          prs=()
+          for pr in $lines; do
+            if ! [[ "$pr" =~ ^[1-9][0-9]{0,6}$ ]]; then
+              echo "::error::overlay-prs.txt: '$pr' is not a PR number"
+              exit 1
+            fi
+            for seen in "${prs[@]:-}"; do
+              [ "$seen" != "$pr" ] || { echo "::error::overlay-prs.txt lists $pr twice"; exit 1; }
+            done
+            prs+=("$pr")
+          done
+          [ -z "$lines" ] || [ "${#prs[@]}" -gt 0 ] || { echo "::error::list parse failed"; exit 1; }
+
+          git fetch --quiet "$UPSTREAM_URL" refs/heads/dev
+          dev_sha=$(git rev-parse FETCH_HEAD)
           git checkout --quiet --detach "$dev_sha"
           git config user.name "overlay-build"
           git config user.email "overlay-build@users.noreply.github.com"
 
           key="dev=$dev_sha"
           summary="- upstream dev: \`$dev_sha\`"
-          while read -r pr; do
+          for pr in "${prs[@]:-}"; do
+            [ -n "$pr" ] || continue
             if ! info=$(gh api "repos/$UPSTREAM_REPO/pulls/$pr" --jq '[.state, .merged, .head.sha] | @tsv'); then
               echo "::error::PR $pr cannot be read from $UPSTREAM_REPO (vanished?). Fix or drop it from overlay-prs.txt."
               exit 1
             fi
-            read -r state merged _ <<<"$info"
+            read -r state merged api_head <<<"$info"
             if [ "$merged" = "true" ]; then
               echo "::error::PR $pr is already merged upstream. Drop it from overlay-prs.txt."
               exit 1
@@ -69,15 +85,23 @@ jobs:
               echo "::error::PR $pr is closed without being merged. Drop it from overlay-prs.txt."
               exit 1
             fi
-            git fetch --quiet upstream "pull/$pr/head"
+            git fetch --quiet "$UPSTREAM_URL" "refs/pull/$pr/head"
             fetched=$(git rev-parse FETCH_HEAD)
+            if [ "$fetched" != "$api_head" ]; then
+              echo "::error::PR $pr changed while it was read (API $api_head, fetched $fetched). Run again."
+              exit 1
+            fi
+            if git merge-base --is-ancestor "$fetched" "$dev_sha"; then
+              echo "::error::PR $pr is already contained in upstream dev. Drop it from overlay-prs.txt."
+              exit 1
+            fi
             if ! git merge --no-ff --no-edit -m "Merge upstream PR $pr" "$fetched"; then
               echo "::error::PR $pr does not merge cleanly onto the tree so far."
               exit 1
             fi
             key="$key pr$pr=$fetched"
             summary="$summary"$'\n'"- PR $pr: \`$fetched\`"
-          done < <(sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$RUNNER_TEMP/overlay-prs.txt")
+          done
 
           inputs=$(printf '%s' "$key" | sha256sum | cut -d' ' -f1)
           base=$(sed -n 's/^VERSION := \([0-9][0-9.]*\)$/\1/p' Makefile)
@@ -86,8 +110,12 @@ jobs:
 
           skip=false
           if [ "${{ github.event_name }}" != "pull_request" ] && [ "$FORCE" != "true" ]; then
-            last=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .body 2>/dev/null || true)
-            if grep -qx "inputs: $inputs" <<<"$last"; then
+            # A missing release (HTTP 404) means nothing was published yet; any other error fails the run.
+            if ! out=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" 2>&1); then
+              grep -q 'HTTP 404' <<<"$out" || { echo "::error::cannot read the latest release: $out"; exit 1; }
+              out='{"body":""}'
+            fi
+            if jq -re '.body // ""' <<<"$out" | grep -qx "inputs: $inputs"; then
               skip=true
               echo "Inputs match the last published build; nothing to do."
             fi
@@ -171,7 +199,7 @@ jobs:
   publish:
     name: Publish release
     needs: build
-    if: github.event_name != 'pull_request' && needs.build.outputs.skip != 'true'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/selfhost' && needs.build.outputs.skip != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
