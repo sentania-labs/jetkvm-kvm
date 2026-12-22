@@ -1,4 +1,4 @@
-From 89cb73385d53a989b11accf2e3ee5decbd644f36 Mon Sep 17 00:00:00 2001
+From b40862fb4f2e0e096b8a280bf4e5a2c029c77e3e Mon Sep 17 00:00:00 2001
 From: overlay-build <overlay-build@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 20:50:09 -0600
 Subject: [PATCH] feat(tls): manage the extra CA from the cloud settings page
@@ -34,6 +34,9 @@ withdraws it, and answers for older text are dropped. Calls have a
 bounded wait and report a failed send. The page reloads the file when it
 is opened, when the connection returns and when it regains focus.
 
+Subject and issuer are written as RFC 4514 strings from the encoded
+name, with DC, UID and emailAddress by short name.
+
 The CA is loaded at startup, so a change takes effect after the device
 reboots; the page says so and offers a reboot button.
 
@@ -43,6 +46,8 @@ gets a mock of the new methods and pages for each state.
  API.md                                        |   4 +
  api_access_test.go                            |   2 +-
  extra_ca.go                                   | 126 ++-
+ extra_ca_dn.go                                | 103 +++
+ extra_ca_dn_test.go                           | 146 ++++
  extra_ca_rpc.go                               | 408 +++++++++
  extra_ca_rpc_test.go                          | 516 +++++++++++
  extra_ca_test.go                              |   9 +-
@@ -76,7 +81,9 @@ gets a mock of the new methods and pages for each state.
  ui/src/utils/extraCa.ts                       | 104 +++
  ui/tests/extra-ca-section.mjs                 | 400 +++++++++
  ui/tests/extra-ca.mjs                         |  80 ++
- 36 files changed, 4201 insertions(+), 30 deletions(-)
+ 38 files changed, 4450 insertions(+), 30 deletions(-)
+ create mode 100644 extra_ca_dn.go
+ create mode 100644 extra_ca_dn_test.go
  create mode 100644 extra_ca_rpc.go
  create mode 100644 extra_ca_rpc_test.go
  create mode 100644 ui/src/components/ExtraCaSection.tsx
@@ -314,9 +321,270 @@ index eed305af..ed12b632 100644
  	x509.SetFallbackRoots(pool)
  	if err := rootcerts.UpdateDefaultTransport(); err != nil {
  		logger.Warn().Err(err).Msg("failed to load Root CA certificates")
+diff --git a/extra_ca_dn.go b/extra_ca_dn.go
+new file mode 100644
+index 00000000..107eaa4a
+--- /dev/null
++++ b/extra_ca_dn.go
+@@ -0,0 +1,103 @@
++package kvm
++
++import (
++	"crypto/x509/pkix"
++	"encoding/asn1"
++	"encoding/hex"
++	"fmt"
++	"strings"
++	"unicode"
++)
++
++// Names of the certificates on the settings page. pkix.Name.String() knows only
++// a few attribute types, shows the others as an OID and hex (domainComponent,
++// which directory based CAs use, among them), and does not keep the grouping or
++// always the order of the certificate. This writes the RFC 4514 form from the
++// encoded name instead.
++
++// extraCAAttributeNames are the attribute types shown by short name.
++var extraCAAttributeNames = map[string]string{
++	"2.5.4.3":                    "CN",
++	"2.5.4.5":                    "SERIALNUMBER",
++	"2.5.4.6":                    "C",
++	"2.5.4.7":                    "L",
++	"2.5.4.8":                    "ST",
++	"2.5.4.9":                    "STREET",
++	"2.5.4.10":                   "O",
++	"2.5.4.11":                   "OU",
++	"2.5.4.17":                   "POSTALCODE",
++	"0.9.2342.19200300.100.1.1":  "UID",
++	"0.9.2342.19200300.100.1.25": "DC",
++	"1.2.840.113549.1.9.1":       "emailAddress",
++}
++
++type extraCAAttribute struct {
++	Type  asn1.ObjectIdentifier
++	Value asn1.RawValue
++}
++
++// The SET suffix of the type name makes encoding/asn1 read it as a SET.
++type extraCARDNSET []extraCAAttribute
++
++// extraCAName formats a certificate name. raw is its DER encoding (RawSubject
++// or RawIssuer) and parsed is Names of the same name as crypto/x509 parsed it:
++// the decoded values, in the order of the encoding.
++func extraCAName(raw []byte, parsed pkix.Name) string {
++	var rdns []extraCARDNSET
++	if rest, err := asn1.Unmarshal(raw, &rdns); err != nil || len(rest) != 0 {
++		return parsed.String()
++	}
++	values := parsed.Names
++	out := make([]string, len(rdns))
++	for i, rdn := range rdns {
++		if len(rdn) > len(values) {
++			return parsed.String()
++		}
++		attributes := make([]string, len(rdn))
++		for j, attribute := range rdn {
++			attributes[j] = extraCAAttributeString(attribute, values[j].Value)
++		}
++		values = values[len(rdn):]
++		// RFC 4514 writes the last RDN of the encoding first.
++		out[len(rdns)-1-i] = strings.Join(attributes, "+")
++	}
++	return strings.Join(out, ",")
++}
++
++// extraCAAttributeString formats one attribute. A type without a short name,
++// and a value that is not a string, is shown as # and the hex of its encoding.
++func extraCAAttributeString(attribute extraCAAttribute, value any) string {
++	oid := attribute.Type.String()
++	name, known := extraCAAttributeNames[oid]
++	if !known {
++		name = oid
++	}
++	text, isString := value.(string)
++	if !known || !isString {
++		return name + "=#" + hex.EncodeToString(attribute.Value.FullBytes)
++	}
++	return name + "=" + extraCAEscape(text)
++}
++
++// extraCAEscape escapes a string value as RFC 4514 section 2.4 does, so that it
++// cannot read as another attribute. Control and invisible formatting characters,
++// which could break the line or reorder it on screen, are written as the hex of
++// their UTF-8 bytes, which the RFC allows for any character.
++func extraCAEscape(value string) string {
++	var out strings.Builder
++	for i, c := range value {
++		switch {
++		case unicode.In(c, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp):
++			for _, b := range []byte(string(c)) {
++				fmt.Fprintf(&out, `\%02X`, b)
++			}
++			continue
++		case strings.ContainsRune(`,+"\<>;`, c),
++			c == ' ' && (i == 0 || i == len(value)-1),
++			c == '#' && i == 0:
++			out.WriteByte('\\')
++		}
++		out.WriteRune(c)
++	}
++	return out.String()
++}
+diff --git a/extra_ca_dn_test.go b/extra_ca_dn_test.go
+new file mode 100644
+index 00000000..d0de0049
+--- /dev/null
++++ b/extra_ca_dn_test.go
+@@ -0,0 +1,146 @@
++package kvm
++
++import (
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/sha256"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/asn1"
++	"encoding/pem"
++	"fmt"
++	"math/big"
++	"strings"
++	"testing"
++	"time"
++)
++
++var (
++	testOIDCN      = asn1.ObjectIdentifier{2, 5, 4, 3}
++	testOIDO       = asn1.ObjectIdentifier{2, 5, 4, 10}
++	testOIDOU      = asn1.ObjectIdentifier{2, 5, 4, 11}
++	testOIDUID     = asn1.ObjectIdentifier{0, 9, 2342, 19200300, 100, 1, 1}
++	testOIDDC      = asn1.ObjectIdentifier{0, 9, 2342, 19200300, 100, 1, 25}
++	testOIDEmail   = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 1}
++	testOIDUnknown = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 32473, 1} // the OID arc reserved for examples
++)
++
++// testRDN is one RDN with the given attributes.
++func testRDN(attributes ...pkix.AttributeTypeAndValue) pkix.RelativeDistinguishedNameSET {
++	return attributes
++}
++
++func testATV(oid asn1.ObjectIdentifier, value any) pkix.AttributeTypeAndValue {
++	return pkix.AttributeTypeAndValue{Type: oid, Value: value}
++}
++
++// newTestCertNamed returns a self-signed CA whose subject and issuer are
++// exactly the given RDNs, in encoding order.
++func newTestCertNamed(t *testing.T, rdns ...pkix.RelativeDistinguishedNameSET) *x509.Certificate {
++	t.Helper()
++	name, err := asn1.Marshal(pkix.RDNSequence(rdns))
++	if err != nil {
++		t.Fatal(err)
++	}
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	template := &x509.Certificate{
++		SerialNumber:          big.NewInt(1),
++		RawSubject:            name,
++		NotBefore:             time.Now().Add(-time.Hour),
++		NotAfter:              time.Now().Add(time.Hour),
++		IsCA:                  true,
++		BasicConstraintsValid: true,
++		KeyUsage:              x509.KeyUsageCertSign,
++	}
++	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cert, err := x509.ParseCertificate(der)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return cert
++}
++
++func TestExtraCANames(t *testing.T) {
++	dcCom := testRDN(testATV(testOIDDC, "com"))
++	dcExample := testRDN(testATV(testOIDDC, "example"))
++	cn := func(value string) pkix.RelativeDistinguishedNameSET { return testRDN(testATV(testOIDCN, value)) }
++
++	for _, tc := range []struct {
++		name string
++		rdns []pkix.RelativeDistinguishedNameSET
++		want string
++	}{
++		{"domain components", []pkix.RelativeDistinguishedNameSET{dcCom, dcExample, cn("Example Root")},
++			"CN=Example Root,DC=example,DC=com"},
++		{"email address and UID", []pkix.RelativeDistinguishedNameSET{
++			testRDN(testATV(testOIDO, "Example")), testRDN(testATV(testOIDUID, "ca1")),
++			testRDN(testATV(testOIDEmail, "ca@example.com")), cn("Example Root")},
++			"CN=Example Root,emailAddress=ca@example.com,UID=ca1,O=Example"},
++		{"order of the certificate", []pkix.RelativeDistinguishedNameSET{
++			cn("Example Root"), testRDN(testATV(testOIDOU, "one")), testRDN(testATV(testOIDOU, "two"))},
++			"OU=two,OU=one,CN=Example Root"},
++		{"unknown OID", []pkix.RelativeDistinguishedNameSET{dcCom, testRDN(testATV(testOIDUnknown, "example"))},
++			"1.3.6.1.4.1.32473.1=#13076578616d706c65,DC=com"},
++		{"multi-valued RDN", []pkix.RelativeDistinguishedNameSET{
++			dcCom, testRDN(testATV(testOIDCN, "Example Root"), testATV(testOIDUID, "ca1"))},
++			// DER sorts the members of a SET, so UID is encoded first.
++			"UID=ca1+CN=Example Root,DC=com"},
++		{"separators", []pkix.RelativeDistinguishedNameSET{cn(`a,DC=b+UID=c;"<d>"\`)},
++			`CN=a\,DC=b\+UID=c\;\"\<d\>\"\\`},
++		{"leading and trailing space", []pkix.RelativeDistinguishedNameSET{cn(" a b ")}, `CN=\ a b\ `},
++		{"leading hash", []pkix.RelativeDistinguishedNameSET{cn("#a#")}, `CN=\#a#`},
++		{"control and formatting characters", []pkix.RelativeDistinguishedNameSET{cn("a\x00b\nc\u202ed\u2028")},
++			`CN=a\00b\0Ac\E2\80\AEd\E2\80\A8`},
++		{"non-ASCII", []pkix.RelativeDistinguishedNameSET{cn("Exämple ")}, `CN=Exämple\ `},
++		{"empty", nil, ""},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			cert := newTestCertNamed(t, tc.rdns...)
++			if got := extraCAName(cert.RawSubject, cert.Subject); got != tc.want {
++				t.Errorf("subject = %q, want %q", got, tc.want)
++			}
++			if got := extraCAName(cert.RawIssuer, cert.Issuer); got != tc.want {
++				t.Errorf("issuer = %q, want %q", got, tc.want)
++			}
++		})
++	}
++}
++
++// crypto/x509 refuses a certificate with such a value, so this calls the
++// formatter for one attribute directly.
++func TestExtraCANameValueThatIsNotAString(t *testing.T) {
++	attribute := extraCAAttribute{Type: testOIDCN, Value: asn1.RawValue{FullBytes: []byte{0x02, 0x01, 0x05}}}
++	if got, want := extraCAAttributeString(attribute, int64(5)), "CN=#020105"; got != want {
++		t.Errorf("got %q, want %q", got, want)
++	}
++}
++
++func TestExtraCADetailsUseTheFormattedNames(t *testing.T) {
++	cert := newTestCertNamed(t,
++		testRDN(testATV(testOIDDC, "com")),
++		testRDN(testATV(testOIDDC, "example")),
++		testRDN(testATV(testOIDCN, "Example Root")))
++	got := checkExtraCA(string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})))
++	if got.Error != "" || len(got.Certificates) != 1 {
++		t.Fatalf("check = %+v", got)
++	}
++	sum := sha256.Sum256(cert.Raw)
++	want := ExtraCACertificate{
++		Subject:     "CN=Example Root,DC=example,DC=com",
++		Issuer:      "CN=Example Root,DC=example,DC=com",
++		NotBefore:   cert.NotBefore.UTC(),
++		NotAfter:    cert.NotAfter.UTC(),
++		Fingerprint: strings.ReplaceAll(fmt.Sprintf("% X", sum[:]), " ", ":"),
++		IsCA:        true,
++	}
++	if got.Certificates[0] != want {
++		t.Errorf("certificate = %+v, want %+v", got.Certificates[0], want)
++	}
++}
 diff --git a/extra_ca_rpc.go b/extra_ca_rpc.go
 new file mode 100644
-index 00000000..bf19eb9f
+index 00000000..f04ae77a
 --- /dev/null
 +++ b/extra_ca_rpc.go
 @@ -0,0 +1,408 @@
@@ -436,8 +704,8 @@ index 00000000..bf19eb9f
 +			break
 +		}
 +		out = append(out, ExtraCACertificate{
-+			Subject:     entry.cert.Subject.String(),
-+			Issuer:      entry.cert.Issuer.String(),
++			Subject:     extraCAName(entry.cert.RawSubject, entry.cert.Subject),
++			Issuer:      extraCAName(entry.cert.RawIssuer, entry.cert.Issuer),
 +			NotBefore:   entry.cert.NotBefore.UTC(),
 +			NotAfter:    entry.cert.NotAfter.UTC(),
 +			Fingerprint: extraCAFingerprint(entry.cert),
@@ -1293,7 +1561,7 @@ index 30c40fe1..6bd357f5 100644
  	"getKeyboardLayout":          {Func: rpcGetKeyboardLayout, Role: APIRoleView},
  	"setKeyboardLayout":          {Func: rpcSetKeyboardLayout, Params: []string{"layout"}},
 diff --git a/ui/localization/messages/cy.json b/ui/localization/messages/cy.json
-index efdb4f48..7d56549c 100644
+index e51ce132..0ce3effe 100644
 --- a/ui/localization/messages/cy.json
 +++ b/ui/localization/messages/cy.json
 @@ -498,6 +498,86 @@
@@ -1384,7 +1652,7 @@ index efdb4f48..7d56549c 100644
      "general_auto_update_description": "Yn gosod fersiynau newydd pan gânt eu rhyddhau.",
      "general_auto_update_description_os_services": "Yn gosod fersiynau newydd o JetKVM, ac o OS Services ar y cyfrifiadur targed.",
 diff --git a/ui/localization/messages/da.json b/ui/localization/messages/da.json
-index 55660071..daf49352 100644
+index 41639bf4..ab04f3f8 100644
 --- a/ui/localization/messages/da.json
 +++ b/ui/localization/messages/da.json
 @@ -498,6 +498,86 @@
@@ -1475,7 +1743,7 @@ index 55660071..daf49352 100644
      "general_auto_update_description": "Installerer nye versioner, når de udkommer.",
      "general_auto_update_description_os_services": "Installerer nye versioner af JetKVM og af OS Services på målcomputeren.",
 diff --git a/ui/localization/messages/de.json b/ui/localization/messages/de.json
-index d2cca1e6..7a9ec92b 100644
+index 4163a9d6..60cc53c6 100644
 --- a/ui/localization/messages/de.json
 +++ b/ui/localization/messages/de.json
 @@ -498,6 +498,86 @@
@@ -1566,7 +1834,7 @@ index d2cca1e6..7a9ec92b 100644
      "general_auto_update_description": "Installiert neue Versionen, sobald sie erscheinen.",
      "general_auto_update_description_os_services": "Installiert neue Versionen von JetKVM und von OS Services auf dem Zielcomputer.",
 diff --git a/ui/localization/messages/en.json b/ui/localization/messages/en.json
-index 8df67512..875ebc32 100644
+index 57b1eff9..bd581942 100644
 --- a/ui/localization/messages/en.json
 +++ b/ui/localization/messages/en.json
 @@ -498,6 +498,86 @@
@@ -1657,7 +1925,7 @@ index 8df67512..875ebc32 100644
      "general_auto_update_description": "Installs new versions when they are released.",
      "general_auto_update_description_os_services": "Installs new versions of JetKVM, and of OS Services on the target computer.",
 diff --git a/ui/localization/messages/es.json b/ui/localization/messages/es.json
-index 39ffb3ed..d1851bc3 100644
+index 1a969510..5a0bcd74 100644
 --- a/ui/localization/messages/es.json
 +++ b/ui/localization/messages/es.json
 @@ -498,6 +498,86 @@
@@ -1748,7 +2016,7 @@ index 39ffb3ed..d1851bc3 100644
      "general_auto_update_description": "Instala las versiones nuevas cuando se publican.",
      "general_auto_update_description_os_services": "Instala las versiones nuevas de JetKVM y de OS Services en el ordenador de destino.",
 diff --git a/ui/localization/messages/fr.json b/ui/localization/messages/fr.json
-index ba1d2159..64b3e23a 100644
+index 0b9904d6..78af3b5b 100644
 --- a/ui/localization/messages/fr.json
 +++ b/ui/localization/messages/fr.json
 @@ -498,6 +498,86 @@
@@ -1839,7 +2107,7 @@ index ba1d2159..64b3e23a 100644
      "general_auto_update_description": "Installe les nouvelles versions dès leur publication.",
      "general_auto_update_description_os_services": "Installe les nouvelles versions de JetKVM, et d'OS Services sur l'ordinateur cible.",
 diff --git a/ui/localization/messages/it.json b/ui/localization/messages/it.json
-index 933c2aee..0b392cb7 100644
+index 412cb51e..994546f2 100644
 --- a/ui/localization/messages/it.json
 +++ b/ui/localization/messages/it.json
 @@ -498,6 +498,86 @@
@@ -1930,7 +2198,7 @@ index 933c2aee..0b392cb7 100644
      "general_auto_update_description": "Installa le nuove versioni quando vengono rilasciate.",
      "general_auto_update_description_os_services": "Installa le nuove versioni di JetKVM e di OS Services sul computer di destinazione.",
 diff --git a/ui/localization/messages/ja.json b/ui/localization/messages/ja.json
-index a1b7aabc..b23803ff 100644
+index 3470c104..75cd4ee1 100644
 --- a/ui/localization/messages/ja.json
 +++ b/ui/localization/messages/ja.json
 @@ -498,6 +498,86 @@
@@ -2021,7 +2289,7 @@ index a1b7aabc..b23803ff 100644
      "general_auto_update_description": "新しいバージョンがリリースされるとインストールします。",
      "general_auto_update_description_os_services": "JetKVMと、ターゲットコンピュータ上のOS Servicesの新しいバージョンをインストールします。",
 diff --git a/ui/localization/messages/ko.json b/ui/localization/messages/ko.json
-index 8eb91113..3365d5db 100644
+index 410abbb8..15694574 100644
 --- a/ui/localization/messages/ko.json
 +++ b/ui/localization/messages/ko.json
 @@ -498,6 +498,86 @@
@@ -2112,7 +2380,7 @@ index 8eb91113..3365d5db 100644
      "general_auto_update_description": "새 버전이 출시되면 설치합니다.",
      "general_auto_update_description_os_services": "JetKVM과 대상 컴퓨터의 OS Services의 새 버전을 설치합니다.",
 diff --git a/ui/localization/messages/nb.json b/ui/localization/messages/nb.json
-index 19010b8e..d01ace85 100644
+index c780d7ef..3e471a06 100644
 --- a/ui/localization/messages/nb.json
 +++ b/ui/localization/messages/nb.json
 @@ -498,6 +498,86 @@
@@ -2203,7 +2471,7 @@ index 19010b8e..d01ace85 100644
      "general_auto_update_description": "Installerer nye versjoner når de blir utgitt.",
      "general_auto_update_description_os_services": "Installerer nye versjoner av JetKVM, og av OS Services på måldatamaskinen.",
 diff --git a/ui/localization/messages/pt.json b/ui/localization/messages/pt.json
-index 61cdafed..5984184c 100644
+index f308a6f8..a7264222 100644
 --- a/ui/localization/messages/pt.json
 +++ b/ui/localization/messages/pt.json
 @@ -498,6 +498,86 @@
@@ -2294,7 +2562,7 @@ index 61cdafed..5984184c 100644
      "general_auto_update_description": "Instala as novas versões quando são lançadas.",
      "general_auto_update_description_os_services": "Instala as novas versões do JetKVM e do OS Services no computador de destino.",
 diff --git a/ui/localization/messages/ru.json b/ui/localization/messages/ru.json
-index ac3d6632..c7f2dcfa 100644
+index dedea1cd..7a6a19ba 100644
 --- a/ui/localization/messages/ru.json
 +++ b/ui/localization/messages/ru.json
 @@ -498,6 +498,86 @@
@@ -2385,7 +2653,7 @@ index ac3d6632..c7f2dcfa 100644
      "general_auto_update_description": "Устанавливает новые версии сразу после выхода.",
      "general_auto_update_description_os_services": "Устанавливает новые версии JetKVM и OS Services на целевом компьютере.",
 diff --git a/ui/localization/messages/sk.json b/ui/localization/messages/sk.json
-index b30cdbaa..da849465 100644
+index 6d159047..8d4af2b1 100644
 --- a/ui/localization/messages/sk.json
 +++ b/ui/localization/messages/sk.json
 @@ -498,6 +498,86 @@
@@ -2476,7 +2744,7 @@ index b30cdbaa..da849465 100644
      "general_auto_update_description": "Inštaluje nové verzie hneď po ich vydaní.",
      "general_auto_update_description_os_services": "Inštaluje nové verzie JetKVM a OS Services v cieľovom počítači.",
 diff --git a/ui/localization/messages/sv.json b/ui/localization/messages/sv.json
-index 7102f771..eb3eba61 100644
+index 990036cc..ae1460cf 100644
 --- a/ui/localization/messages/sv.json
 +++ b/ui/localization/messages/sv.json
 @@ -498,6 +498,86 @@
@@ -2567,7 +2835,7 @@ index 7102f771..eb3eba61 100644
      "general_auto_update_description": "Installerar nya versioner när de släpps.",
      "general_auto_update_description_os_services": "Installerar nya versioner av JetKVM, och av OS Services på måldatorn.",
 diff --git a/ui/localization/messages/tr.json b/ui/localization/messages/tr.json
-index 1f2d477d..79cf65b9 100644
+index b06c5e0a..3481cd3c 100644
 --- a/ui/localization/messages/tr.json
 +++ b/ui/localization/messages/tr.json
 @@ -498,6 +498,86 @@
@@ -2658,7 +2926,7 @@ index 1f2d477d..79cf65b9 100644
      "general_auto_update_description": "Yeni sürümler çıktığında yükler.",
      "general_auto_update_description_os_services": "JetKVM'nin ve hedef bilgisayardaki OS Services'in yeni sürümlerini yükler.",
 diff --git a/ui/localization/messages/uk.json b/ui/localization/messages/uk.json
-index d6a8b2ed..509db64b 100644
+index 50741e0a..7ff67d28 100644
 --- a/ui/localization/messages/uk.json
 +++ b/ui/localization/messages/uk.json
 @@ -498,6 +498,86 @@
@@ -2749,7 +3017,7 @@ index d6a8b2ed..509db64b 100644
      "general_auto_update_description": "Встановлює нові версії, щойно вони виходять.",
      "general_auto_update_description_os_services": "Встановлює нові версії JetKVM і OS Services на цільовому комп'ютері.",
 diff --git a/ui/localization/messages/zh-tw.json b/ui/localization/messages/zh-tw.json
-index 368bf625..96e4593d 100644
+index b17af09a..b79c715b 100644
 --- a/ui/localization/messages/zh-tw.json
 +++ b/ui/localization/messages/zh-tw.json
 @@ -498,6 +498,86 @@
@@ -2840,7 +3108,7 @@ index 368bf625..96e4593d 100644
      "general_auto_update_description": "有新版本發布時自動安裝。",
      "general_auto_update_description_os_services": "自動安裝 JetKVM 的新版本，以及目標電腦上 OS Services 的新版本。",
 diff --git a/ui/localization/messages/zh.json b/ui/localization/messages/zh.json
-index 127c5009..9225f599 100644
+index fa0621e6..2ab6ff8d 100644
 --- a/ui/localization/messages/zh.json
 +++ b/ui/localization/messages/zh.json
 @@ -498,6 +498,86 @@
@@ -3815,7 +4083,7 @@ index 00000000..d3b725d6
 +  );
 +}
 diff --git a/ui/src/lab/device/device.ts b/ui/src/lab/device/device.ts
-index 8336dbfc..d0ed7c5b 100644
+index c6701765..6f996bce 100644
 --- a/ui/src/lab/device/device.ts
 +++ b/ui/src/lab/device/device.ts
 @@ -3,6 +3,7 @@ import { CLOUD_API } from "@/ui.config";
@@ -4067,7 +4335,7 @@ index 00000000..9ec66555
 +  };
 +}
 diff --git a/ui/src/lab/device/scenarios.ts b/ui/src/lab/device/scenarios.ts
-index c3bf8f20..add5b820 100644
+index 4e2db510..417f7458 100644
 --- a/ui/src/lab/device/scenarios.ts
 +++ b/ui/src/lab/device/scenarios.ts
 @@ -1,3 +1,4 @@
@@ -4120,7 +4388,7 @@ index c3bf8f20..add5b820 100644
    "wireguard-connecting": state => {
      wireguard(state);
 diff --git a/ui/src/lab/device/state.ts b/ui/src/lab/device/state.ts
-index 4f115f9b..973a8cf4 100644
+index 9e846c97..f9e42607 100644
 --- a/ui/src/lab/device/state.ts
 +++ b/ui/src/lab/device/state.ts
 @@ -123,6 +123,17 @@ export function createDeviceState() {
@@ -4142,7 +4410,7 @@ index 4f115f9b..973a8cf4 100644
          connected: false,
          url: "https://api.jetkvm.com",
 diff --git a/ui/src/lab/registry.ts b/ui/src/lab/registry.ts
-index a3485509..a81568d7 100644
+index 1171f87d..6559a71e 100644
 --- a/ui/src/lab/registry.ts
 +++ b/ui/src/lab/registry.ts
 @@ -162,6 +162,33 @@ const devicePages = [
@@ -4802,3 +5070,6 @@ index 00000000..2c69669c
 +  assert.equal(notCaCount([good, leaf, leaf]), 2);
 +  assert.equal(notCaCount([]), 0);
 +});
+-- 
+2.53.0
+
