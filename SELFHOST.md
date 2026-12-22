@@ -47,15 +47,19 @@ in are skipped; the startup log says how many were added and skipped.
 
 `0002` adds a settings page for that file: the "Additional trusted certificate
 authority" section on the cloud settings page (Remote access, JetKVM Cloud). You
-paste or upload PEM, the device checks it (subject, issuer, expiry, SHA-256,
-whether each certificate is a CA), and Save writes the same file atomically
-with mode 0600. The saved file is read back on every visit, so a file placed
-over SSH shows up there. Removal asks for confirmation. The app reads the file
+paste or upload PEM, the device checks it (subject, issuer, validity on the
+device clock, SHA-256, whether each certificate is a CA), and Save writes the
+same file atomically with mode 0600, only if the device still reads the text as
+the certificates that were shown. One bundle is at most 128 KiB and 16
+certificates. The file is read back whenever the page opens, regains focus or
+reconnects, so a file placed over SSH shows up there, with the reason for any
+entry or file the app ignores. Removal asks for confirmation. The app reads the file
 once at startup and has no restart-app action, so a change takes effect after
 the device reboots; the page says so and offers "Reboot now" (the existing
 reboot RPC). The RPCs (`checkExtraCA`, `getExtraCA`, `setExtraCA`,
 `removeExtraCA`) are limited to the web UI role, so admin API tokens cannot
-change the trust store. `0002` reshapes the loader in `extra_ca.go` so the page
+change the trust store. The directory is assumed to be root-controlled; nothing coordinates the page
+with a writer over SSH beyond the atomic rename. `0002` reshapes the loader in `extra_ca.go` so the page
 and the loader share one parser; that refactor lives inside `0002`, so dropping
 `0002` leaves `0001` as it was.
 
