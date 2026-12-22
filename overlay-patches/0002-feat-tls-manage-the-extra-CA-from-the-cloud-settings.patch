@@ -1,0 +1,2917 @@
+From c10992cd1ad021d4b391b55112f4e450333239c4 Mon Sep 17 00:00:00 2001
+From: overlay-build <overlay-build@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:05:33 -0600
+Subject: [PATCH] feat(tls): manage the extra CA from the cloud settings page
+
+Add an "Additional trusted certificate authority" section to the cloud
+settings page. It lets an admin paste or upload one or more PEM
+certificates, have the device check them, and save them to the file the
+extra CA loader reads (/userdata/jetkvm/extra-ca.pem).
+
+The device does the checking, so the page shows exactly what the loader
+will do: subject, issuer, expiry, SHA-256 fingerprint and whether each
+certificate is a CA. Certificates that are not CAs, are listed twice, or
+are already built in are reported and cannot be saved. An expired
+certificate can be saved after an explicit confirmation, and one that
+expires within 30 days is flagged.
+
+New RPC methods: checkExtraCA, getExtraCA, setExtraCA and removeExtraCA,
+all limited to the web UI role. The file is written atomically (temp
+file in the same directory, fsync, rename) with mode 0600, only as a
+regular file and never through a symlink, and only canonical certificate
+blocks are written. Certificate bodies are never logged, only subject and
+fingerprint. The file is read back on every visit, so a file placed over
+SSH shows up. The loader and the RPCs share one parser, so they cannot
+disagree about which certificates are usable.
+
+The CA is loaded at startup, so a change takes effect after the device
+reboots; the page says so and offers a reboot button.
+
+Translations are added for all supported languages, and the lab device
+gets a mock of the new methods and pages for each state.
+---
+ API.md                                        |   4 +
+ extra_ca.go                                   |  86 ++-
+ extra_ca_rpc.go                               | 240 ++++++++
+ extra_ca_rpc_test.go                          | 236 ++++++++
+ extra_ca_test.go                              |   9 +-
+ jsonrpc.go                                    |   4 +
+ ui/localization/messages/cy.json              |  58 ++
+ ui/localization/messages/da.json              |  58 ++
+ ui/localization/messages/de.json              |  58 ++
+ ui/localization/messages/en.json              |  58 ++
+ ui/localization/messages/es.json              |  58 ++
+ ui/localization/messages/fr.json              |  58 ++
+ ui/localization/messages/it.json              |  58 ++
+ ui/localization/messages/ja.json              |  58 ++
+ ui/localization/messages/ko.json              |  58 ++
+ ui/localization/messages/nb.json              |  58 ++
+ ui/localization/messages/pt.json              |  58 ++
+ ui/localization/messages/ru.json              |  58 ++
+ ui/localization/messages/sk.json              |  58 ++
+ ui/localization/messages/sv.json              |  58 ++
+ ui/localization/messages/tr.json              |  58 ++
+ ui/localization/messages/uk.json              |  58 ++
+ ui/localization/messages/zh-tw.json           |  58 ++
+ ui/localization/messages/zh.json              |  58 ++
+ ui/src/components/ExtraCaSection.tsx          | 522 ++++++++++++++++++
+ ui/src/lab/device/device.ts                   |   2 +
+ ui/src/lab/device/extraCa.ts                  | 151 +++++
+ ui/src/lab/device/scenarios.ts                |  22 +
+ ui/src/lab/device/state.ts                    |   1 +
+ ui/src/lab/registry.ts                        |   9 +
+ .../devices.$id.settings.access.cloud.tsx     |   3 +
+ ui/src/utils/extraCa.ts                       |  63 +++
+ ui/tests/extra-ca.mjs                         |  45 ++
+ 33 files changed, 2421 insertions(+), 20 deletions(-)
+ create mode 100644 extra_ca_rpc.go
+ create mode 100644 extra_ca_rpc_test.go
+ create mode 100644 ui/src/components/ExtraCaSection.tsx
+ create mode 100644 ui/src/lab/device/extraCa.ts
+ create mode 100644 ui/src/utils/extraCa.ts
+ create mode 100644 ui/tests/extra-ca.mjs
+
+diff --git a/API.md b/API.md
+index 347c699b..9bce2fde 100644
+--- a/API.md
++++ b/API.md
+@@ -436,13 +436,17 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
+ 
+ | Method | Parameters | Result |
+ |---|---|---|
++| `checkExtraCA` | `pem`: string | object |
+ | `createApiToken` | `name`: string, `role`: string, `client`: string, `expiresInDays?`: number | object |
+ | `emitTestLog` | `level`: string |  |
+ | `getApiAccess` |  | object |
++| `getExtraCA` |  | object |
+ | `getLocalAccess` |  | object |
++| `removeExtraCA` |  | object |
+ | `revokeApiToken` | `id`: string |  |
+ | `setApiAccessEnabled` | `enabled`: boolean |  |
+ | `setDevModeState` | `enabled`: boolean |  |
++| `setExtraCA` | `pem`: string | object |
+ | `setLocalAccess` | `enabled`: boolean | object |
+ | `setPersonControl` | `held`: boolean |  |
+ | `setSSHKeyState` | `sshKey`: string |  |
+diff --git a/extra_ca.go b/extra_ca.go
+index eed305af..84394192 100644
+--- a/extra_ca.go
++++ b/extra_ca.go
+@@ -7,6 +7,7 @@ import (
+ 	"io"
+ 	"net/http"
+ 	"os"
++	"sort"
+ 	"syscall"
+ 
+ 	"github.com/gwatts/rootcerts"
+@@ -28,10 +29,70 @@ var extraCAPath = "/userdata/jetkvm/extra-ca.pem"
+ 
+ const extraCAMaxBytes = 1 << 20
+ 
++// extraCALoaded holds the fingerprints of the extra CAs the app loaded at startup.
++var extraCALoaded []string
++
+ // extraCAs reports what was read from the extra CA file.
+ type extraCAs struct {
+ 	added   int // certificates that are new to the pool
+ 	skipped int // CERTIFICATE blocks not added: unparsable, not a CA, a duplicate or already compiled in
++	// fingerprints of the added certificates, sorted
++	fingerprints []string
++}
++
++// extraCAProblem says why a certificate in the extra CA file is not used.
++type extraCAProblem string
++
++const (
++	extraCAUsable    extraCAProblem = ""
++	extraCAInvalid   extraCAProblem = "invalid"   // the block is not a certificate
++	extraCANotCA     extraCAProblem = "not_ca"    // the certificate is not a certificate authority
++	extraCADuplicate extraCAProblem = "duplicate" // listed before in the same file
++	extraCABuiltIn   extraCAProblem = "builtin"   // already one of the compiled-in roots
++)
++
++// extraCAEntry is one CERTIFICATE block of the file.
++type extraCAEntry struct {
++	cert    *x509.Certificate // nil if the block is invalid
++	problem extraCAProblem
++}
++
++// parseExtraCAs reads the CERTIFICATE blocks of a PEM text and decides which
++// the app uses. other counts the blocks of any other type (a private key, for
++// example), which are never used. This is the one rule for the loader and for
++// the settings RPCs, so the UI never accepts what the loader would skip.
++func parseExtraCAs(data []byte) (entries []extraCAEntry, other int) {
++	known := make(map[string]bool, len(rootcerts.Certs()))
++	builtIn := make(map[string]bool, len(rootcerts.Certs()))
++	for _, c := range rootcerts.Certs() {
++		builtIn[string(c.DER)] = true
++	}
++	for {
++		var block *pem.Block
++		block, data = pem.Decode(data)
++		if block == nil {
++			return entries, other
++		}
++		if block.Type != "CERTIFICATE" {
++			other++
++			continue
++		}
++		cert, err := x509.ParseCertificate(block.Bytes)
++		entry := extraCAEntry{cert: cert}
++		switch {
++		case err != nil:
++			entry = extraCAEntry{problem: extraCAInvalid}
++		case !cert.IsCA:
++			entry.problem = extraCANotCA
++		case known[string(cert.Raw)]:
++			entry.problem = extraCADuplicate
++		case builtIn[string(cert.Raw)]:
++			entry.problem = extraCABuiltIn
++		default:
++			known[string(cert.Raw)] = true
++		}
++		entries = append(entries, entry)
++	}
+ }
+ 
+ // rootPoolWithExtraCA returns the compiled-in root pool plus the CA
+@@ -46,30 +107,18 @@ func rootPoolWithExtraCA(path string) (*x509.CertPool, extraCAs) {
+ 		return base, extraCAs{}
+ 	}
+ 
+-	known := make(map[string]bool, len(rootcerts.Certs()))
+-	for _, c := range rootcerts.Certs() {
+-		known[string(c.DER)] = true
+-	}
+-
+ 	var res extraCAs
+ 	var certs []*x509.Certificate
+-	for {
+-		var block *pem.Block
+-		block, data = pem.Decode(data)
+-		if block == nil {
+-			break
+-		}
+-		if block.Type != "CERTIFICATE" {
+-			continue
+-		}
+-		cert, err := x509.ParseCertificate(block.Bytes)
+-		if err != nil || !cert.IsCA || known[string(cert.Raw)] {
++	entries, _ := parseExtraCAs(data)
++	for _, entry := range entries {
++		if entry.problem != extraCAUsable {
+ 			res.skipped++
+ 			continue
+ 		}
+-		known[string(cert.Raw)] = true
+-		certs = append(certs, cert)
++		certs = append(certs, entry.cert)
++		res.fingerprints = append(res.fingerprints, extraCAFingerprint(entry.cert))
+ 	}
++	sort.Strings(res.fingerprints)
+ 	res.added = len(certs)
+ 	if res.added == 0 {
+ 		return base, res
+@@ -108,6 +157,7 @@ func readExtraCAFile(path string) []byte {
+ // requests or starts a goroutine that may make them.
+ func installRootCAs() {
+ 	pool, extra := rootPoolWithExtraCA(extraCAPath)
++	extraCALoaded = extra.fingerprints
+ 	x509.SetFallbackRoots(pool)
+ 	if err := rootcerts.UpdateDefaultTransport(); err != nil {
+ 		logger.Warn().Err(err).Msg("failed to load Root CA certificates")
+diff --git a/extra_ca_rpc.go b/extra_ca_rpc.go
+new file mode 100644
+index 00000000..f5e9ec4f
+--- /dev/null
++++ b/extra_ca_rpc.go
+@@ -0,0 +1,240 @@
++package kvm
++
++import (
++	"crypto/sha256"
++	"crypto/x509"
++	"encoding/hex"
++	"encoding/pem"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"sync"
++	"time"
++)
++
++// The settings RPCs for the extra CA file. They read and write the same file
++// that the loader in extra_ca.go reads at startup, and use its parser, so a
++// file changed over SSH shows up here and the UI never accepts what the
++// loader would skip.
++
++// Codes of ExtraCACheck.Error. The web UI turns them into messages.
++const (
++	extraCAErrEmpty      = "empty"       // no text
++	extraCAErrTooLarge   = "too_large"   // larger than extraCAMaxBytes
++	extraCAErrInvalid    = "invalid"     // no certificate, or a block that is not one
++	extraCAErrOtherBlock = "other_block" // a PEM block that is not a certificate, such as a private key
++	extraCAErrNotCA      = "not_ca"      // a certificate that is not a certificate authority
++	extraCAErrDuplicate  = "duplicate"   // the same certificate twice
++	extraCAErrBuiltIn    = "builtin"     // a certificate that the app trusts already
++)
++
++type ExtraCACertificate struct {
++	Subject     string    `json:"subject"`
++	Issuer      string    `json:"issuer"`
++	NotAfter    time.Time `json:"notAfter"`
++	Fingerprint string    `json:"fingerprint"` // SHA-256, upper case hex pairs separated by colons
++	IsCA        bool      `json:"isCA"`
++	Problem     string    `json:"problem,omitempty"` // one of the extraCAProblem values
++}
++
++// ExtraCACheck is what checkExtraCA found. Error is empty if the text can be saved.
++type ExtraCACheck struct {
++	Certificates []ExtraCACertificate `json:"certificates"`
++	Error        string               `json:"error,omitempty"`
++}
++
++// ExtraCAState is the extra CA file as it is now.
++type ExtraCAState struct {
++	Certificates  []ExtraCACertificate `json:"certificates"`
++	Path          string               `json:"path"`
++	RestartNeeded bool                 `json:"restartNeeded"` // the file differs from what the running app loaded
++}
++
++var extraCAMu sync.Mutex
++
++func extraCAFingerprint(cert *x509.Certificate) string {
++	sum := sha256.Sum256(cert.Raw)
++	hexSum := strings.ToUpper(hex.EncodeToString(sum[:]))
++	pairs := make([]string, 0, len(sum))
++	for i := 0; i < len(hexSum); i += 2 {
++		pairs = append(pairs, hexSum[i:i+2])
++	}
++	return strings.Join(pairs, ":")
++}
++
++func extraCADetails(entries []extraCAEntry) []ExtraCACertificate {
++	out := make([]ExtraCACertificate, 0, len(entries))
++	for _, entry := range entries {
++		if entry.cert == nil {
++			continue
++		}
++		out = append(out, ExtraCACertificate{
++			Subject:     entry.cert.Subject.String(),
++			Issuer:      entry.cert.Issuer.String(),
++			NotAfter:    entry.cert.NotAfter.UTC(),
++			Fingerprint: extraCAFingerprint(entry.cert),
++			IsCA:        entry.cert.IsCA,
++			Problem:     string(entry.problem),
++		})
++	}
++	return out
++}
++
++// checkExtraCA decides if text can be saved as the extra CA file. It writes nothing.
++func checkExtraCA(text string) ExtraCACheck {
++	switch {
++	case len(text) > extraCAMaxBytes:
++		return ExtraCACheck{Certificates: []ExtraCACertificate{}, Error: extraCAErrTooLarge}
++	case strings.TrimSpace(text) == "":
++		return ExtraCACheck{Certificates: []ExtraCACertificate{}, Error: extraCAErrEmpty}
++	}
++	entries, other := parseExtraCAs([]byte(text))
++	check := ExtraCACheck{Certificates: extraCADetails(entries)}
++	problems := map[extraCAProblem]bool{}
++	for _, entry := range entries {
++		problems[entry.problem] = true
++	}
++	switch {
++	case other > 0:
++		check.Error = extraCAErrOtherBlock
++	case len(entries) == 0 || problems[extraCAInvalid]:
++		check.Error = extraCAErrInvalid
++	case problems[extraCANotCA]:
++		check.Error = extraCAErrNotCA
++	case problems[extraCADuplicate]:
++		check.Error = extraCAErrDuplicate
++	case problems[extraCABuiltIn]:
++		check.Error = extraCAErrBuiltIn
++	}
++	return check
++}
++
++func extraCAStateFromFile() ExtraCAState {
++	state := ExtraCAState{Certificates: []ExtraCACertificate{}, Path: extraCAPath}
++	var fingerprints []string
++	if data := readExtraCAFile(extraCAPath); len(data) > 0 {
++		entries, _ := parseExtraCAs(data)
++		state.Certificates = extraCADetails(entries)
++		for _, entry := range entries {
++			if entry.problem == extraCAUsable {
++				fingerprints = append(fingerprints, extraCAFingerprint(entry.cert))
++			}
++		}
++	}
++	slices.Sort(fingerprints)
++	state.RestartNeeded = !slices.Equal(fingerprints, extraCALoaded)
++	return state
++}
++
++// writeFileAtomic replaces the regular file at path (or creates it) with data.
++// The data goes to a temporary file in the same directory, which is synced and
++// then renamed, so a failed write leaves the old file intact. A symbolic link
++// or other special file at path is refused, not followed.
++func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
++	if info, err := os.Lstat(path); err == nil {
++		if !info.Mode().IsRegular() {
++			return fmt.Errorf("%s is not a regular file", path)
++		}
++	} else if !errors.Is(err, os.ErrNotExist) {
++		return err
++	}
++
++	dir := filepath.Dir(path)
++	if err := os.MkdirAll(dir, 0o755); err != nil {
++		return err
++	}
++	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
++	if err != nil {
++		return err
++	}
++	defer func() { _ = os.Remove(tmp.Name()) }() // fails harmlessly after a successful rename
++	if err := tmp.Chmod(perm); err != nil {
++		_ = tmp.Close()
++		return err
++	}
++	if _, err := tmp.Write(data); err != nil {
++		_ = tmp.Close()
++		return err
++	}
++	if err := tmp.Sync(); err != nil {
++		_ = tmp.Close()
++		return err
++	}
++	if err := tmp.Close(); err != nil {
++		return err
++	}
++	if err := os.Rename(tmp.Name(), path); err != nil {
++		return err
++	}
++	if d, err := os.Open(dir); err == nil {
++		_ = d.Sync()
++		_ = d.Close()
++	}
++	return nil
++}
++
++func logExtraCA(msg string, certs []ExtraCACertificate) {
++	// Subjects and fingerprints only, never the certificate text.
++	subjects := make([]string, 0, len(certs))
++	fingerprints := make([]string, 0, len(certs))
++	for _, c := range certs {
++		subjects = append(subjects, c.Subject)
++		fingerprints = append(fingerprints, c.Fingerprint)
++	}
++	logger.Info().Strs("subjects", subjects).Strs("sha256", fingerprints).Msg(msg)
++}
++
++func rpcCheckExtraCA(pemText string) (ExtraCACheck, error) {
++	return checkExtraCA(pemText), nil
++}
++
++func rpcGetExtraCA() (ExtraCAState, error) {
++	extraCAMu.Lock()
++	defer extraCAMu.Unlock()
++	return extraCAStateFromFile(), nil
++}
++
++// rpcSetExtraCA saves the certificates of pemText as the extra CA file. Only
++// the certificates are written, in canonical PEM, so nothing else that was
++// pasted along with them is kept. The running app does not use them until it
++// restarts.
++func rpcSetExtraCA(pemText string) (ExtraCAState, error) {
++	check := checkExtraCA(pemText)
++	if check.Error != "" {
++		return ExtraCAState{}, fmt.Errorf("the certificates cannot be saved: %s", check.Error)
++	}
++	entries, _ := parseExtraCAs([]byte(pemText))
++	var out []byte
++	for _, entry := range entries {
++		out = append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: entry.cert.Raw})...)
++	}
++
++	extraCAMu.Lock()
++	defer extraCAMu.Unlock()
++	if err := writeFileAtomic(extraCAPath, out, 0o600); err != nil {
++		return ExtraCAState{}, fmt.Errorf("failed to save the extra CA file: %w", err)
++	}
++	logExtraCA("saved extra CA certificates", check.Certificates)
++	return extraCAStateFromFile(), nil
++}
++
++func rpcRemoveExtraCA() (ExtraCAState, error) {
++	extraCAMu.Lock()
++	defer extraCAMu.Unlock()
++	before := extraCAStateFromFile()
++	if info, err := os.Lstat(extraCAPath); err == nil {
++		if !info.Mode().IsRegular() {
++			return ExtraCAState{}, fmt.Errorf("%s is not a regular file", extraCAPath)
++		}
++		if err := os.Remove(extraCAPath); err != nil {
++			return ExtraCAState{}, fmt.Errorf("failed to remove the extra CA file: %w", err)
++		}
++	} else if !errors.Is(err, os.ErrNotExist) {
++		return ExtraCAState{}, err
++	}
++	logExtraCA("removed extra CA certificates", before.Certificates)
++	return extraCAStateFromFile(), nil
++}
+diff --git a/extra_ca_rpc_test.go b/extra_ca_rpc_test.go
+new file mode 100644
+index 00000000..8d06d1f0
+--- /dev/null
++++ b/extra_ca_rpc_test.go
+@@ -0,0 +1,236 @@
++package kvm
++
++import (
++	"encoding/pem"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/gwatts/rootcerts"
++)
++
++// useExtraCAPath points the app at a file in a temporary directory.
++func useExtraCAPath(t *testing.T) string {
++	t.Helper()
++	savedPath, savedLoaded := extraCAPath, extraCALoaded
++	extraCAPath = filepath.Join(t.TempDir(), "jetkvm", "extra-ca.pem")
++	extraCALoaded = nil
++	t.Cleanup(func() { extraCAPath, extraCALoaded = savedPath, savedLoaded })
++	return extraCAPath
++}
++
++func joinPEM(parts ...[]byte) string {
++	var sb strings.Builder
++	for _, p := range parts {
++		sb.Write(p)
++	}
++	return sb.String()
++}
++
++func TestCheckExtraCA(t *testing.T) {
++	ca := newTestCert(t, "ca", true, nil)
++	other := newTestCert(t, "other", true, nil)
++	leaf := newTestCert(t, "leaf", false, ca)
++	builtin := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootcerts.Certs()[0].DER})
++	key := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("not a real key")})
++
++	cases := []struct {
++		name  string
++		text  string
++		err   string
++		count int
++	}{
++		{"empty", "  \n", extraCAErrEmpty, 0},
++		{"too large", strings.Repeat("a", extraCAMaxBytes+1), extraCAErrTooLarge, 0},
++		{"garbage", "hello world\n", extraCAErrInvalid, 0},
++		{"bad DER", string(badDER()), extraCAErrInvalid, 0},
++		{"valid then bad DER", joinPEM(ca.pem, badDER()), extraCAErrInvalid, 1},
++		{"private key", joinPEM(ca.pem, key), extraCAErrOtherBlock, 1},
++		{"not a CA", string(leaf.pem), extraCAErrNotCA, 1},
++		{"CA and not a CA", joinPEM(ca.pem, leaf.pem), extraCAErrNotCA, 2},
++		{"duplicate", joinPEM(ca.pem, ca.pem), extraCAErrDuplicate, 2},
++		{"built in", string(builtin), extraCAErrBuiltIn, 1},
++		{"one CA", string(ca.pem), "", 1},
++		{"two CAs", joinPEM([]byte("# note\n"), ca.pem, other.pem), "", 2},
++		{"CRLF line ends", strings.ReplaceAll(string(ca.pem), "\n", "\r\n"), "", 1},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			got := checkExtraCA(tc.text)
++			if got.Error != tc.err || len(got.Certificates) != tc.count {
++				t.Fatalf("got error %q with %d certificates, want %q with %d", got.Error, len(got.Certificates), tc.err, tc.count)
++			}
++			if got.Certificates == nil {
++				t.Fatal("certificates is nil: it must encode as a JSON array")
++			}
++			// The loader must use every certificate that the check accepts.
++			if tc.err == "" {
++				_, res := rootPoolWithExtraCA(writeTestFile(t, []byte(tc.text)))
++				if res.added != tc.count || res.skipped != 0 {
++					t.Fatalf("loader added %d and skipped %d of %d accepted certificates", res.added, res.skipped, tc.count)
++				}
++			}
++		})
++	}
++}
++
++func TestCheckExtraCAReportsDetails(t *testing.T) {
++	ca := newTestCert(t, "Example Root CA", true, nil)
++	got := checkExtraCA(string(ca.pem))
++	if len(got.Certificates) != 1 {
++		t.Fatalf("got %+v", got)
++	}
++	c := got.Certificates[0]
++	if c.Subject != "CN=Example Root CA" || c.Issuer != "CN=Example Root CA" || !c.IsCA || c.Problem != "" {
++		t.Fatalf("got %+v", c)
++	}
++	if want := ca.cert.NotAfter.UTC(); !c.NotAfter.Equal(want) {
++		t.Fatalf("notAfter %v, want %v", c.NotAfter, want)
++	}
++	if len(c.Fingerprint) != 32*3-1 || c.Fingerprint != strings.ToUpper(c.Fingerprint) || c.Fingerprint[2] != ':' {
++		t.Fatalf("fingerprint %q is not SHA-256 hex pairs", c.Fingerprint)
++	}
++}
++
++func TestExtraCASaveGetRemove(t *testing.T) {
++	path := useExtraCAPath(t)
++	ca := newTestCert(t, "ca", true, nil)
++	other := newTestCert(t, "other", true, nil)
++
++	state, err := rpcGetExtraCA()
++	if err != nil || len(state.Certificates) != 0 || state.RestartNeeded || state.Path != path {
++		t.Fatalf("empty state: %+v, %v", state, err)
++	}
++
++	// Text around the certificates is not written.
++	state, err = rpcSetExtraCA(joinPEM([]byte("my notes\n"), ca.pem, other.pem, []byte("trailing\n")))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(state.Certificates) != 2 || !state.RestartNeeded {
++		t.Fatalf("saved state: %+v", state)
++	}
++	data, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if strings.Contains(string(data), "notes") || strings.Count(string(data), "BEGIN CERTIFICATE") != 2 {
++		t.Fatalf("file content: %q", data)
++	}
++	if info, _ := os.Stat(path); info.Mode().Perm() != 0o600 {
++		t.Fatalf("mode %v", info.Mode().Perm())
++	}
++	if entries, _ := os.ReadDir(filepath.Dir(path)); len(entries) != 1 {
++		t.Fatalf("temporary files left behind: %v", entries)
++	}
++
++	// The running app loaded the same certificates: nothing to restart.
++	_, res := rootPoolWithExtraCA(path)
++	extraCALoaded = res.fingerprints
++	if state, _ = rpcGetExtraCA(); state.RestartNeeded {
++		t.Fatal("restart needed although the app loaded this file")
++	}
++
++	state, err = rpcRemoveExtraCA()
++	if err != nil || len(state.Certificates) != 0 || !state.RestartNeeded {
++		t.Fatalf("removed state: %+v, %v", state, err)
++	}
++	if _, err := os.Lstat(path); !os.IsNotExist(err) {
++		t.Fatalf("file still there: %v", err)
++	}
++	if _, err := rpcRemoveExtraCA(); err != nil {
++		t.Fatalf("removing nothing failed: %v", err)
++	}
++}
++
++func TestExtraCASaveRefusesWhatTheLoaderWouldSkip(t *testing.T) {
++	path := useExtraCAPath(t)
++	leaf := newTestCert(t, "leaf", false, nil)
++	if _, err := rpcSetExtraCA(string(leaf.pem)); err == nil {
++		t.Fatal("saved a certificate that is not a CA")
++	}
++	if _, err := rpcSetExtraCA("garbage"); err == nil {
++		t.Fatal("saved garbage")
++	}
++	if _, err := os.Lstat(path); !os.IsNotExist(err) {
++		t.Fatalf("a file was written: %v", err)
++	}
++}
++
++func TestExtraCASavesAnExpiredCertificate(t *testing.T) {
++	useExtraCAPath(t)
++	ca := newTestCertValid(t, "old", true, nil, time.Now().Add(-72*time.Hour), time.Now().Add(-48*time.Hour))
++	state, err := rpcSetExtraCA(string(ca.pem))
++	if err != nil || len(state.Certificates) != 1 || !state.Certificates[0].NotAfter.Before(time.Now()) {
++		t.Fatalf("%+v, %v", state, err)
++	}
++}
++
++func TestExtraCAShowsAFilePlacedOverSSH(t *testing.T) {
++	path := useExtraCAPath(t)
++	ca := newTestCert(t, "ca", true, nil)
++	leaf := newTestCert(t, "leaf", false, ca)
++	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(path, []byte(joinPEM(ca.pem, leaf.pem)), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	state, _ := rpcGetExtraCA()
++	if len(state.Certificates) != 2 || state.Certificates[1].Problem != string(extraCANotCA) || !state.RestartNeeded {
++		t.Fatalf("%+v", state)
++	}
++}
++
++func TestExtraCAWritesNeverFollowASymlink(t *testing.T) {
++	path := useExtraCAPath(t)
++	ca := newTestCert(t, "ca", true, nil)
++	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	target := filepath.Join(t.TempDir(), "elsewhere.pem")
++	if err := os.WriteFile(target, []byte("untouched"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(target, path); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := rpcSetExtraCA(string(ca.pem)); err == nil {
++		t.Fatal("saved over a symlink")
++	}
++	if _, err := rpcRemoveExtraCA(); err == nil {
++		t.Fatal("removed a symlink")
++	}
++	if got, _ := os.ReadFile(target); string(got) != "untouched" {
++		t.Fatalf("the link target changed: %q", got)
++	}
++	if info, _ := os.Lstat(path); info.Mode()&os.ModeSymlink == 0 {
++		t.Fatal("the symlink was replaced")
++	}
++}
++
++func TestExtraCAFailedWriteKeepsTheOldFile(t *testing.T) {
++	if os.Geteuid() == 0 {
++		t.Skip("root can write into a read-only directory")
++	}
++	path := useExtraCAPath(t)
++	first := newTestCert(t, "first", true, nil)
++	second := newTestCert(t, "second", true, nil)
++	if _, err := rpcSetExtraCA(string(first.pem)); err != nil {
++		t.Fatal(err)
++	}
++	before, _ := os.ReadFile(path)
++	dir := filepath.Dir(path)
++	if err := os.Chmod(dir, 0o500); err != nil {
++		t.Fatal(err)
++	}
++	defer func() { _ = os.Chmod(dir, 0o755) }()
++	if _, err := rpcSetExtraCA(string(second.pem)); err == nil {
++		t.Fatal("the write succeeded in a read-only directory")
++	}
++	if after, _ := os.ReadFile(path); string(after) != string(before) {
++		t.Fatal("the old file changed")
++	}
++}
+diff --git a/extra_ca_test.go b/extra_ca_test.go
+index dc9ed144..8362c519 100644
+--- a/extra_ca_test.go
++++ b/extra_ca_test.go
+@@ -30,6 +30,11 @@ type testCert struct {
+ }
+ 
+ func newTestCert(t *testing.T, name string, isCA bool, parent *testCert) *testCert {
++	t.Helper()
++	return newTestCertValid(t, name, isCA, parent, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
++}
++
++func newTestCertValid(t *testing.T, name string, isCA bool, parent *testCert, notBefore, notAfter time.Time) *testCert {
+ 	t.Helper()
+ 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+ 	if err != nil {
+@@ -38,8 +43,8 @@ func newTestCert(t *testing.T, name string, isCA bool, parent *testCert) *testCe
+ 	tmpl := &x509.Certificate{
+ 		SerialNumber:          big.NewInt(time.Now().UnixNano()),
+ 		Subject:               pkix.Name{CommonName: name},
+-		NotBefore:             time.Now().Add(-time.Hour),
+-		NotAfter:              time.Now().Add(time.Hour),
++		NotBefore:             notBefore,
++		NotAfter:              notAfter,
+ 		BasicConstraintsValid: true,
+ 		IsCA:                  isCA,
+ 	}
+diff --git a/jsonrpc.go b/jsonrpc.go
+index 30c40fe1..a05fd59f 100644
+--- a/jsonrpc.go
++++ b/jsonrpc.go
+@@ -1718,6 +1718,10 @@ var rpcHandlers = map[string]RPCHandler{
+ 	"getCameraState":             {Func: rpcGetCameraState},
+ 	"getMicrophoneState":         {Func: rpcGetMicrophoneState},
+ 	"setCloudUrl":                {Func: rpcSetCloudUrl, Params: []string{"apiUrl", "appUrl"}},
++	"checkExtraCA":               {Func: rpcCheckExtraCA, Params: []string{"pem"}, Role: APIRoleWebUI},
++	"getExtraCA":                 {Func: rpcGetExtraCA, Role: APIRoleWebUI},
++	"setExtraCA":                 {Func: rpcSetExtraCA, Params: []string{"pem"}, Role: APIRoleWebUI},
++	"removeExtraCA":              {Func: rpcRemoveExtraCA, Role: APIRoleWebUI},
+ 	"startCloudAdoption":         {Func: rpcStartCloudAdoption, Role: APIRoleWebUI},
+ 	"getKeyboardLayout":          {Func: rpcGetKeyboardLayout, Role: APIRoleView},
+ 	"setKeyboardLayout":          {Func: rpcSetKeyboardLayout, Params: []string{"layout"}},
+diff --git a/ui/localization/messages/cy.json b/ui/localization/messages/cy.json
+index efdb4f48..1f247a3f 100644
+--- a/ui/localization/messages/cy.json
++++ b/ui/localization/messages/cy.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "Rheolydd Pŵer DC",
+     "extensions_dc_power_control_description": "Rheoli eich estyniad Pŵer DC",
+     "extensions_popover_extensions": "Estyniadau",
++    "extra_ca_authority": "Awdurdod tystysgrifau",
++    "extra_ca_badge_active": "Gweithredol",
++    "extra_ca_badge_expired": "Wedi dod i ben",
++    "extra_ca_badge_expiring": "Yn dod i ben cyn bo hir",
++    "extra_ca_badge_pending": "Ddim yn weithredol eto",
++    "extra_ca_certificate": "Tystysgrif",
++    "extra_ca_certificate_of": "Tystysgrif {index} o {total}",
++    "extra_ca_check": "Gwirio'r dystysgrif",
++    "extra_ca_check_failed": "Methu gwirio'r dystysgrif: {error}",
++    "extra_ca_clear": "Clirio",
++    "extra_ca_description": "Y ymddiriedir ynddo ar gyfer pob cysylltiad diogel allan o'r ddyfais hon, ac eithrio MQTT.",
++    "extra_ca_error_builtin": "Mae'r ddyfais yn ymddiried yn y dystysgrif hon yn barod",
++    "extra_ca_error_duplicate": "Mae'r un dystysgrif wedi'i rhestru ddwywaith",
++    "extra_ca_error_empty": "Gludwch neu uwchlwythwch dystysgrif yn gyntaf",
++    "extra_ca_error_invalid": "Nid tystysgrif PEM yw hon",
++    "extra_ca_error_not_ca_one": "Nid awdurdod tystysgrifau yw'r dystysgrif hon",
++    "extra_ca_error_not_ca_some": "Nid yw {count} o {total} tystysgrif yn awdurdodau tystysgrifau",
++    "extra_ca_error_other_block": "Dilëwch bopeth heblaw tystysgrifau, fel allwedd breifat",
++    "extra_ca_error_too_large": "Mae hwn yn fwy nag 1 MiB",
++    "extra_ca_expired_ago": "Daeth i ben {duration} yn ôl. Ddim yn gweithio.",
++    "extra_ca_expired_detail": "Mae'r ddyfais yn gwrthod pob gweinydd sy'n dibynnu ar y dystysgrif hon, felly mae cysylltiad Cloud a mewngofnodi'n methu nawr. Amnewidiwch hi â thystysgrif gyfredol.",
++    "extra_ca_expired_on": "Daeth i ben",
++    "extra_ca_expired_today": "Daeth i ben heddiw. Ddim yn gweithio.",
++    "extra_ca_expires": "Yn dod i ben",
++    "extra_ca_expiring_detail": "Mae cysylltiadau'n iawn heddiw. Ar {date} bydd y ddyfais yn dechrau gwrthod gweinyddion sy'n dibynnu arni. Amnewidiwch hi cyn hynny.",
++    "extra_ca_expiring_left": "Yn dal i weithio, {duration} ar ôl.",
++    "extra_ca_file_failed": "Doedd dim modd darllen y ffeil.",
++    "extra_ca_footer": "Dyma'r un ffeil y gallwch ei rheoli dros SSH yn {path}. Mae newid a wneir yno'n ymddangos yma ar unwaith ac yn dod i rym ar ôl i'r ddyfais ailgychwyn. Mae'r gwreiddiau adeiledig yn parhau i gael eu hymddiried.",
++    "extra_ca_found_many": "Cafwyd hyd i {count} tystysgrif",
++    "extra_ca_found_one": "Cafwyd hyd i 1 dystysgrif",
++    "extra_ca_installed_count": "{count} tystysgrif yn {path}.",
++    "extra_ca_installed_many": "Awdurdodau tystysgrifau wedi'u gosod",
++    "extra_ca_installed_one": "Awdurdod tystysgrifau wedi'i osod",
++    "extra_ca_installed_path": "Wedi'i gadw yn {path}.",
++    "extra_ca_intro_description": "Dim wedi'i ychwanegu. Dim ond ei wreiddiau adeiledig y mae'r ddyfais yn ymddiried ynddynt. Ychwanegwch eich un chi i gyrraedd gwasanaethau y tu ôl i awdurdod tystysgrifau preifat. Ymddiriedir ynddo ar gyfer pob cysylltiad diogel allan o'r ddyfais hon (Cloud, mewngofnodi, diweddariadau, Tailscale, NetBird), ac eithrio MQTT.",
++    "extra_ca_intro_title": "Ymddiried mewn awdurdod tystysgrifau preifat",
++    "extra_ca_issuer": "Cyhoeddwr",
++    "extra_ca_load_failed": "Methu llwytho gosodiadau'r awdurdod tystysgrifau: {error}",
++    "extra_ca_no": "Nac ydy",
++    "extra_ca_notice_active": "Gweithredol. Mae cysylltiadau diogel allan o'r ddyfais hon yn ymddiried yn yr awdurdod tystysgrifau hwn, ac eithrio MQTT.",
++    "extra_ca_notice_pending": "Yn dod i rym ar ôl i'r ddyfais ailgychwyn",
++    "extra_ca_notice_rebooting": "Yn ailgychwyn y ddyfais",
++    "extra_ca_pem_description": "Gludwch un dystysgrif, neu sawl un mewn un ffeil.",
++    "extra_ca_pem_label": "Tystysgrif (PEM)",
++    "extra_ca_reboot_now": "Ailgychwyn nawr",
++    "extra_ca_remove": "Dileu",
++    "extra_ca_remove_description": "Mae pob cysylltiad allan yn mynd yn ôl i'r gwreiddiau adeiledig. Ni fydd unrhyw beth sy'n dibynnu ar yr awdurdod hwn, fel eich Cloud neu fewngofnodi, yn cysylltu ar ôl i'r ddyfais ailgychwyn.",
++    "extra_ca_remove_failed": "Methu dileu'r dystysgrif: {error}",
++    "extra_ca_remove_title": "Dileu'r awdurdod tystysgrifau hwn?",
++    "extra_ca_save": "Cadw",
++    "extra_ca_save_expired": "Cadw'r dystysgrif sydd wedi dod i ben beth bynnag",
++    "extra_ca_save_failed": "Methu cadw'r dystysgrif: {error}",
++    "extra_ca_saved_many": "{count} tystysgrif",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "Pwnc",
++    "extra_ca_title": "Awdurdod tystysgrifau ychwanegol y ymddiriedir ynddo",
++    "extra_ca_upload": "Uwchlwytho ffeil",
++    "extra_ca_yes": "Ydy",
+     "general_app_version": "Ap: {version}",
+     "general_auto_update_description": "Yn gosod fersiynau newydd pan gânt eu rhyddhau.",
+     "general_auto_update_description_os_services": "Yn gosod fersiynau newydd o JetKVM, ac o OS Services ar y cyfrifiadur targed.",
+diff --git a/ui/localization/messages/da.json b/ui/localization/messages/da.json
+index 55660071..3617c059 100644
+--- a/ui/localization/messages/da.json
++++ b/ui/localization/messages/da.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "DC-strømstyring",
+     "extensions_dc_power_control_description": "Styr din DC-strømforlænger",
+     "extensions_popover_extensions": "Udvidelser",
++    "extra_ca_authority": "Certifikatudsteder",
++    "extra_ca_badge_active": "Aktiv",
++    "extra_ca_badge_expired": "Udløbet",
++    "extra_ca_badge_expiring": "Udløber snart",
++    "extra_ca_badge_pending": "Endnu ikke aktiv",
++    "extra_ca_certificate": "Certifikat",
++    "extra_ca_certificate_of": "Certifikat {index} af {total}",
++    "extra_ca_check": "Kontroller certifikat",
++    "extra_ca_check_failed": "Certifikatet kunne ikke kontrolleres: {error}",
++    "extra_ca_clear": "Ryd",
++    "extra_ca_description": "Betroet til alle udgående sikre forbindelser fra denne enhed, undtagen MQTT.",
++    "extra_ca_error_builtin": "Enheden stoler allerede på dette certifikat",
++    "extra_ca_error_duplicate": "Det samme certifikat står to gange",
++    "extra_ca_error_empty": "Indsæt eller upload først et certifikat",
++    "extra_ca_error_invalid": "Det er ikke et PEM-certifikat",
++    "extra_ca_error_not_ca_one": "Dette certifikat er ikke en certifikatudsteder",
++    "extra_ca_error_not_ca_some": "{count} af {total} certifikater er ikke certifikatudstedere",
++    "extra_ca_error_other_block": "Fjern alt andet end certifikater, for eksempel en privat nøgle",
++    "extra_ca_error_too_large": "Det er større end 1 MiB",
++    "extra_ca_expired_ago": "Udløb for {duration} siden. Virker ikke.",
++    "extra_ca_expired_detail": "Enheden afviser alle servere, der bygger på dette certifikat, så Cloud-forbindelsen og login mislykkes nu. Erstat det med et gyldigt certifikat.",
++    "extra_ca_expired_on": "Udløb",
++    "extra_ca_expired_today": "Udløb i dag. Virker ikke.",
++    "extra_ca_expires": "Udløber",
++    "extra_ca_expiring_detail": "Forbindelser virker i dag. Den {date} begynder enheden at afvise servere, der bygger på det. Erstat det inden da.",
++    "extra_ca_expiring_left": "Virker stadig, {duration} tilbage.",
++    "extra_ca_file_failed": "Filen kunne ikke læses.",
++    "extra_ca_footer": "Det er den samme fil, som du kan styre over SSH i {path}. En ændring dér vises straks her og træder i kraft, når enheden genstarter. De indbyggede rodcertifikater forbliver betroede.",
++    "extra_ca_found_many": "{count} certifikater fundet",
++    "extra_ca_found_one": "1 certifikat fundet",
++    "extra_ca_installed_count": "{count} certifikater i {path}.",
++    "extra_ca_installed_many": "Installerede certifikatudstedere",
++    "extra_ca_installed_one": "Installeret certifikatudsteder",
++    "extra_ca_installed_path": "Gemt i {path}.",
++    "extra_ca_intro_description": "Ingen tilføjet. Enheden stoler kun på sine indbyggede rodcertifikater. Tilføj din egen for at nå tjenester bag en privat certifikatudsteder. Den er betroet til alle udgående sikre forbindelser fra denne enhed (Cloud, login, opdateringer, Tailscale, NetBird), undtagen MQTT.",
++    "extra_ca_intro_title": "Stol på en privat certifikatudsteder",
++    "extra_ca_issuer": "Udsteder",
++    "extra_ca_load_failed": "Indstillingerne for certifikatudstederen kunne ikke indlæses: {error}",
++    "extra_ca_no": "Nej",
++    "extra_ca_notice_active": "Aktiv. Udgående sikre forbindelser fra denne enhed stoler på denne certifikatudsteder, undtagen MQTT.",
++    "extra_ca_notice_pending": "Træder i kraft, når enheden genstarter",
++    "extra_ca_notice_rebooting": "Genstarter enheden",
++    "extra_ca_pem_description": "Indsæt ét certifikat, eller flere i én fil.",
++    "extra_ca_pem_label": "Certifikat (PEM)",
++    "extra_ca_reboot_now": "Genstart nu",
++    "extra_ca_remove": "Fjern",
++    "extra_ca_remove_description": "Alle udgående forbindelser går tilbage til de indbyggede rodcertifikater. Alt, der bygger på denne udsteder, som din Cloud eller login, kan ikke forbinde, når enheden er genstartet.",
++    "extra_ca_remove_failed": "Certifikatet kunne ikke fjernes: {error}",
++    "extra_ca_remove_title": "Fjern denne certifikatudsteder?",
++    "extra_ca_save": "Gem",
++    "extra_ca_save_expired": "Gem det udløbne certifikat alligevel",
++    "extra_ca_save_failed": "Certifikatet kunne ikke gemmes: {error}",
++    "extra_ca_saved_many": "{count} certifikater",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "Emne",
++    "extra_ca_title": "Ekstra betroet certifikatudsteder",
++    "extra_ca_upload": "Upload fil",
++    "extra_ca_yes": "Ja",
+     "general_app_version": "App: {version}",
+     "general_auto_update_description": "Installerer nye versioner, når de udkommer.",
+     "general_auto_update_description_os_services": "Installerer nye versioner af JetKVM og af OS Services på målcomputeren.",
+diff --git a/ui/localization/messages/de.json b/ui/localization/messages/de.json
+index d2cca1e6..7e85ecc2 100644
+--- a/ui/localization/messages/de.json
++++ b/ui/localization/messages/de.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "Gleichstromsteuerung",
+     "extensions_dc_power_control_description": "Steuern Sie Ihre DC-Stromerweiterung",
+     "extensions_popover_extensions": "Erweiterungen",
++    "extra_ca_authority": "Zertifizierungsstelle",
++    "extra_ca_badge_active": "Aktiv",
++    "extra_ca_badge_expired": "Abgelaufen",
++    "extra_ca_badge_expiring": "Läuft bald ab",
++    "extra_ca_badge_pending": "Noch nicht aktiv",
++    "extra_ca_certificate": "Zertifikat",
++    "extra_ca_certificate_of": "Zertifikat {index} von {total}",
++    "extra_ca_check": "Zertifikat prüfen",
++    "extra_ca_check_failed": "Das Zertifikat konnte nicht geprüft werden: {error}",
++    "extra_ca_clear": "Leeren",
++    "extra_ca_description": "Wird für jede ausgehende sichere Verbindung dieses Geräts als vertrauenswürdig behandelt, außer für MQTT.",
++    "extra_ca_error_builtin": "Das Gerät vertraut diesem Zertifikat bereits",
++    "extra_ca_error_duplicate": "Dasselbe Zertifikat ist doppelt aufgeführt",
++    "extra_ca_error_empty": "Fügen Sie zuerst ein Zertifikat ein oder laden Sie eines hoch",
++    "extra_ca_error_invalid": "Das ist kein PEM-Zertifikat",
++    "extra_ca_error_not_ca_one": "Dieses Zertifikat ist keine Zertifizierungsstelle",
++    "extra_ca_error_not_ca_some": "{count} von {total} Zertifikaten sind keine Zertifizierungsstellen",
++    "extra_ca_error_other_block": "Entfernen Sie alles außer Zertifikaten, zum Beispiel einen privaten Schlüssel",
++    "extra_ca_error_too_large": "Das ist größer als 1 MiB",
++    "extra_ca_expired_ago": "Vor {duration} abgelaufen. Funktioniert nicht.",
++    "extra_ca_expired_detail": "Das Gerät lehnt jeden Server ab, der sich auf dieses Zertifikat stützt, daher scheitern die Cloud-Verbindung und die Anmeldung jetzt. Ersetzen Sie es durch ein gültiges Zertifikat.",
++    "extra_ca_expired_on": "Abgelaufen",
++    "extra_ca_expired_today": "Heute abgelaufen. Funktioniert nicht.",
++    "extra_ca_expires": "Läuft ab",
++    "extra_ca_expiring_detail": "Verbindungen funktionieren heute noch. Am {date} lehnt das Gerät Server ab, die sich darauf stützen. Ersetzen Sie es vorher.",
++    "extra_ca_expiring_left": "Funktioniert noch, noch {duration}.",
++    "extra_ca_file_failed": "Die Datei konnte nicht gelesen werden.",
++    "extra_ca_footer": "Das ist dieselbe Datei, die Sie per SSH unter {path} verwalten können. Eine dortige Änderung erscheint hier sofort und wirkt nach dem Neustart des Geräts. Die eingebauten Stammzertifikate bleiben vertrauenswürdig.",
++    "extra_ca_found_many": "{count} Zertifikate gefunden",
++    "extra_ca_found_one": "1 Zertifikat gefunden",
++    "extra_ca_installed_count": "{count} Zertifikate in {path}.",
++    "extra_ca_installed_many": "Installierte Zertifizierungsstellen",
++    "extra_ca_installed_one": "Installierte Zertifizierungsstelle",
++    "extra_ca_installed_path": "Gespeichert in {path}.",
++    "extra_ca_intro_description": "Keine hinzugefügt. Das Gerät vertraut nur seinen eingebauten Stammzertifikaten. Fügen Sie Ihre eigene hinzu, um Dienste hinter einer privaten Zertifizierungsstelle zu erreichen. Ihr wird für alle ausgehenden sicheren Verbindungen dieses Geräts vertraut (Cloud, Anmeldung, Updates, Tailscale, NetBird), außer für MQTT.",
++    "extra_ca_intro_title": "Einer privaten Zertifizierungsstelle vertrauen",
++    "extra_ca_issuer": "Aussteller",
++    "extra_ca_load_failed": "Die Einstellungen der Zertifizierungsstelle konnten nicht geladen werden: {error}",
++    "extra_ca_no": "Nein",
++    "extra_ca_notice_active": "Aktiv. Ausgehende sichere Verbindungen dieses Geräts vertrauen dieser Zertifizierungsstelle, außer MQTT.",
++    "extra_ca_notice_pending": "Wirkt nach dem Neustart des Geräts",
++    "extra_ca_notice_rebooting": "Gerät wird neu gestartet",
++    "extra_ca_pem_description": "Fügen Sie ein Zertifikat ein, oder mehrere in einer Datei.",
++    "extra_ca_pem_label": "Zertifikat (PEM)",
++    "extra_ca_reboot_now": "Jetzt neu starten",
++    "extra_ca_remove": "Entfernen",
++    "extra_ca_remove_description": "Alle ausgehenden Verbindungen verwenden wieder die eingebauten Stammzertifikate. Alles, was sich auf diese Stelle stützt, etwa Ihre Cloud oder die Anmeldung, verbindet sich nach dem Neustart des Geräts nicht mehr.",
++    "extra_ca_remove_failed": "Das Zertifikat konnte nicht entfernt werden: {error}",
++    "extra_ca_remove_title": "Diese Zertifizierungsstelle entfernen?",
++    "extra_ca_save": "Speichern",
++    "extra_ca_save_expired": "Abgelaufenes Zertifikat trotzdem speichern",
++    "extra_ca_save_failed": "Das Zertifikat konnte nicht gespeichert werden: {error}",
++    "extra_ca_saved_many": "{count} Zertifikate",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "Inhaber",
++    "extra_ca_title": "Zusätzliche vertrauenswürdige Zertifizierungsstelle",
++    "extra_ca_upload": "Datei hochladen",
++    "extra_ca_yes": "Ja",
+     "general_app_version": "App: {version}",
+     "general_auto_update_description": "Installiert neue Versionen, sobald sie erscheinen.",
+     "general_auto_update_description_os_services": "Installiert neue Versionen von JetKVM und von OS Services auf dem Zielcomputer.",
+diff --git a/ui/localization/messages/en.json b/ui/localization/messages/en.json
+index 8df67512..24908005 100644
+--- a/ui/localization/messages/en.json
++++ b/ui/localization/messages/en.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "DC Power Control",
+     "extensions_dc_power_control_description": "Control your DC Power extension",
+     "extensions_popover_extensions": "Extensions",
++    "extra_ca_authority": "Certificate authority",
++    "extra_ca_badge_active": "Active",
++    "extra_ca_badge_expired": "Expired",
++    "extra_ca_badge_expiring": "Expiring soon",
++    "extra_ca_badge_pending": "Not active yet",
++    "extra_ca_certificate": "Certificate",
++    "extra_ca_certificate_of": "Certificate {index} of {total}",
++    "extra_ca_check": "Check certificate",
++    "extra_ca_check_failed": "Failed to check the certificate: {error}",
++    "extra_ca_clear": "Clear",
++    "extra_ca_description": "Trusted for every outbound secure connection from this device, except MQTT.",
++    "extra_ca_error_builtin": "The device trusts this certificate already",
++    "extra_ca_error_duplicate": "The same certificate is listed twice",
++    "extra_ca_error_empty": "Paste or upload a certificate first",
++    "extra_ca_error_invalid": "This is not a PEM certificate",
++    "extra_ca_error_not_ca_one": "This certificate is not a certificate authority",
++    "extra_ca_error_not_ca_some": "{count} of {total} certificates are not certificate authorities",
++    "extra_ca_error_other_block": "Remove everything except certificates, such as a private key",
++    "extra_ca_error_too_large": "This is larger than 1 MiB",
++    "extra_ca_expired_ago": "Expired {duration} ago. Not working.",
++    "extra_ca_expired_detail": "The device rejects every server that relies on this certificate, so the cloud connection and sign-in fail now. Replace it with a current certificate.",
++    "extra_ca_expired_on": "Expired",
++    "extra_ca_expired_today": "Expired today. Not working.",
++    "extra_ca_expires": "Expires",
++    "extra_ca_expiring_detail": "Connections are fine today. On {date} the device starts rejecting servers that rely on it. Replace it before then.",
++    "extra_ca_expiring_left": "Still working, {duration} left.",
++    "extra_ca_file_failed": "The file could not be read.",
++    "extra_ca_footer": "This is the same file you can manage over SSH at {path}. A change made there shows up here at once and takes effect after the device reboots. The built-in roots stay trusted.",
++    "extra_ca_found_many": "{count} certificates found",
++    "extra_ca_found_one": "1 certificate found",
++    "extra_ca_installed_count": "{count} certificates in {path}.",
++    "extra_ca_installed_many": "Installed certificate authorities",
++    "extra_ca_installed_one": "Installed certificate authority",
++    "extra_ca_installed_path": "Saved to {path}.",
++    "extra_ca_intro_description": "None added. The device trusts only its built-in roots. Add your own to reach services behind a private certificate authority. It is trusted for all outbound secure connections from this device (cloud, sign-in, updates, Tailscale, NetBird), except MQTT.",
++    "extra_ca_intro_title": "Trust a private certificate authority",
++    "extra_ca_issuer": "Issuer",
++    "extra_ca_load_failed": "Failed to load the certificate authority settings: {error}",
++    "extra_ca_no": "No",
++    "extra_ca_notice_active": "Active. Outbound secure connections from this device trust this certificate authority, except MQTT.",
++    "extra_ca_notice_pending": "Takes effect after the device reboots",
++    "extra_ca_notice_rebooting": "Rebooting the device",
++    "extra_ca_pem_description": "Paste one certificate, or several in one file.",
++    "extra_ca_pem_label": "Certificate (PEM)",
++    "extra_ca_reboot_now": "Reboot now",
++    "extra_ca_remove": "Remove",
++    "extra_ca_remove_description": "All outbound connections go back to the built-in roots. Anything that relies on this authority, such as your cloud or sign-in, will not connect after the device reboots.",
++    "extra_ca_remove_failed": "Failed to remove the certificate: {error}",
++    "extra_ca_remove_title": "Remove this certificate authority?",
++    "extra_ca_save": "Save",
++    "extra_ca_save_expired": "Save expired certificate anyway",
++    "extra_ca_save_failed": "Failed to save the certificate: {error}",
++    "extra_ca_saved_many": "{count} certificates",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "Subject",
++    "extra_ca_title": "Additional trusted certificate authority",
++    "extra_ca_upload": "Upload file",
++    "extra_ca_yes": "Yes",
+     "general_app_version": "App: {version}",
+     "general_auto_update_description": "Installs new versions when they are released.",
+     "general_auto_update_description_os_services": "Installs new versions of JetKVM, and of OS Services on the target computer.",
+diff --git a/ui/localization/messages/es.json b/ui/localization/messages/es.json
+index 39ffb3ed..c90186da 100644
+--- a/ui/localization/messages/es.json
++++ b/ui/localization/messages/es.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "Control de potencia de CC",
+     "extensions_dc_power_control_description": "Controle su extensión de alimentación de CC",
+     "extensions_popover_extensions": "Extensiones",
++    "extra_ca_authority": "Entidad de certificación",
++    "extra_ca_badge_active": "Activa",
++    "extra_ca_badge_expired": "Caducado",
++    "extra_ca_badge_expiring": "Caduca pronto",
++    "extra_ca_badge_pending": "Aún no activa",
++    "extra_ca_certificate": "Certificado",
++    "extra_ca_certificate_of": "Certificado {index} de {total}",
++    "extra_ca_check": "Comprobar certificado",
++    "extra_ca_check_failed": "Error al comprobar el certificado: {error}",
++    "extra_ca_clear": "Borrar",
++    "extra_ca_description": "Se confía en ella para toda conexión segura saliente de este dispositivo, excepto MQTT.",
++    "extra_ca_error_builtin": "El dispositivo ya confía en este certificado",
++    "extra_ca_error_duplicate": "El mismo certificado aparece dos veces",
++    "extra_ca_error_empty": "Pegue o suba primero un certificado",
++    "extra_ca_error_invalid": "Esto no es un certificado PEM",
++    "extra_ca_error_not_ca_one": "Este certificado no es una entidad de certificación",
++    "extra_ca_error_not_ca_some": "{count} de {total} certificados no son entidades de certificación",
++    "extra_ca_error_other_block": "Quite todo excepto los certificados, como una clave privada",
++    "extra_ca_error_too_large": "Esto supera 1 MiB",
++    "extra_ca_expired_ago": "Caducó hace {duration}. No funciona.",
++    "extra_ca_expired_detail": "El dispositivo rechaza todos los servidores que dependen de este certificado, así que la conexión a Cloud y el inicio de sesión fallan ahora. Sustitúyalo por un certificado vigente.",
++    "extra_ca_expired_on": "Caducó",
++    "extra_ca_expired_today": "Caducó hoy. No funciona.",
++    "extra_ca_expires": "Caduca",
++    "extra_ca_expiring_detail": "Las conexiones funcionan hoy. El {date} el dispositivo empezará a rechazar los servidores que dependen de él. Sustitúyalo antes.",
++    "extra_ca_expiring_left": "Aún funciona, quedan {duration}.",
++    "extra_ca_file_failed": "No se pudo leer el archivo.",
++    "extra_ca_footer": "Es el mismo archivo que puede gestionar por SSH en {path}. Un cambio hecho allí aparece aquí al instante y surte efecto tras reiniciar el dispositivo. Los certificados raíz integrados siguen siendo de confianza.",
++    "extra_ca_found_many": "{count} certificados encontrados",
++    "extra_ca_found_one": "1 certificado encontrado",
++    "extra_ca_installed_count": "{count} certificados en {path}.",
++    "extra_ca_installed_many": "Entidades de certificación instaladas",
++    "extra_ca_installed_one": "Entidad de certificación instalada",
++    "extra_ca_installed_path": "Guardado en {path}.",
++    "extra_ca_intro_description": "No se ha añadido ninguna. El dispositivo solo confía en sus certificados raíz integrados. Añada la suya para llegar a servicios tras una entidad de certificación privada. Se confía en ella para todas las conexiones seguras salientes de este dispositivo (Cloud, inicio de sesión, actualizaciones, Tailscale, NetBird), excepto MQTT.",
++    "extra_ca_intro_title": "Confiar en una entidad de certificación privada",
++    "extra_ca_issuer": "Emisor",
++    "extra_ca_load_failed": "Error al cargar los ajustes de la entidad de certificación: {error}",
++    "extra_ca_no": "No",
++    "extra_ca_notice_active": "Activa. Las conexiones seguras salientes de este dispositivo confían en esta entidad de certificación, excepto MQTT.",
++    "extra_ca_notice_pending": "Surte efecto después de reiniciar el dispositivo",
++    "extra_ca_notice_rebooting": "Reiniciando el dispositivo",
++    "extra_ca_pem_description": "Pegue un certificado, o varios en un archivo.",
++    "extra_ca_pem_label": "Certificado (PEM)",
++    "extra_ca_reboot_now": "Reiniciar ahora",
++    "extra_ca_remove": "Quitar",
++    "extra_ca_remove_description": "Todas las conexiones salientes vuelven a los certificados raíz integrados. Lo que dependa de esta entidad, como su Cloud o el inicio de sesión, no se conectará tras reiniciar el dispositivo.",
++    "extra_ca_remove_failed": "Error al quitar el certificado: {error}",
++    "extra_ca_remove_title": "¿Quitar esta entidad de certificación?",
++    "extra_ca_save": "Guardar",
++    "extra_ca_save_expired": "Guardar el certificado caducado de todos modos",
++    "extra_ca_save_failed": "Error al guardar el certificado: {error}",
++    "extra_ca_saved_many": "{count} certificados",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "Sujeto",
++    "extra_ca_title": "Entidad de certificación de confianza adicional",
++    "extra_ca_upload": "Subir archivo",
++    "extra_ca_yes": "Sí",
+     "general_app_version": "Aplicación: {version}",
+     "general_auto_update_description": "Instala las versiones nuevas cuando se publican.",
+     "general_auto_update_description_os_services": "Instala las versiones nuevas de JetKVM y de OS Services en el ordenador de destino.",
+diff --git a/ui/localization/messages/fr.json b/ui/localization/messages/fr.json
+index ba1d2159..d83971d7 100644
+--- a/ui/localization/messages/fr.json
++++ b/ui/localization/messages/fr.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "Contrôle de l'alimentation CC",
+     "extensions_dc_power_control_description": "Contrôlez votre extension d'alimentation CC",
+     "extensions_popover_extensions": "Extensions",
++    "extra_ca_authority": "Autorité de certification",
++    "extra_ca_badge_active": "Active",
++    "extra_ca_badge_expired": "Expiré",
++    "extra_ca_badge_expiring": "Expire bientôt",
++    "extra_ca_badge_pending": "Pas encore active",
++    "extra_ca_certificate": "Certificat",
++    "extra_ca_certificate_of": "Certificat {index} sur {total}",
++    "extra_ca_check": "Vérifier le certificat",
++    "extra_ca_check_failed": "Échec de la vérification du certificat : {error}",
++    "extra_ca_clear": "Effacer",
++    "extra_ca_description": "Approuvée pour toute connexion sécurisée sortante de cet appareil, sauf MQTT.",
++    "extra_ca_error_builtin": "L'appareil fait déjà confiance à ce certificat",
++    "extra_ca_error_duplicate": "Le même certificat apparaît deux fois",
++    "extra_ca_error_empty": "Collez ou téléversez d'abord un certificat",
++    "extra_ca_error_invalid": "Ce n'est pas un certificat PEM",
++    "extra_ca_error_not_ca_one": "Ce certificat n'est pas une autorité de certification",
++    "extra_ca_error_not_ca_some": "{count} certificats sur {total} ne sont pas des autorités de certification",
++    "extra_ca_error_other_block": "Supprimez tout sauf les certificats, par exemple une clé privée",
++    "extra_ca_error_too_large": "Ce contenu dépasse 1 Mio",
++    "extra_ca_expired_ago": "Expiré il y a {duration}. Ne fonctionne plus.",
++    "extra_ca_expired_detail": "L'appareil rejette tous les serveurs qui reposent sur ce certificat : la connexion au Cloud et l'authentification échouent maintenant. Remplacez-le par un certificat valide.",
++    "extra_ca_expired_on": "Expiré le",
++    "extra_ca_expired_today": "Expiré aujourd'hui. Ne fonctionne plus.",
++    "extra_ca_expires": "Expire le",
++    "extra_ca_expiring_detail": "Les connexions fonctionnent aujourd'hui. Le {date}, l'appareil commencera à rejeter les serveurs qui en dépendent. Remplacez-le avant.",
++    "extra_ca_expiring_left": "Fonctionne encore, {duration} restants.",
++    "extra_ca_file_failed": "Le fichier n'a pas pu être lu.",
++    "extra_ca_footer": "C'est le même fichier que vous pouvez gérer en SSH dans {path}. Une modification faite là-bas apparaît ici aussitôt et prend effet après le redémarrage de l'appareil. Les racines intégrées restent approuvées.",
++    "extra_ca_found_many": "{count} certificats trouvés",
++    "extra_ca_found_one": "1 certificat trouvé",
++    "extra_ca_installed_count": "{count} certificats dans {path}.",
++    "extra_ca_installed_many": "Autorités de certification installées",
++    "extra_ca_installed_one": "Autorité de certification installée",
++    "extra_ca_installed_path": "Enregistré dans {path}.",
++    "extra_ca_intro_description": "Aucune ajoutée. L'appareil ne fait confiance qu'à ses racines intégrées. Ajoutez la vôtre pour joindre des services derrière une autorité de certification privée. Elle est approuvée pour toutes les connexions sécurisées sortantes de cet appareil (Cloud, connexion, mises à jour, Tailscale, NetBird), sauf MQTT.",
++    "extra_ca_intro_title": "Faire confiance à une autorité de certification privée",
++    "extra_ca_issuer": "Émetteur",
++    "extra_ca_load_failed": "Échec du chargement des réglages de l'autorité de certification : {error}",
++    "extra_ca_no": "Non",
++    "extra_ca_notice_active": "Active. Les connexions sécurisées sortantes de cet appareil font confiance à cette autorité de certification, sauf MQTT.",
++    "extra_ca_notice_pending": "Prend effet après le redémarrage de l'appareil",
++    "extra_ca_notice_rebooting": "Redémarrage de l'appareil",
++    "extra_ca_pem_description": "Collez un certificat, ou plusieurs dans un même fichier.",
++    "extra_ca_pem_label": "Certificat (PEM)",
++    "extra_ca_reboot_now": "Redémarrer maintenant",
++    "extra_ca_remove": "Supprimer",
++    "extra_ca_remove_description": "Toutes les connexions sortantes reviennent aux racines intégrées. Tout ce qui repose sur cette autorité, comme votre Cloud ou la connexion, ne se connectera plus après le redémarrage de l'appareil.",
++    "extra_ca_remove_failed": "Échec de la suppression du certificat : {error}",
++    "extra_ca_remove_title": "Supprimer cette autorité de certification ?",
++    "extra_ca_save": "Enregistrer",
++    "extra_ca_save_expired": "Enregistrer quand même le certificat expiré",
++    "extra_ca_save_failed": "Échec de l'enregistrement du certificat : {error}",
++    "extra_ca_saved_many": "{count} certificats",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "Sujet",
++    "extra_ca_title": "Autorité de certification de confiance supplémentaire",
++    "extra_ca_upload": "Téléverser un fichier",
++    "extra_ca_yes": "Oui",
+     "general_app_version": "Application : {version}",
+     "general_auto_update_description": "Installe les nouvelles versions dès leur publication.",
+     "general_auto_update_description_os_services": "Installe les nouvelles versions de JetKVM, et d'OS Services sur l'ordinateur cible.",
+diff --git a/ui/localization/messages/it.json b/ui/localization/messages/it.json
+index 933c2aee..82591b65 100644
+--- a/ui/localization/messages/it.json
++++ b/ui/localization/messages/it.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "Controllo di potenza CC",
+     "extensions_dc_power_control_description": "Controlla la tua estensione di alimentazione CC",
+     "extensions_popover_extensions": "Estensioni",
++    "extra_ca_authority": "Autorità di certificazione",
++    "extra_ca_badge_active": "Attiva",
++    "extra_ca_badge_expired": "Scaduto",
++    "extra_ca_badge_expiring": "In scadenza",
++    "extra_ca_badge_pending": "Non ancora attiva",
++    "extra_ca_certificate": "Certificato",
++    "extra_ca_certificate_of": "Certificato {index} di {total}",
++    "extra_ca_check": "Controlla certificato",
++    "extra_ca_check_failed": "Controllo del certificato non riuscito: {error}",
++    "extra_ca_clear": "Cancella",
++    "extra_ca_description": "Attendibile per ogni connessione sicura in uscita da questo dispositivo, tranne MQTT.",
++    "extra_ca_error_builtin": "Il dispositivo si fida già di questo certificato",
++    "extra_ca_error_duplicate": "Lo stesso certificato è presente due volte",
++    "extra_ca_error_empty": "Incolla o carica prima un certificato",
++    "extra_ca_error_invalid": "Questo non è un certificato PEM",
++    "extra_ca_error_not_ca_one": "Questo certificato non è un'autorità di certificazione",
++    "extra_ca_error_not_ca_some": "{count} certificati su {total} non sono autorità di certificazione",
++    "extra_ca_error_other_block": "Rimuovi tutto tranne i certificati, ad esempio una chiave privata",
++    "extra_ca_error_too_large": "Supera 1 MiB",
++    "extra_ca_expired_ago": "Scaduto {duration} fa. Non funziona.",
++    "extra_ca_expired_detail": "Il dispositivo rifiuta ogni server che si basa su questo certificato, quindi la connessione al Cloud e l'accesso falliscono ora. Sostituiscilo con un certificato valido.",
++    "extra_ca_expired_on": "Scaduto",
++    "extra_ca_expired_today": "Scaduto oggi. Non funziona.",
++    "extra_ca_expires": "Scade",
++    "extra_ca_expiring_detail": "Le connessioni funzionano oggi. Il {date} il dispositivo inizierà a rifiutare i server che si basano su di esso. Sostituiscilo prima.",
++    "extra_ca_expiring_left": "Funziona ancora, mancano {duration}.",
++    "extra_ca_file_failed": "Impossibile leggere il file.",
++    "extra_ca_footer": "È lo stesso file che puoi gestire via SSH in {path}. Una modifica fatta lì compare subito qui e ha effetto dopo il riavvio del dispositivo. Le radici integrate restano attendibili.",
++    "extra_ca_found_many": "{count} certificati trovati",
++    "extra_ca_found_one": "1 certificato trovato",
++    "extra_ca_installed_count": "{count} certificati in {path}.",
++    "extra_ca_installed_many": "Autorità di certificazione installate",
++    "extra_ca_installed_one": "Autorità di certificazione installata",
++    "extra_ca_installed_path": "Salvato in {path}.",
++    "extra_ca_intro_description": "Nessuna aggiunta. Il dispositivo si fida solo delle radici integrate. Aggiungi la tua per raggiungere servizi dietro un'autorità di certificazione privata. È attendibile per tutte le connessioni sicure in uscita da questo dispositivo (Cloud, accesso, aggiornamenti, Tailscale, NetBird), tranne MQTT.",
++    "extra_ca_intro_title": "Considera attendibile un'autorità di certificazione privata",
++    "extra_ca_issuer": "Emittente",
++    "extra_ca_load_failed": "Caricamento delle impostazioni dell'autorità di certificazione non riuscito: {error}",
++    "extra_ca_no": "No",
++    "extra_ca_notice_active": "Attiva. Le connessioni sicure in uscita da questo dispositivo si fidano di questa autorità di certificazione, tranne MQTT.",
++    "extra_ca_notice_pending": "Ha effetto dopo il riavvio del dispositivo",
++    "extra_ca_notice_rebooting": "Riavvio del dispositivo",
++    "extra_ca_pem_description": "Incolla un certificato, o più certificati in un file.",
++    "extra_ca_pem_label": "Certificato (PEM)",
++    "extra_ca_reboot_now": "Riavvia ora",
++    "extra_ca_remove": "Rimuovi",
++    "extra_ca_remove_description": "Tutte le connessioni in uscita tornano alle radici integrate. Tutto ciò che si basa su questa autorità, come il Cloud o l'accesso, non si connetterà dopo il riavvio del dispositivo.",
++    "extra_ca_remove_failed": "Rimozione del certificato non riuscita: {error}",
++    "extra_ca_remove_title": "Rimuovere questa autorità di certificazione?",
++    "extra_ca_save": "Salva",
++    "extra_ca_save_expired": "Salva comunque il certificato scaduto",
++    "extra_ca_save_failed": "Salvataggio del certificato non riuscito: {error}",
++    "extra_ca_saved_many": "{count} certificati",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "Soggetto",
++    "extra_ca_title": "Autorità di certificazione attendibile aggiuntiva",
++    "extra_ca_upload": "Carica file",
++    "extra_ca_yes": "Sì",
+     "general_app_version": "App: {version}",
+     "general_auto_update_description": "Installa le nuove versioni quando vengono rilasciate.",
+     "general_auto_update_description_os_services": "Installa le nuove versioni di JetKVM e di OS Services sul computer di destinazione.",
+diff --git a/ui/localization/messages/ja.json b/ui/localization/messages/ja.json
+index a1b7aabc..de2a0dad 100644
+--- a/ui/localization/messages/ja.json
++++ b/ui/localization/messages/ja.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "DC電源制御",
+     "extensions_dc_power_control_description": "DC電源拡張機能を制御します",
+     "extensions_popover_extensions": "拡張機能",
++    "extra_ca_authority": "認証局",
++    "extra_ca_badge_active": "有効",
++    "extra_ca_badge_expired": "期限切れ",
++    "extra_ca_badge_expiring": "まもなく期限切れ",
++    "extra_ca_badge_pending": "まだ有効ではありません",
++    "extra_ca_certificate": "証明書",
++    "extra_ca_certificate_of": "証明書 {index} / {total}",
++    "extra_ca_check": "証明書を確認",
++    "extra_ca_check_failed": "証明書を確認できませんでした: {error}",
++    "extra_ca_clear": "クリア",
++    "extra_ca_description": "MQTT を除く、このデバイスからの外向きの安全な接続すべてで信頼されます。",
++    "extra_ca_error_builtin": "このデバイスはすでにこの証明書を信頼しています",
++    "extra_ca_error_duplicate": "同じ証明書が 2 回含まれています",
++    "extra_ca_error_empty": "先に証明書を貼り付けるかアップロードしてください",
++    "extra_ca_error_invalid": "PEM 証明書ではありません",
++    "extra_ca_error_not_ca_one": "この証明書は認証局ではありません",
++    "extra_ca_error_not_ca_some": "{total} 件中 {count} 件の証明書が認証局ではありません",
++    "extra_ca_error_other_block": "証明書以外(秘密鍵など)をすべて削除してください",
++    "extra_ca_error_too_large": "1 MiB を超えています",
++    "extra_ca_expired_ago": "{duration}前に期限切れになりました。機能していません。",
++    "extra_ca_expired_detail": "この証明書に依存するサーバーはすべてデバイスに拒否されるため、Cloud への接続とサインインは現在失敗します。有効な証明書に置き換えてください。",
++    "extra_ca_expired_on": "期限切れ",
++    "extra_ca_expired_today": "今日期限切れになりました。機能していません。",
++    "extra_ca_expires": "有効期限",
++    "extra_ca_expiring_detail": "接続は今日は問題ありません。{date} から、これに依存するサーバーをデバイスが拒否し始めます。それまでに置き換えてください。",
++    "extra_ca_expiring_left": "まだ機能しています。残り {duration}。",
++    "extra_ca_file_failed": "ファイルを読み込めませんでした。",
++    "extra_ca_footer": "SSH で {path} から管理できるのと同じファイルです。そこでの変更はすぐにここに表示され、デバイスの再起動後に有効になります。内蔵のルート証明書は引き続き信頼されます。",
++    "extra_ca_found_many": "証明書が {count} 件見つかりました",
++    "extra_ca_found_one": "証明書が 1 件見つかりました",
++    "extra_ca_installed_count": "{path} に {count} 件の証明書があります。",
++    "extra_ca_installed_many": "インストール済みの認証局",
++    "extra_ca_installed_one": "インストール済みの認証局",
++    "extra_ca_installed_path": "{path} に保存しました。",
++    "extra_ca_intro_description": "追加されていません。このデバイスは内蔵のルート証明書のみを信頼します。プライベート認証局の背後にあるサービスに接続するには、独自の認証局を追加してください。MQTT を除く、このデバイスからの外向きの安全な接続すべて(Cloud、サインイン、アップデート、Tailscale、NetBird)で信頼されます。",
++    "extra_ca_intro_title": "プライベート認証局を信頼する",
++    "extra_ca_issuer": "発行者",
++    "extra_ca_load_failed": "認証局の設定を読み込めませんでした: {error}",
++    "extra_ca_no": "いいえ",
++    "extra_ca_notice_active": "有効です。MQTT を除く、このデバイスからの外向きの安全な接続はこの認証局を信頼します。",
++    "extra_ca_notice_pending": "デバイスの再起動後に有効になります",
++    "extra_ca_notice_rebooting": "デバイスを再起動しています",
++    "extra_ca_pem_description": "証明書を 1 つ、または 1 つのファイルに複数まとめて貼り付けます。",
++    "extra_ca_pem_label": "証明書 (PEM)",
++    "extra_ca_reboot_now": "今すぐ再起動",
++    "extra_ca_remove": "削除",
++    "extra_ca_remove_description": "外向きの接続はすべて内蔵のルート証明書に戻ります。この認証局に依存するもの(Cloud やサインインなど)は、デバイスの再起動後に接続できなくなります。",
++    "extra_ca_remove_failed": "証明書を削除できませんでした: {error}",
++    "extra_ca_remove_title": "この認証局を削除しますか?",
++    "extra_ca_save": "保存",
++    "extra_ca_save_expired": "期限切れの証明書でも保存",
++    "extra_ca_save_failed": "証明書を保存できませんでした: {error}",
++    "extra_ca_saved_many": "証明書 {count} 件",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "サブジェクト",
++    "extra_ca_title": "追加の信頼する認証局",
++    "extra_ca_upload": "ファイルをアップロード",
++    "extra_ca_yes": "はい",
+     "general_app_version": "アプリ: {version}",
+     "general_auto_update_description": "新しいバージョンがリリースされるとインストールします。",
+     "general_auto_update_description_os_services": "JetKVMと、ターゲットコンピュータ上のOS Servicesの新しいバージョンをインストールします。",
+diff --git a/ui/localization/messages/ko.json b/ui/localization/messages/ko.json
+index 8eb91113..7682deec 100644
+--- a/ui/localization/messages/ko.json
++++ b/ui/localization/messages/ko.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "DC 전원 제어",
+     "extensions_dc_power_control_description": "DC 전원 확장을 제어합니다",
+     "extensions_popover_extensions": "확장 기능",
++    "extra_ca_authority": "인증 기관",
++    "extra_ca_badge_active": "활성",
++    "extra_ca_badge_expired": "만료됨",
++    "extra_ca_badge_expiring": "곧 만료",
++    "extra_ca_badge_pending": "아직 활성 아님",
++    "extra_ca_certificate": "인증서",
++    "extra_ca_certificate_of": "인증서 {index} / {total}",
++    "extra_ca_check": "인증서 확인",
++    "extra_ca_check_failed": "인증서를 확인하지 못했습니다: {error}",
++    "extra_ca_clear": "지우기",
++    "extra_ca_description": "MQTT를 제외한 이 기기의 모든 외부 보안 연결에서 신뢰합니다.",
++    "extra_ca_error_builtin": "기기가 이미 이 인증서를 신뢰합니다",
++    "extra_ca_error_duplicate": "같은 인증서가 두 번 나열되어 있습니다",
++    "extra_ca_error_empty": "먼저 인증서를 붙여넣거나 업로드하세요",
++    "extra_ca_error_invalid": "PEM 인증서가 아닙니다",
++    "extra_ca_error_not_ca_one": "이 인증서는 인증 기관이 아닙니다",
++    "extra_ca_error_not_ca_some": "인증서 {total}개 중 {count}개가 인증 기관이 아닙니다",
++    "extra_ca_error_other_block": "개인 키 등 인증서가 아닌 항목을 모두 제거하세요",
++    "extra_ca_error_too_large": "1 MiB보다 큽니다",
++    "extra_ca_expired_ago": "{duration} 전에 만료되었습니다. 작동하지 않습니다.",
++    "extra_ca_expired_detail": "이 인증서에 의존하는 모든 서버를 기기가 거부하므로 Cloud 연결과 로그인이 지금 실패합니다. 유효한 인증서로 교체하세요.",
++    "extra_ca_expired_on": "만료됨",
++    "extra_ca_expired_today": "오늘 만료되었습니다. 작동하지 않습니다.",
++    "extra_ca_expires": "만료일",
++    "extra_ca_expiring_detail": "오늘은 연결이 정상입니다. {date}부터 기기가 이 인증서에 의존하는 서버를 거부하기 시작합니다. 그 전에 교체하세요.",
++    "extra_ca_expiring_left": "아직 작동 중입니다. {duration} 남았습니다.",
++    "extra_ca_file_failed": "파일을 읽을 수 없습니다.",
++    "extra_ca_footer": "SSH로 {path}에서 관리할 수 있는 것과 같은 파일입니다. 그곳에서 변경하면 여기에 바로 표시되며 기기를 다시 시작한 후 적용됩니다. 내장 루트 인증서는 계속 신뢰됩니다.",
++    "extra_ca_found_many": "인증서 {count}개 발견",
++    "extra_ca_found_one": "인증서 1개 발견",
++    "extra_ca_installed_count": "{path}에 인증서 {count}개.",
++    "extra_ca_installed_many": "설치된 인증 기관",
++    "extra_ca_installed_one": "설치된 인증 기관",
++    "extra_ca_installed_path": "{path}에 저장됨.",
++    "extra_ca_intro_description": "추가된 항목이 없습니다. 기기는 내장 루트 인증서만 신뢰합니다. 사설 인증 기관 뒤에 있는 서비스에 연결하려면 직접 추가하세요. MQTT를 제외한 이 기기의 모든 외부 보안 연결(Cloud, 로그인, 업데이트, Tailscale, NetBird)에서 신뢰합니다.",
++    "extra_ca_intro_title": "사설 인증 기관 신뢰",
++    "extra_ca_issuer": "발급자",
++    "extra_ca_load_failed": "인증 기관 설정을 불러오지 못했습니다: {error}",
++    "extra_ca_no": "아니요",
++    "extra_ca_notice_active": "활성. MQTT를 제외한 이 기기의 외부 보안 연결이 이 인증 기관을 신뢰합니다.",
++    "extra_ca_notice_pending": "기기를 다시 시작한 후 적용됩니다",
++    "extra_ca_notice_rebooting": "기기를 다시 시작하는 중",
++    "extra_ca_pem_description": "인증서 하나를 붙여넣거나, 한 파일에 여러 개를 붙여넣으세요.",
++    "extra_ca_pem_label": "인증서 (PEM)",
++    "extra_ca_reboot_now": "지금 다시 시작",
++    "extra_ca_remove": "제거",
++    "extra_ca_remove_description": "모든 외부 연결이 내장 루트 인증서로 돌아갑니다. 이 인증 기관에 의존하는 항목(Cloud, 로그인 등)은 기기를 다시 시작한 후 연결되지 않습니다.",
++    "extra_ca_remove_failed": "인증서를 제거하지 못했습니다: {error}",
++    "extra_ca_remove_title": "이 인증 기관을 제거하시겠습니까?",
++    "extra_ca_save": "저장",
++    "extra_ca_save_expired": "만료된 인증서라도 저장",
++    "extra_ca_save_failed": "인증서를 저장하지 못했습니다: {error}",
++    "extra_ca_saved_many": "인증서 {count}개",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "주체",
++    "extra_ca_title": "추가 신뢰 인증 기관",
++    "extra_ca_upload": "파일 업로드",
++    "extra_ca_yes": "예",
+     "general_app_version": "앱: {version}",
+     "general_auto_update_description": "새 버전이 출시되면 설치합니다.",
+     "general_auto_update_description_os_services": "JetKVM과 대상 컴퓨터의 OS Services의 새 버전을 설치합니다.",
+diff --git a/ui/localization/messages/nb.json b/ui/localization/messages/nb.json
+index 19010b8e..e554dde5 100644
+--- a/ui/localization/messages/nb.json
++++ b/ui/localization/messages/nb.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "DC-strømkontroll",
+     "extensions_dc_power_control_description": "Kontroller DC-strømutvidelsen din",
+     "extensions_popover_extensions": "Utvidelser",
++    "extra_ca_authority": "Sertifiseringsinstans",
++    "extra_ca_badge_active": "Aktiv",
++    "extra_ca_badge_expired": "Utløpt",
++    "extra_ca_badge_expiring": "Utløper snart",
++    "extra_ca_badge_pending": "Ikke aktiv ennå",
++    "extra_ca_certificate": "Sertifikat",
++    "extra_ca_certificate_of": "Sertifikat {index} av {total}",
++    "extra_ca_check": "Kontroller sertifikat",
++    "extra_ca_check_failed": "Kunne ikke kontrollere sertifikatet: {error}",
++    "extra_ca_clear": "Tøm",
++    "extra_ca_description": "Klarert for alle utgående sikre tilkoblinger fra denne enheten, unntatt MQTT.",
++    "extra_ca_error_builtin": "Enheten stoler allerede på dette sertifikatet",
++    "extra_ca_error_duplicate": "Det samme sertifikatet står to ganger",
++    "extra_ca_error_empty": "Lim inn eller last opp et sertifikat først",
++    "extra_ca_error_invalid": "Dette er ikke et PEM-sertifikat",
++    "extra_ca_error_not_ca_one": "Dette sertifikatet er ikke en sertifiseringsinstans",
++    "extra_ca_error_not_ca_some": "{count} av {total} sertifikater er ikke sertifiseringsinstanser",
++    "extra_ca_error_other_block": "Fjern alt unntatt sertifikater, for eksempel en privat nøkkel",
++    "extra_ca_error_too_large": "Dette er større enn 1 MiB",
++    "extra_ca_expired_ago": "Utløp for {duration} siden. Fungerer ikke.",
++    "extra_ca_expired_detail": "Enheten avviser alle servere som er avhengige av dette sertifikatet, så Cloud-tilkoblingen og pålogging feiler nå. Bytt det ut med et gyldig sertifikat.",
++    "extra_ca_expired_on": "Utløp",
++    "extra_ca_expired_today": "Utløp i dag. Fungerer ikke.",
++    "extra_ca_expires": "Utløper",
++    "extra_ca_expiring_detail": "Tilkoblinger fungerer i dag. Den {date} begynner enheten å avvise servere som er avhengige av det. Bytt det ut før det.",
++    "extra_ca_expiring_left": "Fungerer fortsatt, {duration} igjen.",
++    "extra_ca_file_failed": "Filen kunne ikke leses.",
++    "extra_ca_footer": "Dette er den samme filen som du kan styre over SSH i {path}. En endring der vises her med en gang og trer i kraft etter at enheten starter på nytt. De innebygde rotsertifikatene forblir klarert.",
++    "extra_ca_found_many": "{count} sertifikater funnet",
++    "extra_ca_found_one": "1 sertifikat funnet",
++    "extra_ca_installed_count": "{count} sertifikater i {path}.",
++    "extra_ca_installed_many": "Installerte sertifiseringsinstanser",
++    "extra_ca_installed_one": "Installert sertifiseringsinstans",
++    "extra_ca_installed_path": "Lagret i {path}.",
++    "extra_ca_intro_description": "Ingen lagt til. Enheten stoler bare på de innebygde rotsertifikatene. Legg til din egen for å nå tjenester bak en privat sertifiseringsinstans. Den er klarert for alle utgående sikre tilkoblinger fra denne enheten (Cloud, pålogging, oppdateringer, Tailscale, NetBird), unntatt MQTT.",
++    "extra_ca_intro_title": "Stol på en privat sertifiseringsinstans",
++    "extra_ca_issuer": "Utsteder",
++    "extra_ca_load_failed": "Kunne ikke laste innstillingene for sertifiseringsinstansen: {error}",
++    "extra_ca_no": "Nei",
++    "extra_ca_notice_active": "Aktiv. Utgående sikre tilkoblinger fra denne enheten stoler på denne sertifiseringsinstansen, unntatt MQTT.",
++    "extra_ca_notice_pending": "Trer i kraft etter at enheten starter på nytt",
++    "extra_ca_notice_rebooting": "Starter enheten på nytt",
++    "extra_ca_pem_description": "Lim inn ett sertifikat, eller flere i én fil.",
++    "extra_ca_pem_label": "Sertifikat (PEM)",
++    "extra_ca_reboot_now": "Start på nytt nå",
++    "extra_ca_remove": "Fjern",
++    "extra_ca_remove_description": "Alle utgående tilkoblinger går tilbake til de innebygde rotsertifikatene. Alt som er avhengig av denne instansen, som Cloud eller pålogging, kobler ikke til etter at enheten starter på nytt.",
++    "extra_ca_remove_failed": "Kunne ikke fjerne sertifikatet: {error}",
++    "extra_ca_remove_title": "Fjerne denne sertifiseringsinstansen?",
++    "extra_ca_save": "Lagre",
++    "extra_ca_save_expired": "Lagre utløpt sertifikat likevel",
++    "extra_ca_save_failed": "Kunne ikke lagre sertifikatet: {error}",
++    "extra_ca_saved_many": "{count} sertifikater",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "Emne",
++    "extra_ca_title": "Ekstra klarert sertifiseringsinstans",
++    "extra_ca_upload": "Last opp fil",
++    "extra_ca_yes": "Ja",
+     "general_app_version": "App: {version}",
+     "general_auto_update_description": "Installerer nye versjoner når de blir utgitt.",
+     "general_auto_update_description_os_services": "Installerer nye versjoner av JetKVM, og av OS Services på måldatamaskinen.",
+diff --git a/ui/localization/messages/pt.json b/ui/localization/messages/pt.json
+index 61cdafed..9e5585a2 100644
+--- a/ui/localization/messages/pt.json
++++ b/ui/localization/messages/pt.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "Controle de Energia DC",
+     "extensions_dc_power_control_description": "Controle sua extensão de energia DC",
+     "extensions_popover_extensions": "Extensões",
++    "extra_ca_authority": "Autoridade de certificação",
++    "extra_ca_badge_active": "Ativa",
++    "extra_ca_badge_expired": "Expirado",
++    "extra_ca_badge_expiring": "Expira em breve",
++    "extra_ca_badge_pending": "Ainda não ativa",
++    "extra_ca_certificate": "Certificado",
++    "extra_ca_certificate_of": "Certificado {index} de {total}",
++    "extra_ca_check": "Verificar certificado",
++    "extra_ca_check_failed": "Falha ao verificar o certificado: {error}",
++    "extra_ca_clear": "Limpar",
++    "extra_ca_description": "Confiável para toda conexão segura de saída deste dispositivo, exceto MQTT.",
++    "extra_ca_error_builtin": "O dispositivo já confia neste certificado",
++    "extra_ca_error_duplicate": "O mesmo certificado aparece duas vezes",
++    "extra_ca_error_empty": "Cole ou envie um certificado primeiro",
++    "extra_ca_error_invalid": "Isto não é um certificado PEM",
++    "extra_ca_error_not_ca_one": "Este certificado não é uma autoridade de certificação",
++    "extra_ca_error_not_ca_some": "{count} de {total} certificados não são autoridades de certificação",
++    "extra_ca_error_other_block": "Remova tudo exceto os certificados, como uma chave privada",
++    "extra_ca_error_too_large": "Isto é maior que 1 MiB",
++    "extra_ca_expired_ago": "Expirou há {duration}. Não funciona.",
++    "extra_ca_expired_detail": "O dispositivo rejeita todo servidor que depende deste certificado, então a conexão com a Cloud e o login falham agora. Substitua-o por um certificado válido.",
++    "extra_ca_expired_on": "Expirou em",
++    "extra_ca_expired_today": "Expirou hoje. Não funciona.",
++    "extra_ca_expires": "Expira em",
++    "extra_ca_expiring_detail": "As conexões funcionam hoje. Em {date} o dispositivo passa a rejeitar os servidores que dependem dele. Substitua-o antes.",
++    "extra_ca_expiring_left": "Ainda funciona, restam {duration}.",
++    "extra_ca_file_failed": "Não foi possível ler o arquivo.",
++    "extra_ca_footer": "É o mesmo arquivo que você pode gerenciar por SSH em {path}. Uma alteração feita lá aparece aqui na hora e vale após o dispositivo reiniciar. As raízes integradas continuam confiáveis.",
++    "extra_ca_found_many": "{count} certificados encontrados",
++    "extra_ca_found_one": "1 certificado encontrado",
++    "extra_ca_installed_count": "{count} certificados em {path}.",
++    "extra_ca_installed_many": "Autoridades de certificação instaladas",
++    "extra_ca_installed_one": "Autoridade de certificação instalada",
++    "extra_ca_installed_path": "Salvo em {path}.",
++    "extra_ca_intro_description": "Nenhuma adicionada. O dispositivo confia apenas nas raízes integradas. Adicione a sua para acessar serviços atrás de uma autoridade de certificação privada. Ela é confiável para todas as conexões seguras de saída deste dispositivo (Cloud, login, atualizações, Tailscale, NetBird), exceto MQTT.",
++    "extra_ca_intro_title": "Confiar em uma autoridade de certificação privada",
++    "extra_ca_issuer": "Emissor",
++    "extra_ca_load_failed": "Falha ao carregar as configurações da autoridade de certificação: {error}",
++    "extra_ca_no": "Não",
++    "extra_ca_notice_active": "Ativa. As conexões seguras de saída deste dispositivo confiam nesta autoridade de certificação, exceto MQTT.",
++    "extra_ca_notice_pending": "Vale após o dispositivo reiniciar",
++    "extra_ca_notice_rebooting": "Reiniciando o dispositivo",
++    "extra_ca_pem_description": "Cole um certificado, ou vários em um arquivo.",
++    "extra_ca_pem_label": "Certificado (PEM)",
++    "extra_ca_reboot_now": "Reiniciar agora",
++    "extra_ca_remove": "Remover",
++    "extra_ca_remove_description": "Todas as conexões de saída voltam às raízes integradas. Tudo que depende desta autoridade, como sua Cloud ou o login, não se conectará após o dispositivo reiniciar.",
++    "extra_ca_remove_failed": "Falha ao remover o certificado: {error}",
++    "extra_ca_remove_title": "Remover esta autoridade de certificação?",
++    "extra_ca_save": "Salvar",
++    "extra_ca_save_expired": "Salvar o certificado expirado mesmo assim",
++    "extra_ca_save_failed": "Falha ao salvar o certificado: {error}",
++    "extra_ca_saved_many": "{count} certificados",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "Titular",
++    "extra_ca_title": "Autoridade de certificação confiável adicional",
++    "extra_ca_upload": "Enviar arquivo",
++    "extra_ca_yes": "Sim",
+     "general_app_version": "Aplicativo: {version}",
+     "general_auto_update_description": "Instala as novas versões quando são lançadas.",
+     "general_auto_update_description_os_services": "Instala as novas versões do JetKVM e do OS Services no computador de destino.",
+diff --git a/ui/localization/messages/ru.json b/ui/localization/messages/ru.json
+index ac3d6632..36019641 100644
+--- a/ui/localization/messages/ru.json
++++ b/ui/localization/messages/ru.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "DC-контроль питания",
+     "extensions_dc_power_control_description": "Управление расширением DC-питания",
+     "extensions_popover_extensions": "Расширения",
++    "extra_ca_authority": "Центр сертификации",
++    "extra_ca_badge_active": "Активен",
++    "extra_ca_badge_expired": "Истёк",
++    "extra_ca_badge_expiring": "Скоро истекает",
++    "extra_ca_badge_pending": "Ещё не активен",
++    "extra_ca_certificate": "Сертификат",
++    "extra_ca_certificate_of": "Сертификат {index} из {total}",
++    "extra_ca_check": "Проверить сертификат",
++    "extra_ca_check_failed": "Не удалось проверить сертификат: {error}",
++    "extra_ca_clear": "Очистить",
++    "extra_ca_description": "Используется для всех исходящих защищённых соединений этого устройства, кроме MQTT.",
++    "extra_ca_error_builtin": "Устройство уже доверяет этому сертификату",
++    "extra_ca_error_duplicate": "Один и тот же сертификат указан дважды",
++    "extra_ca_error_empty": "Сначала вставьте или загрузите сертификат",
++    "extra_ca_error_invalid": "Это не сертификат PEM",
++    "extra_ca_error_not_ca_one": "Этот сертификат не является центром сертификации",
++    "extra_ca_error_not_ca_some": "Не являются центрами сертификации: {count} из {total}",
++    "extra_ca_error_other_block": "Удалите всё, кроме сертификатов, например закрытый ключ",
++    "extra_ca_error_too_large": "Размер больше 1 МиБ",
++    "extra_ca_expired_ago": "Истёк {duration} назад. Не работает.",
++    "extra_ca_expired_detail": "Устройство отклоняет все серверы, которые полагаются на этот сертификат, поэтому подключение к Cloud и вход сейчас не работают. Замените его действующим сертификатом.",
++    "extra_ca_expired_on": "Истёк",
++    "extra_ca_expired_today": "Истёк сегодня. Не работает.",
++    "extra_ca_expires": "Истекает",
++    "extra_ca_expiring_detail": "Сегодня соединения работают. {date} устройство начнёт отклонять серверы, которые на него полагаются. Замените его заранее.",
++    "extra_ca_expiring_left": "Ещё работает, осталось {duration}.",
++    "extra_ca_file_failed": "Не удалось прочитать файл.",
++    "extra_ca_footer": "Это тот же файл, которым можно управлять по SSH в {path}. Изменение там сразу появится здесь и вступит в силу после перезагрузки устройства. Встроенные корневые сертификаты остаются доверенными.",
++    "extra_ca_found_many": "Найдено сертификатов: {count}",
++    "extra_ca_found_one": "Найден 1 сертификат",
++    "extra_ca_installed_count": "Сертификатов в {path}: {count}.",
++    "extra_ca_installed_many": "Установленные центры сертификации",
++    "extra_ca_installed_one": "Установленный центр сертификации",
++    "extra_ca_installed_path": "Сохранено в {path}.",
++    "extra_ca_intro_description": "Не добавлен. Устройство доверяет только встроенным корневым сертификатам. Добавьте свой, чтобы подключаться к службам за частным центром сертификации. Ему доверяют все исходящие защищённые соединения этого устройства (Cloud, вход, обновления, Tailscale, NetBird), кроме MQTT.",
++    "extra_ca_intro_title": "Доверять частному центру сертификации",
++    "extra_ca_issuer": "Издатель",
++    "extra_ca_load_failed": "Не удалось загрузить настройки центра сертификации: {error}",
++    "extra_ca_no": "Нет",
++    "extra_ca_notice_active": "Активен. Исходящие защищённые соединения этого устройства доверяют этому центру сертификации, кроме MQTT.",
++    "extra_ca_notice_pending": "Вступит в силу после перезагрузки устройства",
++    "extra_ca_notice_rebooting": "Устройство перезагружается",
++    "extra_ca_pem_description": "Вставьте один сертификат или несколько в одном файле.",
++    "extra_ca_pem_label": "Сертификат (PEM)",
++    "extra_ca_reboot_now": "Перезагрузить сейчас",
++    "extra_ca_remove": "Удалить",
++    "extra_ca_remove_description": "Все исходящие соединения вернутся к встроенным корневым сертификатам. Всё, что полагается на этот центр, например ваш Cloud или вход, не подключится после перезагрузки устройства.",
++    "extra_ca_remove_failed": "Не удалось удалить сертификат: {error}",
++    "extra_ca_remove_title": "Удалить этот центр сертификации?",
++    "extra_ca_save": "Сохранить",
++    "extra_ca_save_expired": "Всё равно сохранить просроченный сертификат",
++    "extra_ca_save_failed": "Не удалось сохранить сертификат: {error}",
++    "extra_ca_saved_many": "Сертификатов: {count}",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "Субъект",
++    "extra_ca_title": "Дополнительный доверенный центр сертификации",
++    "extra_ca_upload": "Загрузить файл",
++    "extra_ca_yes": "Да",
+     "general_app_version": "Приложение: {version}",
+     "general_auto_update_description": "Устанавливает новые версии сразу после выхода.",
+     "general_auto_update_description_os_services": "Устанавливает новые версии JetKVM и OS Services на целевом компьютере.",
+diff --git a/ui/localization/messages/sk.json b/ui/localization/messages/sk.json
+index b30cdbaa..a7d3544b 100644
+--- a/ui/localization/messages/sk.json
++++ b/ui/localization/messages/sk.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "DC ovládanie napájania",
+     "extensions_dc_power_control_description": "Ovládajte DC Power rozšírenie",
+     "extensions_popover_extensions": "Rozšírenia",
++    "extra_ca_authority": "Certifikačná autorita",
++    "extra_ca_badge_active": "Aktívna",
++    "extra_ca_badge_expired": "Platnosť skončila",
++    "extra_ca_badge_expiring": "Čoskoro vyprší",
++    "extra_ca_badge_pending": "Zatiaľ nie je aktívna",
++    "extra_ca_certificate": "Certifikát",
++    "extra_ca_certificate_of": "Certifikát {index} z {total}",
++    "extra_ca_check": "Skontrolovať certifikát",
++    "extra_ca_check_failed": "Certifikát sa nepodarilo skontrolovať: {error}",
++    "extra_ca_clear": "Vymazať",
++    "extra_ca_description": "Dôveryhodná pre každé odchádzajúce zabezpečené pripojenie tohto zariadenia, okrem MQTT.",
++    "extra_ca_error_builtin": "Zariadenie už tomuto certifikátu dôveruje",
++    "extra_ca_error_duplicate": "Ten istý certifikát je uvedený dvakrát",
++    "extra_ca_error_empty": "Najprv vložte alebo nahrajte certifikát",
++    "extra_ca_error_invalid": "Toto nie je certifikát PEM",
++    "extra_ca_error_not_ca_one": "Tento certifikát nie je certifikačná autorita",
++    "extra_ca_error_not_ca_some": "Certifikačnými autoritami nie sú {count} z {total} certifikátov",
++    "extra_ca_error_other_block": "Odstráňte všetko okrem certifikátov, napríklad súkromný kľúč",
++    "extra_ca_error_too_large": "Toto je väčšie ako 1 MiB",
++    "extra_ca_expired_ago": "Platnosť skončila pred {duration}. Nefunguje.",
++    "extra_ca_expired_detail": "Zariadenie odmieta každý server, ktorý sa spolieha na tento certifikát, preto pripojenie ku Cloud a prihlásenie teraz zlyhávajú. Nahraďte ho platným certifikátom.",
++    "extra_ca_expired_on": "Platnosť skončila",
++    "extra_ca_expired_today": "Platnosť skončila dnes. Nefunguje.",
++    "extra_ca_expires": "Platí do",
++    "extra_ca_expiring_detail": "Pripojenia dnes fungujú. Dňa {date} začne zariadenie odmietať servery, ktoré sa naň spoliehajú. Nahraďte ho skôr.",
++    "extra_ca_expiring_left": "Ešte funguje, zostáva {duration}.",
++    "extra_ca_file_failed": "Súbor sa nepodarilo prečítať.",
++    "extra_ca_footer": "Je to ten istý súbor, ktorý môžete spravovať cez SSH v {path}. Zmena urobená tam sa tu hneď zobrazí a prejaví sa po reštarte zariadenia. Vstavané koreňové certifikáty zostávajú dôveryhodné.",
++    "extra_ca_found_many": "Nájdené certifikáty: {count}",
++    "extra_ca_found_one": "Nájdený 1 certifikát",
++    "extra_ca_installed_count": "Certifikátov v {path}: {count}.",
++    "extra_ca_installed_many": "Nainštalované certifikačné autority",
++    "extra_ca_installed_one": "Nainštalovaná certifikačná autorita",
++    "extra_ca_installed_path": "Uložené v {path}.",
++    "extra_ca_intro_description": "Žiadna nebola pridaná. Zariadenie dôveruje iba svojim vstavaným koreňovým certifikátom. Pridajte vlastnú, aby ste dosiahli služby za súkromnou certifikačnou autoritou. Dôveruje sa jej pre všetky odchádzajúce zabezpečené pripojenia tohto zariadenia (Cloud, prihlásenie, aktualizácie, Tailscale, NetBird), okrem MQTT.",
++    "extra_ca_intro_title": "Dôverovať súkromnej certifikačnej autorite",
++    "extra_ca_issuer": "Vydavateľ",
++    "extra_ca_load_failed": "Nastavenia certifikačnej autority sa nepodarilo načítať: {error}",
++    "extra_ca_no": "Nie",
++    "extra_ca_notice_active": "Aktívna. Odchádzajúce zabezpečené pripojenia tohto zariadenia dôverujú tejto certifikačnej autorite, okrem MQTT.",
++    "extra_ca_notice_pending": "Prejaví sa po reštarte zariadenia",
++    "extra_ca_notice_rebooting": "Zariadenie sa reštartuje",
++    "extra_ca_pem_description": "Vložte jeden certifikát alebo viac v jednom súbore.",
++    "extra_ca_pem_label": "Certifikát (PEM)",
++    "extra_ca_reboot_now": "Reštartovať teraz",
++    "extra_ca_remove": "Odstrániť",
++    "extra_ca_remove_description": "Všetky odchádzajúce pripojenia sa vrátia k vstavaným koreňovým certifikátom. Všetko, čo sa spolieha na túto autoritu, napríklad váš Cloud alebo prihlásenie, sa po reštarte zariadenia nepripojí.",
++    "extra_ca_remove_failed": "Certifikát sa nepodarilo odstrániť: {error}",
++    "extra_ca_remove_title": "Odstrániť túto certifikačnú autoritu?",
++    "extra_ca_save": "Uložiť",
++    "extra_ca_save_expired": "Napriek tomu uložiť certifikát po lehote platnosti",
++    "extra_ca_save_failed": "Certifikát sa nepodarilo uložiť: {error}",
++    "extra_ca_saved_many": "Certifikáty: {count}",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "Subjekt",
++    "extra_ca_title": "Ďalšia dôveryhodná certifikačná autorita",
++    "extra_ca_upload": "Nahrať súbor",
++    "extra_ca_yes": "Áno",
+     "general_app_version": "Aplikácia: {version}",
+     "general_auto_update_description": "Inštaluje nové verzie hneď po ich vydaní.",
+     "general_auto_update_description_os_services": "Inštaluje nové verzie JetKVM a OS Services v cieľovom počítači.",
+diff --git a/ui/localization/messages/sv.json b/ui/localization/messages/sv.json
+index 7102f771..e2c8fd73 100644
+--- a/ui/localization/messages/sv.json
++++ b/ui/localization/messages/sv.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "DC-strömstyrning",
+     "extensions_dc_power_control_description": "Styr din DC-strömförlängning",
+     "extensions_popover_extensions": "Tillägg",
++    "extra_ca_authority": "Certifikatutfärdare",
++    "extra_ca_badge_active": "Aktiv",
++    "extra_ca_badge_expired": "Utgånget",
++    "extra_ca_badge_expiring": "Går snart ut",
++    "extra_ca_badge_pending": "Inte aktiv än",
++    "extra_ca_certificate": "Certifikat",
++    "extra_ca_certificate_of": "Certifikat {index} av {total}",
++    "extra_ca_check": "Kontrollera certifikat",
++    "extra_ca_check_failed": "Det gick inte att kontrollera certifikatet: {error}",
++    "extra_ca_clear": "Rensa",
++    "extra_ca_description": "Betrodd för alla utgående säkra anslutningar från den här enheten, utom MQTT.",
++    "extra_ca_error_builtin": "Enheten litar redan på det här certifikatet",
++    "extra_ca_error_duplicate": "Samma certifikat finns två gånger",
++    "extra_ca_error_empty": "Klistra in eller ladda upp ett certifikat först",
++    "extra_ca_error_invalid": "Det här är inte ett PEM-certifikat",
++    "extra_ca_error_not_ca_one": "Det här certifikatet är ingen certifikatutfärdare",
++    "extra_ca_error_not_ca_some": "{count} av {total} certifikat är inte certifikatutfärdare",
++    "extra_ca_error_other_block": "Ta bort allt utom certifikat, till exempel en privat nyckel",
++    "extra_ca_error_too_large": "Det här är större än 1 MiB",
++    "extra_ca_expired_ago": "Gick ut för {duration} sedan. Fungerar inte.",
++    "extra_ca_expired_detail": "Enheten avvisar alla servrar som bygger på det här certifikatet, så Cloud-anslutningen och inloggningen misslyckas nu. Byt ut det mot ett giltigt certifikat.",
++    "extra_ca_expired_on": "Gick ut",
++    "extra_ca_expired_today": "Gick ut i dag. Fungerar inte.",
++    "extra_ca_expires": "Går ut",
++    "extra_ca_expiring_detail": "Anslutningar fungerar i dag. Den {date} börjar enheten avvisa servrar som bygger på det. Byt ut det före dess.",
++    "extra_ca_expiring_left": "Fungerar fortfarande, {duration} kvar.",
++    "extra_ca_file_failed": "Filen kunde inte läsas.",
++    "extra_ca_footer": "Det här är samma fil som du kan hantera över SSH i {path}. En ändring där syns här direkt och gäller efter att enheten startat om. De inbyggda rotcertifikaten förblir betrodda.",
++    "extra_ca_found_many": "{count} certifikat hittades",
++    "extra_ca_found_one": "1 certifikat hittades",
++    "extra_ca_installed_count": "{count} certifikat i {path}.",
++    "extra_ca_installed_many": "Installerade certifikatutfärdare",
++    "extra_ca_installed_one": "Installerad certifikatutfärdare",
++    "extra_ca_installed_path": "Sparad i {path}.",
++    "extra_ca_intro_description": "Ingen tillagd. Enheten litar bara på sina inbyggda rotcertifikat. Lägg till din egen för att nå tjänster bakom en privat certifikatutfärdare. Den är betrodd för alla utgående säkra anslutningar från den här enheten (Cloud, inloggning, uppdateringar, Tailscale, NetBird), utom MQTT.",
++    "extra_ca_intro_title": "Lita på en privat certifikatutfärdare",
++    "extra_ca_issuer": "Utfärdare",
++    "extra_ca_load_failed": "Det gick inte att läsa in inställningarna för certifikatutfärdaren: {error}",
++    "extra_ca_no": "Nej",
++    "extra_ca_notice_active": "Aktiv. Utgående säkra anslutningar från den här enheten litar på den här certifikatutfärdaren, utom MQTT.",
++    "extra_ca_notice_pending": "Gäller efter att enheten startat om",
++    "extra_ca_notice_rebooting": "Startar om enheten",
++    "extra_ca_pem_description": "Klistra in ett certifikat, eller flera i en fil.",
++    "extra_ca_pem_label": "Certifikat (PEM)",
++    "extra_ca_reboot_now": "Starta om nu",
++    "extra_ca_remove": "Ta bort",
++    "extra_ca_remove_description": "Alla utgående anslutningar går tillbaka till de inbyggda rotcertifikaten. Allt som bygger på den här utfärdaren, som din Cloud eller inloggning, kan inte ansluta efter att enheten startat om.",
++    "extra_ca_remove_failed": "Det gick inte att ta bort certifikatet: {error}",
++    "extra_ca_remove_title": "Ta bort den här certifikatutfärdaren?",
++    "extra_ca_save": "Spara",
++    "extra_ca_save_expired": "Spara det utgångna certifikatet ändå",
++    "extra_ca_save_failed": "Det gick inte att spara certifikatet: {error}",
++    "extra_ca_saved_many": "{count} certifikat",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "Ämne",
++    "extra_ca_title": "Ytterligare betrodd certifikatutfärdare",
++    "extra_ca_upload": "Ladda upp fil",
++    "extra_ca_yes": "Ja",
+     "general_app_version": "App: {version}",
+     "general_auto_update_description": "Installerar nya versioner när de släpps.",
+     "general_auto_update_description_os_services": "Installerar nya versioner av JetKVM, och av OS Services på måldatorn.",
+diff --git a/ui/localization/messages/tr.json b/ui/localization/messages/tr.json
+index 1f2d477d..27087ac9 100644
+--- a/ui/localization/messages/tr.json
++++ b/ui/localization/messages/tr.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "DC Güç Kontrolü",
+     "extensions_dc_power_control_description": "DC Güç uzantınızı kontrol edin",
+     "extensions_popover_extensions": "Uzantılar",
++    "extra_ca_authority": "Sertifika yetkilisi",
++    "extra_ca_badge_active": "Etkin",
++    "extra_ca_badge_expired": "Süresi doldu",
++    "extra_ca_badge_expiring": "Yakında bitiyor",
++    "extra_ca_badge_pending": "Henüz etkin değil",
++    "extra_ca_certificate": "Sertifika",
++    "extra_ca_certificate_of": "Sertifika {index} / {total}",
++    "extra_ca_check": "Sertifikayı denetle",
++    "extra_ca_check_failed": "Sertifika denetlenemedi: {error}",
++    "extra_ca_clear": "Temizle",
++    "extra_ca_description": "Bu cihazdan çıkan tüm güvenli bağlantılar için güvenilir, MQTT hariç.",
++    "extra_ca_error_builtin": "Cihaz bu sertifikaya zaten güveniyor",
++    "extra_ca_error_duplicate": "Aynı sertifika iki kez listelenmiş",
++    "extra_ca_error_empty": "Önce bir sertifika yapıştırın veya yükleyin",
++    "extra_ca_error_invalid": "Bu bir PEM sertifikası değil",
++    "extra_ca_error_not_ca_one": "Bu sertifika bir sertifika yetkilisi değil",
++    "extra_ca_error_not_ca_some": "{total} sertifikadan {count} tanesi sertifika yetkilisi değil",
++    "extra_ca_error_other_block": "Sertifikalar dışındaki her şeyi kaldırın, örneğin özel bir anahtarı",
++    "extra_ca_error_too_large": "Bu 1 MiB'den büyük",
++    "extra_ca_expired_ago": "{duration} önce süresi doldu. Çalışmıyor.",
++    "extra_ca_expired_detail": "Cihaz, bu sertifikaya dayanan her sunucuyu reddeder; bu yüzden Cloud bağlantısı ve oturum açma şimdi başarısız olur. Geçerli bir sertifikayla değiştirin.",
++    "extra_ca_expired_on": "Süresi doldu",
++    "extra_ca_expired_today": "Bugün süresi doldu. Çalışmıyor.",
++    "extra_ca_expires": "Bitiş",
++    "extra_ca_expiring_detail": "Bağlantılar bugün çalışıyor. {date} tarihinde cihaz buna dayanan sunucuları reddetmeye başlar. Ondan önce değiştirin.",
++    "extra_ca_expiring_left": "Hâlâ çalışıyor, {duration} kaldı.",
++    "extra_ca_file_failed": "Dosya okunamadı.",
++    "extra_ca_footer": "Bu, SSH ile {path} konumunda yönetebileceğiniz aynı dosyadır. Orada yapılan değişiklik burada hemen görünür ve cihaz yeniden başladıktan sonra etkili olur. Yerleşik kök sertifikalar güvenilir kalır.",
++    "extra_ca_found_many": "{count} sertifika bulundu",
++    "extra_ca_found_one": "1 sertifika bulundu",
++    "extra_ca_installed_count": "{path} içinde {count} sertifika.",
++    "extra_ca_installed_many": "Yüklü sertifika yetkilileri",
++    "extra_ca_installed_one": "Yüklü sertifika yetkilisi",
++    "extra_ca_installed_path": "{path} konumuna kaydedildi.",
++    "extra_ca_intro_description": "Eklenmedi. Cihaz yalnızca yerleşik kök sertifikalarına güvenir. Özel bir sertifika yetkilisinin arkasındaki hizmetlere ulaşmak için kendinizinkini ekleyin. Bu cihazdan çıkan tüm güvenli bağlantılarda (Cloud, oturum açma, güncellemeler, Tailscale, NetBird) güvenilir, MQTT hariç.",
++    "extra_ca_intro_title": "Özel bir sertifika yetkilisine güven",
++    "extra_ca_issuer": "Veren",
++    "extra_ca_load_failed": "Sertifika yetkilisi ayarları yüklenemedi: {error}",
++    "extra_ca_no": "Hayır",
++    "extra_ca_notice_active": "Etkin. Bu cihazdan çıkan güvenli bağlantılar bu sertifika yetkilisine güvenir, MQTT hariç.",
++    "extra_ca_notice_pending": "Cihaz yeniden başladıktan sonra etkili olur",
++    "extra_ca_notice_rebooting": "Cihaz yeniden başlatılıyor",
++    "extra_ca_pem_description": "Bir sertifika yapıştırın veya tek dosyada birkaç sertifika.",
++    "extra_ca_pem_label": "Sertifika (PEM)",
++    "extra_ca_reboot_now": "Şimdi yeniden başlat",
++    "extra_ca_remove": "Kaldır",
++    "extra_ca_remove_description": "Tüm giden bağlantılar yerleşik kök sertifikalara döner. Bu yetkiliye dayanan her şey, örneğin Cloud'unuz veya oturum açma, cihaz yeniden başladıktan sonra bağlanmaz.",
++    "extra_ca_remove_failed": "Sertifika kaldırılamadı: {error}",
++    "extra_ca_remove_title": "Bu sertifika yetkilisi kaldırılsın mı?",
++    "extra_ca_save": "Kaydet",
++    "extra_ca_save_expired": "Süresi dolmuş sertifikayı yine de kaydet",
++    "extra_ca_save_failed": "Sertifika kaydedilemedi: {error}",
++    "extra_ca_saved_many": "{count} sertifika",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "Konu",
++    "extra_ca_title": "Ek güvenilir sertifika yetkilisi",
++    "extra_ca_upload": "Dosya yükle",
++    "extra_ca_yes": "Evet",
+     "general_app_version": "Uygulama: {version}",
+     "general_auto_update_description": "Yeni sürümler çıktığında yükler.",
+     "general_auto_update_description_os_services": "JetKVM'nin ve hedef bilgisayardaki OS Services'in yeni sürümlerini yükler.",
+diff --git a/ui/localization/messages/uk.json b/ui/localization/messages/uk.json
+index d6a8b2ed..8e37063b 100644
+--- a/ui/localization/messages/uk.json
++++ b/ui/localization/messages/uk.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "Керування живленням DC",
+     "extensions_dc_power_control_description": "Керування розширенням живлення DC",
+     "extensions_popover_extensions": "Розширення",
++    "extra_ca_authority": "Центр сертифікації",
++    "extra_ca_badge_active": "Активний",
++    "extra_ca_badge_expired": "Прострочений",
++    "extra_ca_badge_expiring": "Незабаром спливає",
++    "extra_ca_badge_pending": "Ще не активний",
++    "extra_ca_certificate": "Сертифікат",
++    "extra_ca_certificate_of": "Сертифікат {index} із {total}",
++    "extra_ca_check": "Перевірити сертифікат",
++    "extra_ca_check_failed": "Не вдалося перевірити сертифікат: {error}",
++    "extra_ca_clear": "Очистити",
++    "extra_ca_description": "Використовується для всіх вихідних захищених з'єднань цього пристрою, окрім MQTT.",
++    "extra_ca_error_builtin": "Пристрій уже довіряє цьому сертифікату",
++    "extra_ca_error_duplicate": "Той самий сертифікат указано двічі",
++    "extra_ca_error_empty": "Спершу вставте або завантажте сертифікат",
++    "extra_ca_error_invalid": "Це не сертифікат PEM",
++    "extra_ca_error_not_ca_one": "Цей сертифікат не є центром сертифікації",
++    "extra_ca_error_not_ca_some": "Не є центрами сертифікації: {count} із {total}",
++    "extra_ca_error_other_block": "Видаліть усе, крім сертифікатів, наприклад закритий ключ",
++    "extra_ca_error_too_large": "Розмір понад 1 МіБ",
++    "extra_ca_expired_ago": "Сплив {duration} тому. Не працює.",
++    "extra_ca_expired_detail": "Пристрій відхиляє всі сервери, які покладаються на цей сертифікат, тому з'єднання з Cloud і вхід зараз не працюють. Замініть його чинним сертифікатом.",
++    "extra_ca_expired_on": "Сплив",
++    "extra_ca_expired_today": "Сплив сьогодні. Не працює.",
++    "extra_ca_expires": "Спливає",
++    "extra_ca_expiring_detail": "Сьогодні з'єднання працюють. {date} пристрій почне відхиляти сервери, які на нього покладаються. Замініть його заздалегідь.",
++    "extra_ca_expiring_left": "Ще працює, залишилося {duration}.",
++    "extra_ca_file_failed": "Не вдалося прочитати файл.",
++    "extra_ca_footer": "Це той самий файл, яким можна керувати через SSH у {path}. Зміна там одразу з'явиться тут і набуде чинності після перезавантаження пристрою. Вбудовані кореневі сертифікати залишаються довіреними.",
++    "extra_ca_found_many": "Знайдено сертифікатів: {count}",
++    "extra_ca_found_one": "Знайдено 1 сертифікат",
++    "extra_ca_installed_count": "Сертифікатів у {path}: {count}.",
++    "extra_ca_installed_many": "Встановлені центри сертифікації",
++    "extra_ca_installed_one": "Встановлений центр сертифікації",
++    "extra_ca_installed_path": "Збережено в {path}.",
++    "extra_ca_intro_description": "Не додано. Пристрій довіряє лише вбудованим кореневим сертифікатам. Додайте свій, щоб підключатися до служб за приватним центром сертифікації. Йому довіряють усі вихідні захищені з'єднання цього пристрою (Cloud, вхід, оновлення, Tailscale, NetBird), окрім MQTT.",
++    "extra_ca_intro_title": "Довіряти приватному центру сертифікації",
++    "extra_ca_issuer": "Видавець",
++    "extra_ca_load_failed": "Не вдалося завантажити налаштування центру сертифікації: {error}",
++    "extra_ca_no": "Ні",
++    "extra_ca_notice_active": "Активний. Вихідні захищені з'єднання цього пристрою довіряють цьому центру сертифікації, окрім MQTT.",
++    "extra_ca_notice_pending": "Набуде чинності після перезавантаження пристрою",
++    "extra_ca_notice_rebooting": "Пристрій перезавантажується",
++    "extra_ca_pem_description": "Вставте один сертифікат або кілька в одному файлі.",
++    "extra_ca_pem_label": "Сертифікат (PEM)",
++    "extra_ca_reboot_now": "Перезавантажити зараз",
++    "extra_ca_remove": "Видалити",
++    "extra_ca_remove_description": "Усі вихідні з'єднання повернуться до вбудованих кореневих сертифікатів. Усе, що покладається на цей центр, наприклад ваш Cloud або вхід, не підключиться після перезавантаження пристрою.",
++    "extra_ca_remove_failed": "Не вдалося видалити сертифікат: {error}",
++    "extra_ca_remove_title": "Видалити цей центр сертифікації?",
++    "extra_ca_save": "Зберегти",
++    "extra_ca_save_expired": "Усе одно зберегти прострочений сертифікат",
++    "extra_ca_save_failed": "Не вдалося зберегти сертифікат: {error}",
++    "extra_ca_saved_many": "Сертифікатів: {count}",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "Суб'єкт",
++    "extra_ca_title": "Додатковий довірений центр сертифікації",
++    "extra_ca_upload": "Завантажити файл",
++    "extra_ca_yes": "Так",
+     "general_app_version": "Застосунок: {version}",
+     "general_auto_update_description": "Встановлює нові версії, щойно вони виходять.",
+     "general_auto_update_description_os_services": "Встановлює нові версії JetKVM і OS Services на цільовому комп'ютері.",
+diff --git a/ui/localization/messages/zh-tw.json b/ui/localization/messages/zh-tw.json
+index 368bf625..5bdbf757 100644
+--- a/ui/localization/messages/zh-tw.json
++++ b/ui/localization/messages/zh-tw.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "DC 電源控制",
+     "extensions_dc_power_control_description": "控制您的 DC 電源擴充功能",
+     "extensions_popover_extensions": "擴充功能",
++    "extra_ca_authority": "憑證授權單位",
++    "extra_ca_badge_active": "已生效",
++    "extra_ca_badge_expired": "已過期",
++    "extra_ca_badge_expiring": "即將到期",
++    "extra_ca_badge_pending": "尚未生效",
++    "extra_ca_certificate": "憑證",
++    "extra_ca_certificate_of": "憑證 {index}/{total}",
++    "extra_ca_check": "檢查憑證",
++    "extra_ca_check_failed": "檢查憑證失敗：{error}",
++    "extra_ca_clear": "清除",
++    "extra_ca_description": "此裝置所有對外的安全連線都會信任它，MQTT 除外。",
++    "extra_ca_error_builtin": "裝置已經信任此憑證",
++    "extra_ca_error_duplicate": "同一張憑證列出了兩次",
++    "extra_ca_error_empty": "請先貼上或上傳憑證",
++    "extra_ca_error_invalid": "這不是 PEM 憑證",
++    "extra_ca_error_not_ca_one": "此憑證不是憑證授權單位",
++    "extra_ca_error_not_ca_some": "{total} 張憑證中有 {count} 張不是憑證授權單位",
++    "extra_ca_error_other_block": "請移除憑證以外的所有內容，例如私密金鑰",
++    "extra_ca_error_too_large": "超過 1 MiB",
++    "extra_ca_expired_ago": "{duration}前已過期。無法使用。",
++    "extra_ca_expired_detail": "裝置會拒絕所有依賴此憑證的伺服器，因此 Cloud 連線和登入現在會失敗。請換成有效的憑證。",
++    "extra_ca_expired_on": "已過期",
++    "extra_ca_expired_today": "今天已過期。無法使用。",
++    "extra_ca_expires": "到期時間",
++    "extra_ca_expiring_detail": "今天連線正常。從 {date} 起，裝置將開始拒絕依賴它的伺服器。請在此之前更換。",
++    "extra_ca_expiring_left": "仍可使用，還剩 {duration}。",
++    "extra_ca_file_failed": "無法讀取該檔案。",
++    "extra_ca_footer": "這與您可以透過 SSH 在 {path} 管理的是同一個檔案。在那裡所做的變更會立即顯示在這裡，並在裝置重新啟動後生效。內建根憑證仍然受信任。",
++    "extra_ca_found_many": "找到 {count} 張憑證",
++    "extra_ca_found_one": "找到 1 張憑證",
++    "extra_ca_installed_count": "{path} 中有 {count} 張憑證。",
++    "extra_ca_installed_many": "已安裝的憑證授權單位",
++    "extra_ca_installed_one": "已安裝的憑證授權單位",
++    "extra_ca_installed_path": "已儲存到 {path}。",
++    "extra_ca_intro_description": "尚未新增。裝置只信任內建的根憑證。新增您自己的憑證授權單位，即可連到私有憑證授權單位後方的服務。此裝置所有對外的安全連線（Cloud、登入、更新、Tailscale、NetBird）都會信任它，MQTT 除外。",
++    "extra_ca_intro_title": "信任私有憑證授權單位",
++    "extra_ca_issuer": "簽發者",
++    "extra_ca_load_failed": "載入憑證授權單位設定失敗：{error}",
++    "extra_ca_no": "否",
++    "extra_ca_notice_active": "已生效。此裝置對外的安全連線信任此憑證授權單位，MQTT 除外。",
++    "extra_ca_notice_pending": "裝置重新啟動後生效",
++    "extra_ca_notice_rebooting": "正在重新啟動裝置",
++    "extra_ca_pem_description": "貼上一張憑證，或在一個檔案中貼上多張。",
++    "extra_ca_pem_label": "憑證 (PEM)",
++    "extra_ca_reboot_now": "立即重新啟動",
++    "extra_ca_remove": "移除",
++    "extra_ca_remove_description": "所有對外連線都將恢復使用內建根憑證。依賴此單位的項目（例如 Cloud 或登入）在裝置重新啟動後將無法連線。",
++    "extra_ca_remove_failed": "移除憑證失敗：{error}",
++    "extra_ca_remove_title": "移除此憑證授權單位？",
++    "extra_ca_save": "儲存",
++    "extra_ca_save_expired": "仍然儲存已過期的憑證",
++    "extra_ca_save_failed": "儲存憑證失敗：{error}",
++    "extra_ca_saved_many": "{count} 張憑證",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "主體",
++    "extra_ca_title": "額外的信任憑證授權單位",
++    "extra_ca_upload": "上傳檔案",
++    "extra_ca_yes": "是",
+     "general_app_version": "App：{version}",
+     "general_auto_update_description": "有新版本發布時自動安裝。",
+     "general_auto_update_description_os_services": "自動安裝 JetKVM 的新版本，以及目標電腦上 OS Services 的新版本。",
+diff --git a/ui/localization/messages/zh.json b/ui/localization/messages/zh.json
+index 127c5009..7b27793d 100644
+--- a/ui/localization/messages/zh.json
++++ b/ui/localization/messages/zh.json
+@@ -498,6 +498,64 @@
+     "extensions_dc_power_control": "直流电源控制",
+     "extensions_dc_power_control_description": "控制您的直流电源扩展模块。",
+     "extensions_popover_extensions": "扩展功能",
++    "extra_ca_authority": "证书颁发机构",
++    "extra_ca_badge_active": "已生效",
++    "extra_ca_badge_expired": "已过期",
++    "extra_ca_badge_expiring": "即将到期",
++    "extra_ca_badge_pending": "尚未生效",
++    "extra_ca_certificate": "证书",
++    "extra_ca_certificate_of": "证书 {index}/{total}",
++    "extra_ca_check": "检查证书",
++    "extra_ca_check_failed": "检查证书失败：{error}",
++    "extra_ca_clear": "清除",
++    "extra_ca_description": "此设备所有对外的安全连接都会信任它，MQTT 除外。",
++    "extra_ca_error_builtin": "设备已经信任此证书",
++    "extra_ca_error_duplicate": "同一个证书列出了两次",
++    "extra_ca_error_empty": "请先粘贴或上传证书",
++    "extra_ca_error_invalid": "这不是 PEM 证书",
++    "extra_ca_error_not_ca_one": "此证书不是证书颁发机构",
++    "extra_ca_error_not_ca_some": "{total} 个证书中有 {count} 个不是证书颁发机构",
++    "extra_ca_error_other_block": "请移除证书以外的所有内容，例如私钥",
++    "extra_ca_error_too_large": "超过 1 MiB",
++    "extra_ca_expired_ago": "{duration}前已过期。无法使用。",
++    "extra_ca_expired_detail": "设备会拒绝所有依赖此证书的服务器，因此 Cloud 连接和登录现在会失败。请换成有效的证书。",
++    "extra_ca_expired_on": "已过期",
++    "extra_ca_expired_today": "今天已过期。无法使用。",
++    "extra_ca_expires": "到期时间",
++    "extra_ca_expiring_detail": "今天连接正常。从 {date} 起，设备将开始拒绝依赖它的服务器。请在此之前更换。",
++    "extra_ca_expiring_left": "仍可使用，还剩 {duration}。",
++    "extra_ca_file_failed": "无法读取该文件。",
++    "extra_ca_footer": "这与您可以通过 SSH 在 {path} 管理的是同一个文件。在那里所做的更改会立即显示在这里，并在设备重启后生效。内置根证书仍然受信任。",
++    "extra_ca_found_many": "找到 {count} 个证书",
++    "extra_ca_found_one": "找到 1 个证书",
++    "extra_ca_installed_count": "{path} 中有 {count} 个证书。",
++    "extra_ca_installed_many": "已安装的证书颁发机构",
++    "extra_ca_installed_one": "已安装的证书颁发机构",
++    "extra_ca_installed_path": "已保存到 {path}。",
++    "extra_ca_intro_description": "尚未添加。设备只信任内置的根证书。添加您自己的证书颁发机构，即可访问私有证书颁发机构背后的服务。此设备所有对外的安全连接（Cloud、登录、更新、Tailscale、NetBird）都会信任它，MQTT 除外。",
++    "extra_ca_intro_title": "信任私有证书颁发机构",
++    "extra_ca_issuer": "颁发者",
++    "extra_ca_load_failed": "加载证书颁发机构设置失败：{error}",
++    "extra_ca_no": "否",
++    "extra_ca_notice_active": "已生效。此设备对外的安全连接信任此证书颁发机构，MQTT 除外。",
++    "extra_ca_notice_pending": "设备重启后生效",
++    "extra_ca_notice_rebooting": "正在重启设备",
++    "extra_ca_pem_description": "粘贴一个证书，或在一个文件中粘贴多个。",
++    "extra_ca_pem_label": "证书 (PEM)",
++    "extra_ca_reboot_now": "立即重启",
++    "extra_ca_remove": "移除",
++    "extra_ca_remove_description": "所有对外连接都将恢复使用内置根证书。依赖此机构的内容（例如 Cloud 或登录）在设备重启后将无法连接。",
++    "extra_ca_remove_failed": "移除证书失败：{error}",
++    "extra_ca_remove_title": "移除此证书颁发机构？",
++    "extra_ca_save": "保存",
++    "extra_ca_save_expired": "仍然保存已过期的证书",
++    "extra_ca_save_failed": "保存证书失败：{error}",
++    "extra_ca_saved_many": "{count} 个证书",
++    "extra_ca_sha256": "SHA-256",
++    "extra_ca_subject": "主体",
++    "extra_ca_title": "额外的受信任证书颁发机构",
++    "extra_ca_upload": "上传文件",
++    "extra_ca_yes": "是",
+     "general_app_version": "应用版本：{version}",
+     "general_auto_update_description": "新版本发布后自动安装。",
+     "general_auto_update_description_os_services": "自动安装 JetKVM 的新版本，以及目标计算机上 OS Services 的新版本。",
+diff --git a/ui/src/components/ExtraCaSection.tsx b/ui/src/components/ExtraCaSection.tsx
+new file mode 100644
+index 00000000..64b7bca4
+--- /dev/null
++++ b/ui/src/components/ExtraCaSection.tsx
+@@ -0,0 +1,522 @@
++import { ClockIcon } from "@phosphor-icons/react/Clock";
++import { UploadSimpleIcon } from "@phosphor-icons/react/UploadSimple";
++import { XCircleIcon } from "@phosphor-icons/react/XCircle";
++import { useCallback, useEffect, useRef, useState } from "react";
++
++import { cx } from "@/cva.config";
++import notifications from "@/notifications";
++import { sleep } from "@/utils";
++import {
++  EXTRA_CA_PATH,
++  expiryOf,
++  hasExpired,
++  notCaCount,
++  type ExtraCaCertificate,
++  type ExtraCaCheck,
++  type ExtraCaError,
++  type ExtraCaState,
++} from "@/utils/extraCa";
++import { Button } from "@components/Button";
++import { ConfirmDialog } from "@components/ConfirmDialog";
++import LoadingSpinner from "@components/LoadingSpinner";
++import { SettingsItem } from "@components/SettingsItem";
++import { SettingsSection } from "@components/SettingsSection";
++import { TextAreaWithLabel } from "@components/TextArea";
++import { useFailsafeModeStore } from "@hooks/stores";
++import { useDeviceUiNavigation } from "@hooks/useAppNavigation";
++import { JsonRpcResponse, useJsonRpc } from "@hooks/useJsonRpc";
++import { m } from "@localizations/messages.js";
++import { getLocale } from "@localizations/runtime.js";
++
++const REBOOT_REDIRECT_DELAY_MS = 7000;
++
++function errorText(resp: JsonRpcResponse) {
++  if (!("error" in resp)) return "";
++  return typeof resp.error.data === "string" ? resp.error.data : m.unknown_error();
++}
++
++function formatDate(iso: string) {
++  return iso.slice(0, 10);
++}
++
++function days(count: number) {
++  return new Intl.NumberFormat(getLocale(), {
++    style: "unit",
++    unit: "day",
++    unitDisplay: "long",
++  }).format(count);
++}
++
++function checkError(error: ExtraCaError, certificates: ExtraCaCertificate[]) {
++  switch (error) {
++    case "empty":
++      return m.extra_ca_error_empty();
++    case "too_large":
++      return m.extra_ca_error_too_large();
++    case "other_block":
++      return m.extra_ca_error_other_block();
++    case "duplicate":
++      return m.extra_ca_error_duplicate();
++    case "builtin":
++      return m.extra_ca_error_builtin();
++    case "not_ca":
++      return certificates.length === 1
++        ? m.extra_ca_error_not_ca_one()
++        : m.extra_ca_error_not_ca_some({
++            count: notCaCount(certificates),
++            total: certificates.length,
++          });
++    default:
++      return m.extra_ca_error_invalid();
++  }
++}
++
++function ExpiryMessage({ cert, now }: { cert: ExtraCaCertificate; now: number }) {
++  const expiry = expiryOf(cert.notAfter, now);
++  if (expiry.kind === "valid") return null;
++  const expired = expiry.kind === "expired";
++  const Icon = expired ? XCircleIcon : ClockIcon;
++  const lead = expired
++    ? expiry.days === 0
++      ? m.extra_ca_expired_today()
++      : m.extra_ca_expired_ago({ duration: days(expiry.days) })
++    : m.extra_ca_expiring_left({ duration: days(expiry.days) });
++  const detail = expired
++    ? m.extra_ca_expired_detail()
++    : m.extra_ca_expiring_detail({ date: formatDate(cert.notAfter) });
++  return (
++    <p
++      role={expired ? "alert" : "status"}
++      data-testid={expired ? "extra-ca-expired" : "extra-ca-expiring"}
++      className={cx(
++        "mb-2.5 flex items-start gap-2 rounded-lg px-2.5 py-2 text-[12.5px] leading-[18px]",
++        expired
++          ? "bg-red-600 text-white"
++          : "bg-yellow-500/15 text-yellow-800 dark:bg-yellow-400/15 dark:text-yellow-200",
++      )}
++    >
++      <Icon className="mt-px size-4 shrink-0" weight={expired ? "bold" : "regular"} aria-hidden />
++      <span>
++        <b className="font-semibold">{lead}</b> {detail}
++      </span>
++    </p>
++  );
++}
++
++function Pill({
++  tone,
++  children,
++}: {
++  tone: "ok" | "warn" | "bad" | "neutral";
++  children: React.ReactNode;
++}) {
++  return (
++    <span
++      className={cx(
++        "inline-flex items-center rounded-full px-2 py-px text-[11px] leading-4 font-medium",
++        tone === "ok" && "bg-green-600/10 text-green-700 dark:bg-green-400/15 dark:text-green-300",
++        tone === "warn" &&
++          "bg-yellow-500/15 text-yellow-800 dark:bg-yellow-400/15 dark:text-yellow-200",
++        tone === "bad" && "bg-red-600/10 text-red-700 dark:bg-red-400/15 dark:text-red-300",
++        tone === "neutral" && "bg-surface-strong text-ink-muted",
++      )}
++    >
++      {children}
++    </span>
++  );
++}
++
++function CertificateCard({
++  cert,
++  index,
++  total,
++  now,
++}: {
++  cert: ExtraCaCertificate;
++  index: number;
++  total: number;
++  now: number;
++}) {
++  const expiry = expiryOf(cert.notAfter, now);
++  const expired = expiry.kind === "expired";
++  const bad = !cert.isCA || expired;
++  const label = expired
++    ? m.extra_ca_badge_expired()
++    : expiry.kind === "soon"
++      ? m.extra_ca_badge_expiring()
++      : null;
++  const rows: [string, React.ReactNode, string?][] = [
++    [m.extra_ca_subject(), cert.subject],
++    [m.extra_ca_issuer(), cert.issuer],
++    [
++      expired ? m.extra_ca_expired_on() : m.extra_ca_expires(),
++      <span
++        key="date"
++        className={cx(expired && "text-danger-ink line-through")}
++        data-testid="extra-ca-expires"
++      >
++        {formatDate(cert.notAfter)}
++      </span>,
++    ],
++    [m.extra_ca_sha256(), cert.fingerprint, "font-mono text-[11.5px] leading-4 pt-px"],
++    [
++      m.extra_ca_authority(),
++      cert.isCA ? (
++        <Pill tone="ok">{m.extra_ca_yes()}</Pill>
++      ) : (
++        <Pill tone="bad">{m.extra_ca_no()}</Pill>
++      ),
++    ],
++  ];
++  return (
++    <div
++      data-testid="extra-ca-card"
++      className={cx(
++        "rounded-[10px] bg-column px-3.5 py-3 ring-1 ring-line ring-inset",
++        expiry.kind === "soon" &&
++          cert.isCA &&
++          "border-l-4 border-yellow-500 ring-[1.5px] ring-yellow-500/70",
++        bad &&
++          "border-l-4 border-danger bg-red-600/10 ring-[1.5px] ring-danger/70 dark:bg-red-400/15",
++      )}
++    >
++      <div className="mb-2 flex items-center justify-between gap-2 text-[13px] font-medium text-ink">
++        <span>
++          {total > 1
++            ? m.extra_ca_certificate_of({ index: index + 1, total })
++            : m.extra_ca_certificate()}
++        </span>
++        {label && <Pill tone={expired ? "bad" : "warn"}>{label}</Pill>}
++      </div>
++      <ExpiryMessage cert={cert} now={now} />
++      <dl className="grid grid-cols-1 text-[12.5px] leading-[18px]">
++        {rows.map(([term, value, extra]) => (
++          <div key={term} className="mb-1.5 last:mb-0">
++            <dt className="text-ink-subtle">{term}</dt>
++            <dd className={cx("m-0 min-w-0 break-words text-ink", extra)}>{value}</dd>
++          </div>
++        ))}
++      </dl>
++    </div>
++  );
++}
++
++export function ExtraCaSection() {
++  const { send } = useJsonRpc();
++  const { navigateTo } = useDeviceUiNavigation();
++  const { setFailsafeMode } = useFailsafeModeStore();
++
++  const [saved, setSaved] = useState<ExtraCaState | null>(null);
++  const [text, setText] = useState("");
++  const [check, setCheck] = useState<ExtraCaCheck | null>(null);
++  const [error, setError] = useState<string | null>(null);
++  const [busy, setBusy] = useState(false);
++  const [dropping, setDropping] = useState(false);
++  const [confirmRemove, setConfirmRemove] = useState(false);
++  const [rebooting, setRebooting] = useState(false);
++  const fileInput = useRef<HTMLInputElement>(null);
++  const [now] = useState(() => Date.now());
++
++  const load = useCallback(() => {
++    send("getExtraCA", {}, (resp: JsonRpcResponse) => {
++      if ("error" in resp) {
++        notifications.error(m.extra_ca_load_failed({ error: errorText(resp) }));
++        return;
++      }
++      setSaved(resp.result as ExtraCaState);
++    });
++  }, [send]);
++
++  useEffect(load, [load]);
++
++  const edit = (next: string) => {
++    setText(next);
++    setCheck(null);
++    setError(null);
++  };
++
++  const readFile = (file: File | undefined) => {
++    if (!file) return;
++    file
++      .text()
++      .then(edit)
++      .catch(() => setError(m.extra_ca_file_failed()));
++  };
++
++  const runCheck = () => {
++    setCheck(null);
++    setError(null);
++    if (!text.trim()) {
++      setError(m.extra_ca_error_empty());
++      return;
++    }
++    setBusy(true);
++    send("checkExtraCA", { pem: text }, (resp: JsonRpcResponse) => {
++      setBusy(false);
++      if ("error" in resp) {
++        setError(m.extra_ca_check_failed({ error: errorText(resp) }));
++        return;
++      }
++      const result = resp.result as ExtraCaCheck;
++      setCheck(result);
++      if (result.error) setError(checkError(result.error, result.certificates));
++    });
++  };
++
++  const save = () => {
++    setBusy(true);
++    send("setExtraCA", { pem: text }, (resp: JsonRpcResponse) => {
++      setBusy(false);
++      if ("error" in resp) {
++        notifications.error(m.extra_ca_save_failed({ error: errorText(resp) }));
++        return;
++      }
++      setSaved(resp.result as ExtraCaState);
++      edit("");
++    });
++  };
++
++  const remove = () => {
++    setBusy(true);
++    send("removeExtraCA", {}, (resp: JsonRpcResponse) => {
++      setBusy(false);
++      setConfirmRemove(false);
++      if ("error" in resp) {
++        notifications.error(m.extra_ca_remove_failed({ error: errorText(resp) }));
++        return;
++      }
++      setSaved(resp.result as ExtraCaState);
++    });
++  };
++
++  // The app cannot restart itself, so this reboots the device, as the general settings do.
++  const reboot = async () => {
++    setRebooting(true);
++    send("reboot", { force: true });
++    await sleep(REBOOT_REDIRECT_DELAY_MS);
++    setFailsafeMode(false, "");
++    navigateTo("/");
++  };
++
++  const certificates = check?.certificates ?? [];
++  const canSave = !busy && check !== null && !check.error && certificates.length > 0;
++  const saveExpired = canSave && hasExpired(certificates, now);
++  const installed = saved?.certificates ?? [];
++  const hasInstalled = installed.length > 0;
++  const path = saved?.path || EXTRA_CA_PATH;
++
++  let notice: React.ReactNode = null;
++  if (rebooting) {
++    notice = (
++      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-[13px]">
++        <span role="status" className="flex items-center gap-2">
++          <LoadingSpinner className="size-4" />
++          {m.extra_ca_notice_rebooting()}
++        </span>
++        <Button size="XS" theme="primary" type="button" disabled text={m.extra_ca_reboot_now()} />
++      </div>
++    );
++  } else if (saved?.restartNeeded) {
++    notice = (
++      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-[13px]">
++        <span className="flex items-center gap-2" data-testid="extra-ca-pending">
++          <span className="size-1.5 shrink-0 rounded-full bg-accent" />
++          {m.extra_ca_notice_pending()}
++        </span>
++        <Button
++          size="XS"
++          theme="primary"
++          type="button"
++          text={m.extra_ca_reboot_now()}
++          data-testid="extra-ca-reboot"
++          onClick={() => void reboot()}
++        />
++      </div>
++    );
++  } else if (hasInstalled) {
++    notice = (
++      <span
++        role="status"
++        className="flex items-center gap-2 text-[13px]"
++        data-testid="extra-ca-active"
++      >
++        <span className="size-1.5 shrink-0 rounded-full bg-green-500" />
++        {m.extra_ca_notice_active()}
++      </span>
++    );
++  }
++
++  return (
++    <>
++      <SettingsSection
++        title={m.extra_ca_title()}
++        description={m.extra_ca_description()}
++        footer={m.extra_ca_footer({ path })}
++      >
++        {saved === null ? null : hasInstalled ? (
++          <>
++            <SettingsItem
++              title={
++                installed.length > 1 ? m.extra_ca_installed_many() : m.extra_ca_installed_one()
++              }
++              description={
++                installed.length > 1
++                  ? m.extra_ca_installed_count({ count: installed.length, path })
++                  : m.extra_ca_installed_path({ path })
++              }
++              badge={saved.restartNeeded ? m.extra_ca_badge_pending() : m.extra_ca_badge_active()}
++              badgeTheme={saved.restartNeeded ? "warning" : "success"}
++              action={
++                <Button
++                  size="SM"
++                  theme="lightDanger"
++                  type="button"
++                  text={m.extra_ca_remove()}
++                  data-testid="extra-ca-remove"
++                  disabled={busy || rebooting}
++                  onClick={() => setConfirmRemove(true)}
++                />
++              }
++            />
++            <div className="space-y-2" data-testid="extra-ca-installed">
++              {installed.length > 1 && (
++                <div className="text-xs font-medium text-ink-subtle">
++                  {m.extra_ca_saved_many({ count: installed.length })}
++                </div>
++              )}
++              {installed.map((cert, index) => (
++                <CertificateCard
++                  key={cert.fingerprint}
++                  cert={cert}
++                  index={index}
++                  total={installed.length}
++                  now={now}
++                />
++              ))}
++            </div>
++          </>
++        ) : (
++          <>
++            <SettingsItem
++              title={m.extra_ca_intro_title()}
++              description={m.extra_ca_intro_description()}
++            />
++            <div className="space-y-3">
++              <input
++                ref={fileInput}
++                type="file"
++                accept=".pem,.crt,.cer,text/plain"
++                className="hidden"
++                data-testid="extra-ca-file"
++                onChange={e => {
++                  const file = e.target.files?.[0];
++                  e.target.value = "";
++                  readFile(file);
++                }}
++              />
++              <div
++                className={cx(
++                  "rounded-lg transition-shadow duration-150",
++                  dropping && "ring-2 ring-accent/60",
++                )}
++                onDragOver={e => {
++                  e.preventDefault();
++                  setDropping(true);
++                }}
++                onDragLeave={() => setDropping(false)}
++                onDrop={e => {
++                  e.preventDefault();
++                  setDropping(false);
++                  readFile(e.dataTransfer.files[0]);
++                }}
++              >
++                <TextAreaWithLabel
++                  label={m.extra_ca_pem_label()}
++                  description={m.extra_ca_pem_description()}
++                  rows={6}
++                  spellCheck={false}
++                  autoComplete="off"
++                  className="font-mono text-xs"
++                  placeholder={"-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"}
++                  value={text}
++                  data-testid="extra-ca-pem"
++                  aria-invalid={error ? "true" : "false"}
++                  error={error}
++                  onChange={e => edit(e.target.value)}
++                />
++              </div>
++              <div className="flex flex-wrap gap-2">
++                <Button
++                  size="SM"
++                  theme="light"
++                  type="button"
++                  LeadingIcon={UploadSimpleIcon}
++                  text={m.extra_ca_upload()}
++                  data-testid="extra-ca-upload"
++                  onClick={() => fileInput.current?.click()}
++                />
++                <Button
++                  size="SM"
++                  theme="light"
++                  type="button"
++                  text={m.extra_ca_check()}
++                  data-testid="extra-ca-check"
++                  disabled={busy}
++                  onClick={runCheck}
++                />
++                <Button
++                  size="SM"
++                  theme="primary"
++                  type="button"
++                  text={saveExpired ? m.extra_ca_save_expired() : m.extra_ca_save()}
++                  data-testid="extra-ca-save"
++                  disabled={!canSave}
++                  loading={busy && check !== null}
++                  onClick={save}
++                />
++                <Button
++                  size="SM"
++                  theme="blank"
++                  type="button"
++                  text={m.extra_ca_clear()}
++                  data-testid="extra-ca-clear"
++                  onClick={() => edit("")}
++                />
++              </div>
++            </div>
++            {certificates.length > 0 && (
++              <div className="space-y-2" data-testid="extra-ca-preview">
++                <div className="text-xs font-medium text-ink-subtle">
++                  {certificates.length === 1
++                    ? m.extra_ca_found_one()
++                    : m.extra_ca_found_many({ count: certificates.length })}
++                </div>
++                {certificates.map((cert, index) => (
++                  <CertificateCard
++                    key={`${cert.fingerprint}-${index}`}
++                    cert={cert}
++                    index={index}
++                    total={certificates.length}
++                    now={now}
++                  />
++                ))}
++              </div>
++            )}
++          </>
++        )}
++        {notice}
++      </SettingsSection>
++
++      <ConfirmDialog
++        open={confirmRemove}
++        onClose={() => setConfirmRemove(false)}
++        title={m.extra_ca_remove_title()}
++        description={m.extra_ca_remove_description()}
++        variant="danger"
++        confirmText={m.extra_ca_remove()}
++        isConfirming={busy}
++        onConfirm={remove}
++      />
++    </>
++  );
++}
+diff --git a/ui/src/lab/device/device.ts b/ui/src/lab/device/device.ts
+index 8336dbfc..d406ddef 100644
+--- a/ui/src/lab/device/device.ts
++++ b/ui/src/lab/device/device.ts
+@@ -3,6 +3,7 @@ import { CLOUD_API } from "@/ui.config";
+ import { HID_RPC_MESSAGE_TYPES } from "@hooks/hidRpc";
+ import { hidKeyBufferSize } from "@hooks/stores";
+ 
++import { createExtraCa } from "./extraCa";
+ import { keyboardLayout } from "./layouts";
+ import { netbirdConnected, scenarios } from "./scenarios";
+ import { createScreen } from "./screen";
+@@ -126,6 +127,7 @@ export function createLabDevice(scenario: string) {
+ 
+   const actions: Record<string, Handler> = {
+     ...createWireguard(values, state),
++    ...createExtraCa(values, state, Boolean(rebooted)),
+     reboot,
+     tryUpdate: update,
+     tryUpdateComponents: update,
+diff --git a/ui/src/lab/device/extraCa.ts b/ui/src/lab/device/extraCa.ts
+new file mode 100644
+index 00000000..9570b329
+--- /dev/null
++++ b/ui/src/lab/device/extraCa.ts
+@@ -0,0 +1,151 @@
++import type { DeviceState } from "./state";
++
++type Params = Record<string, unknown>;
++
++interface Certificate {
++  subject: string;
++  issuer: string;
++  notAfter: string;
++  fingerprint: string;
++  isCA: boolean;
++  problem?: string;
++}
++
++interface Check {
++  certificates: Certificate[];
++  error?: string;
++}
++
++const PATH = "/userdata/jetkvm/extra-ca.pem";
++const DAY = 86_400_000;
++const STORAGE = "lab:extra-ca";
++
++// Invented certificates. The text of a "certificate" starts with MIIDemo and a
++// name from this table; any other body is an ordinary CA that is valid for two years.
++const known: Record<string, { subject: string; issuer: string; days: number; isCA: boolean }> = {
++  ROOTAAA: {
++    subject: "CN=Example Internal Root CA, O=Example",
++    issuer: "CN=Example Internal Root CA, O=Example",
++    days: 1095,
++    isCA: true,
++  },
++  ISSUEBB: {
++    subject: "CN=Example Issuing CA 1, O=Example",
++    issuer: "CN=Example Internal Root CA, O=Example",
++    days: 548,
++    isCA: true,
++  },
++  LEAFCCC: {
++    subject: "CN=kvm.example.lan, O=Example",
++    issuer: "CN=Example Issuing CA 1, O=Example",
++    days: 200,
++    isCA: false,
++  },
++  SOONDDD: {
++    subject: "CN=Example Lab Root CA, O=Example",
++    issuer: "CN=Example Lab Root CA, O=Example",
++    days: 12,
++    isCA: true,
++  },
++  LATEEEE: {
++    subject: "CN=Example Legacy Root CA, O=Example",
++    issuer: "CN=Example Legacy Root CA, O=Example",
++    days: -20.5,
++    isCA: true,
++  },
++};
++
++function fingerprint(text: string) {
++  let h = 2166136261;
++  let out = "";
++  for (let i = 0; i < 8; i++) {
++    for (let j = 0; j < text.length; j++) {
++      h ^= text.charCodeAt(j) + i;
++      h = Math.imul(h, 16777619) >>> 0;
++    }
++    out += ("00000000" + h.toString(16)).slice(-8);
++  }
++  return out.toUpperCase().match(/.{2}/g)!.join(":");
++}
++
++export function demoPem(token: string) {
++  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++  let body = `MIIDemo${token}`;
++  for (let i = 0; body.length < 190; i++)
++    body += alphabet[(token.charCodeAt(i % token.length) + i * 7) % 64];
++  return `-----BEGIN CERTIFICATE-----\n${body.match(/.{1,64}/g)!.join("\n")}\n-----END CERTIFICATE-----\n`;
++}
++
++function check(text: string): Check {
++  if (!text.trim()) return { certificates: [], error: "empty" };
++  if (text.length > 1024 * 1024) return { certificates: [], error: "too_large" };
++  const certificates: Certificate[] = [];
++  const seen = new Set<string>();
++  let problem = "";
++  for (const match of text.matchAll(
++    /-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/g,
++  )) {
++    const body = match[1].replace(/\s+/g, "");
++    const name = Object.keys(known).find(key => body.startsWith(`MIIDemo${key}`));
++    const base = name
++      ? known[name]
++      : {
++          subject: `CN=Example Imported CA ${certificates.length + 1}, O=Example`,
++          issuer: `CN=Example Imported CA ${certificates.length + 1}, O=Example`,
++          days: 730,
++          isCA: true,
++        };
++    const print = fingerprint(body);
++    const entry: Certificate = {
++      subject: base.subject,
++      issuer: base.issuer,
++      notAfter: new Date(Date.now() + base.days * DAY).toISOString(),
++      fingerprint: print,
++      isCA: base.isCA,
++    };
++    if (!base.isCA) entry.problem = "not_ca";
++    else if (seen.has(print)) entry.problem = "duplicate";
++    seen.add(print);
++    problem ||= entry.problem ?? "";
++    certificates.push(entry);
++  }
++  if (/-----BEGIN (?!CERTIFICATE)[A-Z ]+-----/.test(text))
++    return { certificates, error: "other_block" };
++  if (certificates.length === 0) return { certificates, error: "invalid" };
++  return problem ? { certificates, error: problem } : { certificates };
++}
++
++export function createExtraCa(values: Params, state: DeviceState, rebooted: boolean) {
++  const current = () =>
++    values.getExtraCA as { certificates: Certificate[]; path: string; restartNeeded: boolean };
++
++  // After a reboot, what was saved is what the app loaded.
++  const stored = window.sessionStorage.getItem(STORAGE);
++  window.sessionStorage.removeItem(STORAGE);
++  if (stored && rebooted) {
++    values.getExtraCA = { path: PATH, restartNeeded: false, certificates: JSON.parse(stored) };
++  }
++
++  const fail = (data: string): never => {
++    throw { code: -32603, message: "Internal error", data };
++  };
++  const remember = () =>
++    window.sessionStorage.setItem(STORAGE, JSON.stringify(current().certificates));
++
++  return {
++    checkExtraCA: ({ pem }: Params) => check(String(pem)),
++    setExtraCA: ({ pem }: Params) => {
++      if (state.failures.setExtraCA) fail(state.failures.setExtraCA.data ?? "failed");
++      const result = check(String(pem));
++      if (result.error) fail(`the certificates cannot be saved: ${result.error}`);
++      values.getExtraCA = { path: PATH, restartNeeded: true, certificates: result.certificates };
++      remember();
++      return current();
++    },
++    removeExtraCA: () => {
++      values.getExtraCA = { path: PATH, restartNeeded: true, certificates: [] };
++      remember();
++      return current();
++    },
++  };
++}
+diff --git a/ui/src/lab/device/scenarios.ts b/ui/src/lab/device/scenarios.ts
+index c3bf8f20..50df75ff 100644
+--- a/ui/src/lab/device/scenarios.ts
++++ b/ui/src/lab/device/scenarios.ts
+@@ -1,3 +1,4 @@
++import { demoPem } from "./extraCa";
+ import type { DeviceState } from "./state";
+ 
+ const merge = (state: DeviceState, getter: string, patch: Record<string, unknown>) => {
+@@ -30,6 +31,22 @@ const extension = (state: DeviceState, id: string, getter?: string, patch = {})
+   if (getter) merge(state, getter, patch);
+ };
+ 
++const extraCa = (state: DeviceState, tokens: string[], restartNeeded = false) => {
++  const pem = tokens.map(demoPem).join("");
++  const certificates = tokens.map((token, index) => ({
++    subject: `CN=Example ${token} CA, O=Example`,
++    issuer: `CN=Example ${token} CA, O=Example`,
++    notAfter: new Date(
++      Date.now() + ({ SOONDDD: 12, LATEEEE: -20.5 }[token] ?? 1095 - index * 547) * 86_400_000,
++    ).toISOString(),
++    fingerprint: Array.from({ length: 32 }, (_, i) =>
++      ((pem.charCodeAt(i * 5 + index) * 7 + i) & 255).toString(16).padStart(2, "0").toUpperCase(),
++    ).join(":"),
++    isCA: true,
++  }));
++  state.values.getExtraCA = { certificates, path: "/userdata/jetkvm/extra-ca.pem", restartNeeded };
++};
++
+ const wireguardKeys = [
+   "7wC+wmmuhMq84y/W3caos4LeN4Fa0KxjxMerW5o4wGU=",
+   "CjK/fQF8mnH7CUC/7YHHwDfAIp/ph5f6hITOYYGhfvg=",
+@@ -166,6 +183,11 @@ export const scenarios: Record<string, (state: DeviceState) => void> = {
+   "wake-fails": state => {
+     state.failures.sendWOLMagicPacket = { code: -32000, message: "Internal error" };
+   },
++  "extra-ca-saved": state => extraCa(state, ["ROOTAAA"]),
++  "extra-ca-two": state => extraCa(state, ["ROOTAAA", "ISSUEBB"]),
++  "extra-ca-pending": state => extraCa(state, ["ROOTAAA"], true),
++  "extra-ca-expiring": state => extraCa(state, ["SOONDDD"]),
++  "extra-ca-expired": state => extraCa(state, ["LATEEEE"]),
+   "wireguard-connected": state => wireguard(state),
+   "wireguard-connecting": state => {
+     wireguard(state);
+diff --git a/ui/src/lab/device/state.ts b/ui/src/lab/device/state.ts
+index 4f115f9b..51151d5b 100644
+--- a/ui/src/lab/device/state.ts
++++ b/ui/src/lab/device/state.ts
+@@ -123,6 +123,7 @@ export function createDeviceState() {
+         dropped: 0,
+         rejected: 0,
+       },
++      getExtraCA: { certificates: [], path: "/userdata/jetkvm/extra-ca.pem", restartNeeded: false },
+       getCloudState: {
+         connected: false,
+         url: "https://api.jetkvm.com",
+diff --git a/ui/src/lab/registry.ts b/ui/src/lab/registry.ts
+index a3485509..a8688e6f 100644
+--- a/ui/src/lab/registry.ts
++++ b/ui/src/lab/registry.ts
+@@ -162,6 +162,15 @@ const devicePages = [
+   page("Settings: Agents", "/settings/access/agents"),
+   page("Settings: Agents empty", "/settings/access/agents", "no-tokens"),
+   page("Settings: Cloud", "/settings/access/cloud"),
++  page("Settings: Cloud, extra CA saved", "/settings/access/cloud", "extra-ca-saved"),
++  page(
++    "Settings: Cloud, extra CA saved and not active",
++    "/settings/access/cloud",
++    "extra-ca-pending",
++  ),
++  page("Settings: Cloud, two extra CAs", "/settings/access/cloud", "extra-ca-two"),
++  page("Settings: Cloud, extra CA expiring", "/settings/access/cloud", "extra-ca-expiring"),
++  page("Settings: Cloud, extra CA expired", "/settings/access/cloud", "extra-ca-expired"),
+   page("Settings: MQTT", "/settings/mqtt"),
+   page("Settings: OS Services", "/settings/os-services"),
+   page("Settings: OS Services install", "/settings/os-services", "os-services-install"),
+diff --git a/ui/src/routes/devices.$id.settings.access.cloud.tsx b/ui/src/routes/devices.$id.settings.access.cloud.tsx
+index cac0e995..c09fd968 100644
+--- a/ui/src/routes/devices.$id.settings.access.cloud.tsx
++++ b/ui/src/routes/devices.$id.settings.access.cloud.tsx
+@@ -5,6 +5,7 @@ import { isOnDevice } from "@/main";
+ import notifications from "@/notifications";
+ import { cloudAdoptUrl } from "@/utils";
+ import { Button } from "@components/Button";
++import { ExtraCaSection } from "@components/ExtraCaSection";
+ import { InputFieldWithLabel } from "@components/InputField";
+ import { LinkCard, LinkCards } from "@components/LinkCard";
+ import { CloudArt } from "@components/LinkCardArt";
+@@ -211,6 +212,8 @@ export default function SettingsAccessCloudRoute() {
+           </SettingsSection>
+         </>
+       )}
++
++      <ExtraCaSection />
+     </>
+   );
+ }
+diff --git a/ui/src/utils/extraCa.ts b/ui/src/utils/extraCa.ts
+new file mode 100644
+index 00000000..aa12ecd6
+--- /dev/null
++++ b/ui/src/utils/extraCa.ts
+@@ -0,0 +1,63 @@
++// The extra certificate authority settings. The device parses and checks the
++// certificates; the browser only shows what it reports.
++
++export const EXTRA_CA_PATH = "/userdata/jetkvm/extra-ca.pem";
++export const EXTRA_CA_WARNING_DAYS = 30;
++
++const DAY_MS = 86_400_000;
++
++export type ExtraCaError =
++  | "empty"
++  | "too_large"
++  | "invalid"
++  | "other_block"
++  | "not_ca"
++  | "duplicate"
++  | "builtin";
++
++export type ExtraCaProblem = "invalid" | "not_ca" | "duplicate" | "builtin";
++
++export interface ExtraCaCertificate {
++  subject: string;
++  issuer: string;
++  notAfter: string;
++  fingerprint: string;
++  isCA: boolean;
++  problem?: ExtraCaProblem;
++}
++
++export interface ExtraCaCheck {
++  certificates: ExtraCaCertificate[];
++  error?: ExtraCaError;
++}
++
++export interface ExtraCaState {
++  certificates: ExtraCaCertificate[];
++  path: string;
++  restartNeeded: boolean;
++}
++
++export type ExtraCaExpiry =
++  | { kind: "valid" }
++  | { kind: "soon"; days: number }
++  | { kind: "expired"; days: number };
++
++/**
++ * Where a certificate stands against `now`: still valid, valid for 30 days or
++ * less (days left, at least 1), or expired (whole days ago, 0 for today).
++ */
++export function expiryOf(notAfter: string, now: number): ExtraCaExpiry {
++  const left = Date.parse(notAfter) - now;
++  if (Number.isNaN(left)) return { kind: "valid" };
++  if (left <= 0) return { kind: "expired", days: Math.floor(-left / DAY_MS) || 0 };
++  const days = Math.ceil(left / DAY_MS);
++  return days <= EXTRA_CA_WARNING_DAYS ? { kind: "soon", days } : { kind: "valid" };
++}
++
++export function hasExpired(certificates: ExtraCaCertificate[], now: number) {
++  return certificates.some(cert => expiryOf(cert.notAfter, now).kind === "expired");
++}
++
++export function notCaCount(certificates: ExtraCaCertificate[]) {
++  return certificates.filter(cert => !cert.isCA).length;
++}
+diff --git a/ui/tests/extra-ca.mjs b/ui/tests/extra-ca.mjs
+new file mode 100644
+index 00000000..8614d4cc
+--- /dev/null
++++ b/ui/tests/extra-ca.mjs
+@@ -0,0 +1,45 @@
++import assert from "node:assert/strict";
++import { readFileSync } from "node:fs";
++import { stripTypeScriptTypes } from "node:module";
++import { test } from "node:test";
++
++const source = readFileSync(new URL("../src/utils/extraCa.ts", import.meta.url), "utf8");
++const { EXTRA_CA_WARNING_DAYS, expiryOf, hasExpired, notCaCount } = await import(
++  `data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(source)).toString("base64")}`
++);
++
++const now = Date.parse("2030-06-15T12:00:00Z");
++const DAY = 86_400_000;
++const at = ms => new Date(now + ms).toISOString();
++
++test("a certificate that expires in more than 30 days is plainly valid", () => {
++  assert.deepEqual(expiryOf(at(31 * DAY), now), { kind: "valid" });
++  assert.deepEqual(expiryOf(at(5 * 365 * DAY), now), { kind: "valid" });
++});
++
++test("a certificate that expires within 30 days warns, counting days up", () => {
++  assert.equal(EXTRA_CA_WARNING_DAYS, 30);
++  assert.deepEqual(expiryOf(at(30 * DAY), now), { kind: "soon", days: 30 });
++  assert.deepEqual(expiryOf(at(12 * DAY - 1000), now), { kind: "soon", days: 12 });
++  assert.deepEqual(expiryOf(at(3 * 3_600_000), now), { kind: "soon", days: 1 });
++});
++
++test("an expired certificate says how many whole days ago, 0 for today", () => {
++  assert.deepEqual(expiryOf(at(0), now), { kind: "expired", days: 0 });
++  assert.deepEqual(expiryOf(at(-3 * 3_600_000), now), { kind: "expired", days: 0 });
++  assert.deepEqual(expiryOf(at(-20 * DAY - 1000), now), { kind: "expired", days: 20 });
++});
++
++test("an unreadable date is not reported as a problem", () => {
++  assert.deepEqual(expiryOf("not a date", now), { kind: "valid" });
++});
++
++test("expired and not-a-CA certificates are found in a list", () => {
++  const good = { notAfter: at(400 * DAY), isCA: true };
++  const old = { notAfter: at(-DAY), isCA: true };
++  const leaf = { notAfter: at(400 * DAY), isCA: false };
++  assert.equal(hasExpired([good, leaf], now), false);
++  assert.equal(hasExpired([good, old], now), true);
++  assert.equal(notCaCount([good, leaf, leaf]), 2);
++  assert.equal(notCaCount([]), 0);
++});
