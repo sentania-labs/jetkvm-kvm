@@ -1,4 +1,4 @@
-From b40862fb4f2e0e096b8a280bf4e5a2c029c77e3e Mon Sep 17 00:00:00 2001
+From 92c5a10930a93b87e9dcf6ee94b3e25dedcb1faf Mon Sep 17 00:00:00 2001
 From: overlay-build <overlay-build@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 20:50:09 -0600
 Subject: [PATCH] feat(tls): manage the extra CA from the cloud settings page
@@ -36,6 +36,9 @@ is opened, when the connection returns and when it regains focus.
 
 Subject and issuer are written as RFC 4514 strings from the encoded
 name, with DC, UID and emailAddress by short name.
+Right-to-left, invisible and unprintable characters are written as hex,
+each name is bounded at 1024 bytes of JSON, and a name that does not
+match what crypto/x509 parsed is not shown.
 
 The CA is loaded at startup, so a change takes effect after the device
 reboots; the page says so and offers a reboot button.
@@ -46,8 +49,8 @@ gets a mock of the new methods and pages for each state.
  API.md                                        |   4 +
  api_access_test.go                            |   2 +-
  extra_ca.go                                   | 126 ++-
- extra_ca_dn.go                                | 103 +++
- extra_ca_dn_test.go                           | 146 ++++
+ extra_ca_dn.go                                | 218 +++++
+ extra_ca_dn_test.go                           | 308 +++++++
  extra_ca_rpc.go                               | 408 +++++++++
  extra_ca_rpc_test.go                          | 516 +++++++++++
  extra_ca_test.go                              |   9 +-
@@ -81,7 +84,7 @@ gets a mock of the new methods and pages for each state.
  ui/src/utils/extraCa.ts                       | 104 +++
  ui/tests/extra-ca-section.mjs                 | 400 +++++++++
  ui/tests/extra-ca.mjs                         |  80 ++
- 38 files changed, 4450 insertions(+), 30 deletions(-)
+ 38 files changed, 4727 insertions(+), 30 deletions(-)
  create mode 100644 extra_ca_dn.go
  create mode 100644 extra_ca_dn_test.go
  create mode 100644 extra_ca_rpc.go
@@ -323,16 +326,17 @@ index eed305af..ed12b632 100644
  		logger.Warn().Err(err).Msg("failed to load Root CA certificates")
 diff --git a/extra_ca_dn.go b/extra_ca_dn.go
 new file mode 100644
-index 00000000..107eaa4a
+index 00000000..8a74d543
 --- /dev/null
 +++ b/extra_ca_dn.go
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,218 @@
 +package kvm
 +
 +import (
 +	"crypto/x509/pkix"
 +	"encoding/asn1"
 +	"encoding/hex"
++	"encoding/json"
 +	"fmt"
 +	"strings"
 +	"unicode"
@@ -343,6 +347,20 @@ index 00000000..107eaa4a
 +// which directory based CAs use, among them), and does not keep the grouping or
 +// always the order of the certificate. This writes the RFC 4514 form from the
 +// encoded name instead.
++//
++// A name comes from whoever made the certificate, so it is written to read left
++// to right with nothing hidden in it, and its length is bounded.
++
++const (
++	// extraCAMaxName bounds one name, in bytes as encoding/json writes it (one
++	// per character for plain ASCII). The settings answers carry at most
++	// 2 * extraCAMaxListed names, which keeps them far below 256 KiB.
++	extraCAMaxName = 1024
++	// Both markers start with a <, which is always escaped in a value, so a
++	// certificate cannot forge them.
++	extraCANameShortened = "<shortened>"
++	extraCANameUnshown   = "<name cannot be shown>"
++)
 +
 +// extraCAAttributeNames are the attribute types shown by short name.
 +var extraCAAttributeNames = map[string]string{
@@ -370,72 +388,172 @@ index 00000000..107eaa4a
 +
 +// extraCAName formats a certificate name. raw is its DER encoding (RawSubject
 +// or RawIssuer) and parsed is Names of the same name as crypto/x509 parsed it:
-+// the decoded values, in the order of the encoding.
++// the decoded values, in the order of the encoding. If the two do not agree
++// exactly, the name is not shown.
 +func extraCAName(raw []byte, parsed pkix.Name) string {
 +	var rdns []extraCARDNSET
 +	if rest, err := asn1.Unmarshal(raw, &rdns); err != nil || len(rest) != 0 {
-+		return parsed.String()
++		return extraCANameUnshown
++	}
++	// encoding/asn1 skips extra elements at the end of an attribute. Encoding
++	// what was read gives a different length if it skipped any.
++	if encoded, err := asn1.Marshal(rdns); err != nil || len(encoded) != len(raw) {
++		return extraCANameUnshown
 +	}
 +	values := parsed.Names
-+	out := make([]string, len(rdns))
-+	for i, rdn := range rdns {
-+		if len(rdn) > len(values) {
-+			return parsed.String()
++	for _, rdn := range rdns {
++		if len(rdn) == 0 || len(rdn) > len(values) {
++			return extraCANameUnshown
 +		}
-+		attributes := make([]string, len(rdn))
 +		for j, attribute := range rdn {
-+			attributes[j] = extraCAAttributeString(attribute, values[j].Value)
++			if !attribute.Type.Equal(values[j].Type) {
++				return extraCANameUnshown
++			}
 +		}
 +		values = values[len(rdn):]
-+		// RFC 4514 writes the last RDN of the encoding first.
-+		out[len(rdns)-1-i] = strings.Join(attributes, "+")
 +	}
-+	return strings.Join(out, ",")
++	if len(values) != 0 {
++		return extraCANameUnshown
++	}
++
++	var out extraCANameWriter
++	end := len(parsed.Names)
++	// RFC 4514 writes the last RDN of the encoding first.
++	for i := len(rdns) - 1; i >= 0 && !out.full; i-- {
++		if i < len(rdns)-1 {
++			out.write(",")
++		}
++		end -= len(rdns[i])
++		for j, attribute := range rdns[i] {
++			if j > 0 {
++				out.write("+")
++			}
++			out.attribute(attribute, parsed.Names[end+j].Value)
++		}
++	}
++	return out.String()
 +}
 +
-+// extraCAAttributeString formats one attribute. A type without a short name,
-+// and a value that is not a string, is shown as # and the hex of its encoding.
-+func extraCAAttributeString(attribute extraCAAttribute, value any) string {
++// extraCANameWriter builds a name of at most extraCAMaxName. It is written in
++// whole pieces, so a shortened name never ends inside a character or an escape.
++type extraCANameWriter struct {
++	text strings.Builder
++	size int  // of text, as counted by extraCAJSONLen
++	cut  int  // length of the longest prefix of text that leaves room for the marker
++	full bool // something did not fit
++}
++
++func extraCAJSONLen(s string) int {
++	encoded, _ := json.Marshal(s) // a string always encodes
++	return len(encoded) - 2       // without the quotes
++}
++
++func (w *extraCANameWriter) write(piece string) {
++	if w.full {
++		return
++	}
++	size := w.size + extraCAJSONLen(piece)
++	if size > extraCAMaxName {
++		w.full = true
++		return
++	}
++	w.size = size
++	w.text.WriteString(piece)
++	if size+extraCAJSONLen(extraCANameShortened) <= extraCAMaxName {
++		w.cut = w.text.Len()
++	}
++}
++
++func (w *extraCANameWriter) String() string {
++	if w.full {
++		return w.text.String()[:w.cut] + extraCANameShortened
++	}
++	return w.text.String()
++}
++
++// attribute writes one attribute. A type without a short name, and a value that
++// is not a string, is shown as # and the hex of its encoding.
++func (w *extraCANameWriter) attribute(attribute extraCAAttribute, value any) {
 +	oid := attribute.Type.String()
 +	name, known := extraCAAttributeNames[oid]
 +	if !known {
 +		name = oid
 +	}
++	w.write(name + "=")
 +	text, isString := value.(string)
-+	if !known || !isString {
-+		return name + "=#" + hex.EncodeToString(attribute.Value.FullBytes)
++	if known && isString {
++		w.value(text)
++		return
 +	}
-+	return name + "=" + extraCAEscape(text)
++	w.write("#")
++	for i := 0; i < len(attribute.Value.FullBytes) && !w.full; i++ {
++		w.write(hex.EncodeToString(attribute.Value.FullBytes[i : i+1]))
++	}
 +}
 +
-+// extraCAEscape escapes a string value as RFC 4514 section 2.4 does, so that it
-+// cannot read as another attribute. Control and invisible formatting characters,
-+// which could break the line or reorder it on screen, are written as the hex of
-+// their UTF-8 bytes, which the RFC allows for any character.
-+func extraCAEscape(value string) string {
-+	var out strings.Builder
++// value writes a string value, escaped as RFC 4514 section 2.4 does, so that it
++// cannot read as another attribute. Characters that extraCAHidden reports are
++// written as the hex of their UTF-8 bytes, which the RFC allows for any
++// character.
++func (w *extraCANameWriter) value(value string) {
 +	for i, c := range value {
++		if w.full {
++			return
++		}
 +		switch {
-+		case unicode.In(c, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp):
++		case extraCAHidden(c):
++			var escaped strings.Builder
 +			for _, b := range []byte(string(c)) {
-+				fmt.Fprintf(&out, `\%02X`, b)
++				fmt.Fprintf(&escaped, `\%02X`, b)
 +			}
-+			continue
++			w.write(escaped.String())
 +		case strings.ContainsRune(`,+"\<>;`, c),
 +			c == ' ' && (i == 0 || i == len(value)-1),
 +			c == '#' && i == 0:
-+			out.WriteByte('\\')
++			w.write(`\` + string(c))
++		default:
++			w.write(string(c))
 +		}
-+		out.WriteRune(c)
 +	}
-+	return out.String()
++}
++
++// extraCARightToLeft holds the Unicode blocks set aside for right-to-left
++// scripts (Hebrew, Arabic, Syriac, Thaana, NKo, Adlam and the others),
++// including the punctuation and digits in them that belong to no one script.
++var extraCARightToLeft = &unicode.RangeTable{
++	R16: []unicode.Range16{
++		{Lo: 0x0590, Hi: 0x08ff, Stride: 1},
++		{Lo: 0xfb1d, Hi: 0xfdff, Stride: 1},
++		{Lo: 0xfe70, Hi: 0xfeff, Stride: 1},
++	},
++	R32: []unicode.Range32{
++		{Lo: 0x10800, Hi: 0x10fff, Stride: 1},
++		{Lo: 0x1e800, Hi: 0x1efff, Stride: 1},
++	},
++}
++
++// extraCABlank holds printable characters that show as nothing and are in none
++// of the Unicode properties below: the blank braille pattern and the musical
++// null notehead.
++var extraCABlank = &unicode.RangeTable{
++	R16: []unicode.Range16{{Lo: 0x2800, Hi: 0x2800, Stride: 1}},
++	R32: []unicode.Range32{{Lo: 0x1d159, Hi: 0x1d159, Stride: 1}},
++}
++
++// extraCAHidden reports whether c must not appear as itself: it is not
++// printable (controls, formatting characters, spaces other than U+0020), is
++// invisible, or would be laid out right to left.
++func extraCAHidden(c rune) bool {
++	return !unicode.IsPrint(c) || unicode.In(c,
++		unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector,
++		extraCABlank, extraCARightToLeft)
 +}
 diff --git a/extra_ca_dn_test.go b/extra_ca_dn_test.go
 new file mode 100644
-index 00000000..d0de0049
+index 00000000..461f2e48
 --- /dev/null
 +++ b/extra_ca_dn_test.go
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,308 @@
 +package kvm
 +
 +import (
@@ -446,12 +564,17 @@ index 00000000..d0de0049
 +	"crypto/x509"
 +	"crypto/x509/pkix"
 +	"encoding/asn1"
++	"encoding/json"
 +	"encoding/pem"
 +	"fmt"
 +	"math/big"
++	"os"
++	"path/filepath"
 +	"strings"
 +	"testing"
 +	"time"
++	"unicode"
++	"unicode/utf8"
 +)
 +
 +var (
@@ -524,8 +647,10 @@ index 00000000..d0de0049
 +		{"order of the certificate", []pkix.RelativeDistinguishedNameSET{
 +			cn("Example Root"), testRDN(testATV(testOIDOU, "one")), testRDN(testATV(testOIDOU, "two"))},
 +			"OU=two,OU=one,CN=Example Root"},
-+		{"unknown OID", []pkix.RelativeDistinguishedNameSET{dcCom, testRDN(testATV(testOIDUnknown, "example"))},
-+			"1.3.6.1.4.1.32473.1=#13076578616d706c65,DC=com"},
++		{"unknown OID", []pkix.RelativeDistinguishedNameSET{dcCom, testRDN(testATV(testOIDUnknown,
++			// IA5String, where Go would marshal this text as PrintableString.
++			asn1.RawValue{Tag: asn1.TagIA5String, Bytes: []byte("example")}))},
++			"1.3.6.1.4.1.32473.1=#16076578616d706c65,DC=com"},
 +		{"multi-valued RDN", []pkix.RelativeDistinguishedNameSET{
 +			dcCom, testRDN(testATV(testOIDCN, "Example Root"), testATV(testOIDUID, "ca1"))},
 +			// DER sorts the members of a SET, so UID is encoded first.
@@ -536,6 +661,13 @@ index 00000000..d0de0049
 +		{"leading hash", []pkix.RelativeDistinguishedNameSET{cn("#a#")}, `CN=\#a#`},
 +		{"control and formatting characters", []pkix.RelativeDistinguishedNameSET{cn("a\x00b\nc\u202ed\u2028")},
 +			`CN=a\00b\0Ac\E2\80\AEd\E2\80\A8`},
++		{"invisible characters", []pkix.RelativeDistinguishedNameSET{
++			cn("a\u00a0b\u3164c\ufe0fd\u034fe\u2800f\ue000")},
++			`CN=a\C2\A0b\E3\85\A4c\EF\B8\8Fd\CD\8Fe\E2\A0\80f\EE\80\80`},
++		{"mixed direction", []pkix.RelativeDistinguishedNameSET{dcCom, cn("ab \u05d0\u05d1, DC=x \u0627\u061f 1")},
++			`CN=ab \D7\90\D7\91\, DC=x \D8\A7\D8\9F 1,DC=com`},
++		{"other left-to-right scripts", []pkix.RelativeDistinguishedNameSET{cn("Пример 例 λ")}, "CN=Пример 例 λ"},
++		{"forged markers", []pkix.RelativeDistinguishedNameSET{cn("<shortened>")}, `CN=\<shortened\>`},
 +		{"non-ASCII", []pkix.RelativeDistinguishedNameSET{cn("Exämple ")}, `CN=Exämple\ `},
 +		{"empty", nil, ""},
 +	} {
@@ -555,7 +687,9 @@ index 00000000..d0de0049
 +// formatter for one attribute directly.
 +func TestExtraCANameValueThatIsNotAString(t *testing.T) {
 +	attribute := extraCAAttribute{Type: testOIDCN, Value: asn1.RawValue{FullBytes: []byte{0x02, 0x01, 0x05}}}
-+	if got, want := extraCAAttributeString(attribute, int64(5)), "CN=#020105"; got != want {
++	var out extraCANameWriter
++	out.attribute(attribute, int64(5))
++	if got, want := out.String(), "CN=#020105"; got != want {
 +		t.Errorf("got %q, want %q", got, want)
 +	}
 +}
@@ -581,6 +715,152 @@ index 00000000..d0de0049
 +	if got.Certificates[0] != want {
 +		t.Errorf("certificate = %+v, want %+v", got.Certificates[0], want)
 +	}
++}
++
++func TestExtraCARightToLeftScriptsAreEscaped(t *testing.T) {
++	for _, name := range []string{
++		"Adlam", "Arabic", "Avestan", "Chorasmian", "Cypriot", "Elymaic", "Hanifi_Rohingya", "Hatran",
++		"Hebrew", "Imperial_Aramaic", "Inscriptional_Pahlavi", "Inscriptional_Parthian", "Kharoshthi",
++		"Lydian", "Mandaic", "Manichaean", "Mende_Kikakui", "Meroitic_Cursive", "Meroitic_Hieroglyphs",
++		"Nabataean", "Nko", "Old_Hungarian", "Old_North_Arabian", "Old_Sogdian", "Old_South_Arabian",
++		"Old_Turkic", "Old_Uyghur", "Palmyrene", "Phoenician", "Psalter_Pahlavi", "Samaritan", "Sogdian",
++		"Syriac", "Thaana", "Yezidi",
++	} {
++		table := unicode.Scripts[name]
++		if table == nil {
++			t.Errorf("no script %s", name)
++			continue
++		}
++		for c := rune(0); c <= unicode.MaxRune; c++ {
++			if unicode.Is(table, c) && !extraCAHidden(c) {
++				t.Errorf("%s: %U is not escaped", name, c)
++				break
++			}
++		}
++	}
++}
++
++func TestExtraCANameIsBounded(t *testing.T) {
++	cn := func(value string) string {
++		cert := newTestCertNamed(t, testRDN(testATV(testOIDCN, value)))
++		return extraCAName(cert.RawSubject, cert.Subject)
++	}
++	exact := strings.Repeat("a", extraCAMaxName-len("CN="))
++	if got := cn(exact); got != "CN="+exact {
++		t.Errorf("a name at the limit was changed: %q", got)
++	}
++	// The marker's < and > take six bytes each in JSON.
++	kept := extraCAMaxName - len("CN=") - extraCAJSONLen(extraCANameShortened)
++	if got, want := cn(exact+"a"), "CN="+strings.Repeat("a", kept)+extraCANameShortened; got != want {
++		t.Errorf("one over the limit: %q", got)
++	}
++	// Whole characters and escapes only, whatever they cost.
++	for _, piece := range []string{"&", ",", "例", "\x00", "\u05d0"} {
++		got := cn(strings.Repeat(piece, 2000))
++		body, shortened := strings.CutSuffix(got, extraCANameShortened)
++		var one extraCANameWriter
++		one.value(piece)
++		if !shortened || extraCAJSONLen(got) > extraCAMaxName || !utf8.ValidString(got) ||
++			strings.ReplaceAll(strings.TrimPrefix(body, "CN="), one.String(), "") != "" {
++			t.Errorf("%q: %q", piece, got)
++		}
++	}
++	// The hex form is bounded too.
++	cert := newTestCertNamed(t, testRDN(testATV(testOIDUnknown, strings.Repeat("a", 2000))))
++	if got := extraCAName(cert.RawSubject, cert.Subject); !strings.HasSuffix(got, extraCANameShortened) ||
++		extraCAJSONLen(got) > extraCAMaxName {
++		t.Errorf("hex form: %q", got)
++	}
++}
++
++func TestExtraCAAnswersStayInTheTransportBudget(t *testing.T) {
++	// & is the most expensive character in JSON that a value keeps as it is.
++	long := strings.Repeat("&", 1200)
++	bundle := func(count int) (out []byte) {
++		for i := range count {
++			cert := newTestCertNamed(t, testRDN(testATV(testOIDCN, fmt.Sprintf("%d%s", i, long))))
++			out = append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})...)
++		}
++		return out
++	}
++	fits := func(what string, answer any, certs []ExtraCACertificate, count int) {
++		encoded, err := json.Marshal(answer)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if len(certs) != count || !strings.HasSuffix(certs[0].Subject, extraCANameShortened) {
++			t.Fatalf("%s: %d certificates", what, len(certs))
++		}
++		// Room is left for the JSON-RPC envelope.
++		if len(encoded) > 200<<10 {
++			t.Errorf("%s: %d bytes", what, len(encoded))
++		}
++	}
++
++	check := checkExtraCA(string(bundle(extraCAMaxCerts)))
++	if check.Error != "" {
++		t.Fatal(check.Error)
++	}
++	fits("check", check, check.Certificates, extraCAMaxCerts)
++
++	path := useExtraCAPath(t)
++	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(path, bundle(extraCAMaxListed+1), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	state, err := rpcGetExtraCA()
++	if err != nil {
++		t.Fatal(err)
++	}
++	fits("get", state, state.Certificates, extraCAMaxListed)
++}
++
++func TestExtraCANameThatCannotBeShown(t *testing.T) {
++	marshal := func(value any) []byte {
++		der, err := asn1.Marshal(value)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return der
++	}
++	one := testATV(testOIDCN, "a\nb")
++	two := testATV(testOIDO, "Example")
++	good := marshal(pkix.RDNSequence{testRDN(one)})
++	names := func(atvs ...pkix.AttributeTypeAndValue) pkix.Name { return pkix.Name{Names: atvs} }
++	if got := extraCAName(good, names(one)); got != `CN=a\0Ab` {
++		t.Fatalf("control case: %q", got)
++	}
++	extra := marshal([]any{extraCATestSET{{testOIDCN, "a", "ignored"}}})
++
++	for _, tc := range []struct {
++		name   string
++		raw    []byte
++		parsed pkix.Name
++	}{
++		{"not DER", []byte("junk"), names(one)},
++		{"truncated", good[:len(good)-1], names(one)},
++		{"trailing data", append(append([]byte{}, good...), 0x05, 0x00), names(one)},
++		{"element after the value", extra, names(testATV(testOIDCN, "a"))},
++		{"empty RDN", marshal(pkix.RDNSequence{testRDN()}), names()},
++		{"other OID", good, names(two)},
++		{"too few values", good, names()},
++		{"values left over", good, names(one, two)},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			if got := extraCAName(tc.raw, tc.parsed); got != extraCANameUnshown {
++				t.Errorf("got %q", got)
++			}
++		})
++	}
++}
++
++// extraCATestSET is an RDN whose attribute has an element after the value.
++type extraCATestSET []struct {
++	Type  asn1.ObjectIdentifier
++	Value string
++	Extra string
 +}
 diff --git a/extra_ca_rpc.go b/extra_ca_rpc.go
 new file mode 100644
