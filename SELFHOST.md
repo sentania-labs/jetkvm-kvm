@@ -29,7 +29,9 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there is one: `0001` lets the app trust an optional extra CA file,
+Today there are two, each droppable on its own (`0002` needs `0001`).
+
+`0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
 trusted for all outbound TLS from the device, next to the compiled-in public
 roots: everything that uses the default HTTP transport (cloud, OIDC, OTA,
@@ -43,9 +45,27 @@ regular file of at most 1 MiB is read: a symlink, FIFO or directory is
 ignored. Certificates that are not CAs, duplicates and ones already compiled
 in are skipped; the startup log says how many were added and skipped.
 
+`0002` adds a settings page for that file: the "Additional trusted certificate
+authority" section on the cloud settings page (Remote access, JetKVM Cloud). You
+paste or upload PEM, the device checks it (subject, issuer, validity on the
+device clock, SHA-256, whether each certificate is a CA), and Save writes the
+same file atomically with mode 0600, only if the device still reads the text as
+the certificates that were shown. One bundle is at most 128 KiB and 16
+certificates. The file is read back whenever the page opens, regains focus or
+reconnects, so a file placed over SSH shows up there, with the reason for any
+entry or file the app ignores. Removal asks for confirmation. The app reads the file
+once at startup and has no restart-app action, so a change takes effect after
+the device reboots; the page says so and offers "Reboot now" (the existing
+reboot RPC). The RPCs (`checkExtraCA`, `getExtraCA`, `setExtraCA`,
+`removeExtraCA`) are limited to the web UI role, so admin API tokens cannot
+change the trust store. The directory is assumed to be root-controlled; nothing coordinates the page
+with a writer over SSH beyond the atomic rename. `0002` reshapes the loader in `extra_ca.go` so the page
+and the loader share one parser; that refactor lives inside `0002`, so dropping
+`0002` leaves `0001` as it was.
+
 To drop a patch, delete its file (or all of them to remove the fork's only
-code). To add or refresh one, commit it on top of upstream `dev` plus the
-listed PRs and run `git format-patch -1`.
+code). To add or refresh one, commit it on top of upstream `dev`, the
+listed PRs and the earlier patches, and run `git format-patch -1`.
 
 ## Version
 
