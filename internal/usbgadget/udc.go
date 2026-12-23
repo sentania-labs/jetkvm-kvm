@@ -1,6 +1,7 @@
 package usbgadget
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -32,22 +33,31 @@ func (u *UsbGadget) WakeHost() error {
 }
 
 func (u *UsbGadget) IsBusSuspended() bool {
-	link, err := os.ReadFile(path.Join("/sys/kernel/debug/usb", u.udc, "link_state"))
+	link, err := os.ReadFile(path.Join(usbDebugPath, u.udc, "link_state"))
 	return err == nil && strings.HasSuffix(strings.TrimSpace(string(link)), "Suspend")
 }
 
-// hidgDevicePath is the chardev used to verify HID function health after rebind.
-const hidgDevicePath = "/dev/hidg0"
+// maxControllerBinds is the most binds one controller rebind makes: the
+// rebind and one retry.
+const maxControllerBinds = 2
 
 func (u *UsbGadget) rebindController(ignoreUnbindError bool) error {
+	_, err := u.rebindControllerCounted(ignoreUnbindError, maxControllerBinds)
+	return err
+}
+
+// rebindControllerCounted makes at most maxBinds binds and reports how many
+// it attempted, failed ones included.
+func (u *UsbGadget) rebindControllerCounted(ignoreUnbindError bool, maxBinds int) (binds int, err error) {
 	_ = softDisconnect(u.udc)
 
-	err := os.WriteFile(path.Join(dwc3Path, "unbind"), []byte(u.udc), 0644)
+	err = os.WriteFile(path.Join(dwc3Path, "unbind"), []byte(u.udc), 0644)
 	if err != nil && !ignoreUnbindError {
-		return err
+		return 0, err
 	}
+	binds = 1
 	if err := u.bindController(); err != nil {
-		return err
+		return binds, err
 	}
 
 	// The DWC3 controller on the RV1106 has a race condition where rapid
@@ -55,15 +65,16 @@ func (u *UsbGadget) rebindController(ignoreUnbindError bool) error {
 	// returning ENXIO even though the sysfs entry and device node exist.
 	// Verify the chardev is functional; if not, rebind once more with a
 	// brief pause to allow the kernel to finish cleanup.
-	if !isHidgChardevHealthy() {
+	if binds < maxBinds && !isHidgChardevHealthy() {
 		_ = os.WriteFile(path.Join(dwc3Path, "unbind"), []byte(u.udc), 0644)
-		time.Sleep(100 * time.Millisecond)
+		udcSleep(100 * time.Millisecond)
+		binds++
 		if err := u.bindController(); err != nil {
-			return fmt.Errorf("retry bind after hidg verification failed: %w", err)
+			return binds, fmt.Errorf("retry bind after hidg verification failed: %w", err)
 		}
 	}
 
-	return nil
+	return binds, nil
 }
 
 func (u *UsbGadget) bindController() error {
@@ -91,7 +102,7 @@ func softConnectPath(udc string) string {
 // dwc3RegdumpPath is the controller register dump debugfs exposes. JetKVM
 // mounts debugfs from fstab.
 func dwc3RegdumpPath(udc string) string {
-	return path.Join("/sys/kernel/debug/usb", udc, "regdump")
+	return path.Join(usbDebugPath, udc, "regdump")
 }
 
 // dwc3RunStop reads DCTL.RUN_STOP from a register dump. The bit is the
@@ -112,22 +123,47 @@ func dwc3RunStop(regdump []byte) (bool, error) {
 	return false, fmt.Errorf("DCTL not found in register dump")
 }
 
+// pullupState reads the pull-up from the controller register dump. Without a
+// readable dump the state is not known.
+func pullupState(udc string) (on bool, known bool) {
+	regdump, err := os.ReadFile(dwc3RegdumpPath(udc))
+	if err != nil {
+		return false, false
+	}
+	on, err = dwc3RunStop(regdump)
+	return on, err == nil
+}
+
 // isPullupEnabled reports whether the controller presents the gadget to the
 // host. Without a readable register dump it reports false, which makes the
 // caller rebind as it always did before adoption existed.
 func isPullupEnabled(udc string) bool {
-	regdump, err := os.ReadFile(dwc3RegdumpPath(udc))
-	if err != nil {
-		return false
+	on, _ := pullupState(udc)
+	return on
+}
+
+// ErrPullupDown reports a soft connect that the kernel accepted while the
+// pull-up stayed off, so the host still sees no device.
+var ErrPullupDown = errors.New("pull-up is still off after soft connect")
+
+// pullupSettleTime is the wait between the soft connect and the check.
+const pullupSettleTime = 100 * time.Millisecond
+
+// verifyPullup checks that a soft connect took effect. The controller can
+// fail to start ("failed to enable ep0out" in the kernel log) while the
+// soft_connect write still succeeds. An unreadable pull-up is not an error.
+func verifyPullup(read func() (on bool, known bool), settle func()) error {
+	settle()
+	if on, known := read(); known && !on {
+		return ErrPullupDown
 	}
-	on, err := dwc3RunStop(regdump)
-	return err == nil && on
+	return nil
 }
 
 func softDisconnect(udc string) error {
 	err := os.WriteFile(softConnectPath(udc), []byte("disconnect"), 0644)
 	if err == nil {
-		time.Sleep(100 * time.Millisecond)
+		udcSleep(100 * time.Millisecond)
 	}
 	return err
 }
@@ -145,7 +181,13 @@ func (u *UsbGadget) SoftReconnect() error {
 	}
 	// The host re-enumerates on reconnect, the same as after a rebind.
 	u.resetHidHandover()
-	return softConnect(u.udc)
+	if err := softConnect(u.udc); err != nil {
+		return err
+	}
+	return verifyPullup(
+		func() (bool, bool) { return pullupState(u.udc) },
+		func() { udcSleep(pullupSettleTime) },
+	)
 }
 
 func isHidgChardevHealthy() bool {
@@ -158,23 +200,55 @@ func isHidgChardevHealthy() bool {
 }
 
 func (u *UsbGadget) rebindUsb(ignoreUnbindError bool) error {
+	_, err := u.rebindUsbCounted(ignoreUnbindError, maxControllerBinds)
+	return err
+}
+
+func (u *UsbGadget) rebindUsbCounted(ignoreUnbindError bool, maxBinds int) (int, error) {
 	if !u.hasFunction() {
-		return nil
+		return 0, nil
 	}
 	u.log.Info().Str("udc", u.udc).Msg("rebinding USB gadget to UDC")
 	// f_hid re-initialises the same cdev on every bind. Descriptors left open
 	// from the previous bind would drop the fresh refcount to zero when they
 	// are finally closed, and every open after that fails with ENXIO.
 	u.ResetHIDFiles()
-	if err := u.rebindController(ignoreUnbindError); err != nil {
-		return err
+	binds, err := u.rebindControllerCounted(ignoreUnbindError, maxBinds)
+	if err != nil {
+		return binds, err
 	}
 	u.resetHidHandover()
-	time.Sleep(100 * time.Millisecond)
+	udcSleep(100 * time.Millisecond)
 	if !u.IsGadgetAttachedToUDC() {
-		return u.attachGadget()
+		return binds, u.attachGadget()
 	}
-	return nil
+	return binds, nil
+}
+
+// ErrUSBInUse reports a rebind that RebindUsbIfIdle withheld.
+var ErrUSBInUse = errors.New("USB gadget is in use")
+
+// RebindUsbIfIdle rebinds the controller only while the gadget is still "not
+// attached" and no virtual medium is mounted. Both are read under the lock
+// that covers the rebind, so a host that enumerated or a medium that was
+// mounted in the meantime keeps its session. It makes at most maxBinds binds
+// and reports how many it attempted, failed ones included.
+func (u *UsbGadget) RebindUsbIfIdle(maxBinds int) (binds int, err error) {
+	err = u.rebindUsbWith(func() error {
+		if state := u.GetUsbState(); state != USBStateNotAttached {
+			return fmt.Errorf("%w: USB state is %q", ErrUSBInUse, state)
+		}
+		if u.massStorageInUse() {
+			return fmt.Errorf("%w: a virtual medium is mounted", ErrUSBInUse)
+		}
+		if maxBinds < 1 {
+			return nil
+		}
+		var err error
+		binds, err = u.rebindUsbCounted(true, maxBinds)
+		return err
+	})
+	return binds, err
 }
 
 // RebindUsb rebinds the USB gadget to the UDC.

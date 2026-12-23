@@ -44,6 +44,24 @@ func (u *UsbGadget) GetMassStorageImage() (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
+// MassStorageInUse reports whether the host may hold a virtual medium: the
+// mass storage function is enabled and its image is set or cannot be read.
+func (u *UsbGadget) MassStorageInUse() bool {
+	u.configLock.Lock()
+	defer u.configLock.Unlock()
+
+	return u.massStorageInUse()
+}
+
+// massStorageInUse requires configLock.
+func (u *UsbGadget) massStorageInUse() bool {
+	if !u.isGadgetConfigItemEnabled("mass_storage_lun0") {
+		return false
+	}
+	image, err := u.GetMassStorageImage()
+	return err != nil || image != ""
+}
+
 func (u *UsbGadget) setMassStorageImageLocked(imagePath string) error {
 	filePath, err := u.lunFilePath()
 	if err != nil {

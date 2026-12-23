@@ -1,6 +1,7 @@
 package kvm
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -242,26 +243,55 @@ func setUSBRecoveryTimer(lastAttempt time.Time) {
 	lastUSBRecoveryTry = lastAttempt
 }
 
-func attemptUSBRecovery(state string) string {
-	now := time.Now()
-	hasFunction := gadget.HasFunction()
+// Only accessed by the USB state poller.
+var unverifiedHostRecovery usbgadget.UnverifiedHostRecovery
+
+type keyboardReopener interface {
+	GetUsbState() string
+	ReopenKeyboardHidFile() error
+	VerifyKeyboardWritable() error
+}
+
+type usbRecoveryTarget interface {
+	keyboardReopener
+	HasFunction() bool
+	HasKeyboard() bool
+	UsbCable() usbgadget.USBCableReading
+	IsUDCBound() (bool, error)
+	IsGadgetAttachedToUDC() bool
+	SoftReconnect() error
+	MassStorageInUse() bool
+	RebindUsbIfIdle(maxBinds int) (int, error)
+	RebindUsb(ignoreUnbindError bool) error
+	UpdateGadgetConfig() error
+	ResetHIDFiles()
+}
+
+// attemptUSBRecovery takes the state of every poll, so that the cable is
+// tracked without gaps, and acts only in the "not attached" state.
+func attemptUSBRecovery(target usbRecoveryTarget, state string, now time.Time) string {
+	hasFunction := target.HasFunction()
+	// One read, so that host and charger describe the same moment.
+	cable := target.UsbCable()
 
 	usbStateLock.Lock()
-	shouldRecover := usbgadget.ShouldAttemptUSBRecovery(state, usbEmulationDesired && hasFunction, lastUSBRecoveryTry, now)
+	desired := usbEmulationDesired && hasFunction
+	shouldRecover := usbgadget.ShouldAttemptUSBRecovery(state, desired, lastUSBRecoveryTry, now)
 	if shouldRecover {
 		lastUSBRecoveryTry = now
 	}
 	usbStateLock.Unlock()
+	unverifiedHostRecovery.Observe(state, desired, cable, now)
 
 	if !shouldRecover {
 		return state
 	}
 
-	udcBound, _ := gadget.IsUDCBound()
-	gadgetAttached := gadget.IsGadgetAttachedToUDC()
+	udcBound, _ := target.IsUDCBound()
+	gadgetAttached := target.IsGadgetAttachedToUDC()
 
 	if udcBound && gadgetAttached {
-		hostPresent, hostKnown := gadget.IsUsbHostPresent()
+		hostPresent, hostKnown := cable.HostPresent, cable.Known
 		hostOK := hostKnown && hostPresent
 
 		usbStateLock.Lock()
@@ -282,8 +312,10 @@ func attemptUSBRecovery(state string) string {
 				Bool("host_present", hostPresent).
 				Bool("host_known", hostKnown).
 				Msg("no USB host session; soft-reconnecting gadget")
-			if err := gadget.SoftReconnect(); err == nil {
-				return gadget.GetUsbState()
+			err := target.SoftReconnect()
+			pullupDown := errors.Is(err, usbgadget.ErrPullupDown)
+			if err == nil || pullupDown {
+				return recoverUnverifiedHost(target, pullupDown, now)
 			}
 			usbLogger.Warn().Msg("soft reconnect failed; falling back to UDC rebind")
 		}
@@ -299,7 +331,7 @@ func attemptUSBRecovery(state string) string {
 	// through to the reconfigure below, which relinks the functions and is
 	// the only thing that repairs that state.
 	rebound := true
-	if err := gadget.RebindUsb(true); err != nil {
+	if err := target.RebindUsb(true); err != nil {
 		rebound = false
 		usbLogger.Warn().Err(err).Msg("failed to recover USB gadget by rebinding USB device controller; attempting full USB gadget reconfigure")
 	}
@@ -307,26 +339,75 @@ func attemptUSBRecovery(state string) string {
 	if rebound {
 		// Clear stale /dev/hidg* handles from the pre-rebind gadget instance.
 		// The next write/open must use the newly recreated device nodes.
-		gadget.ResetHIDFiles()
+		target.ResetHIDFiles()
 
-		if tryReopenKeyboard("udc_rebind", false) {
-			return gadget.GetUsbState()
+		if tryReopenKeyboardOn(target, "udc_rebind", false) {
+			return target.GetUsbState()
 		}
 
 		usbLogger.Warn().Msg("keyboard HID file not ready after UDC rebind; attempting full USB gadget reconfigure")
 	}
 
-	if err := gadget.UpdateGadgetConfig(); err != nil {
+	if err := target.UpdateGadgetConfig(); err != nil {
 		usbLogger.Warn().Err(err).Msg("failed to recover USB gadget with full gadget reconfigure")
-		return gadget.GetUsbState()
+		return target.GetUsbState()
 	}
-	gadget.ResetHIDFiles()
+	target.ResetHIDFiles()
 
-	if !tryReopenKeyboard("gadget_reconfigure", false) {
+	if !tryReopenKeyboardOn(target, "gadget_reconfigure", false) {
 		usbLogger.Warn().Msg("keyboard HID file not ready after full USB recovery retry window")
 	}
 
-	return gadget.GetUsbState()
+	return target.GetUsbState()
+}
+
+// recoverUnverifiedHost runs after a soft reconnect that the kernel accepted.
+// admitted is the recovery timer value of this attempt. The rebind is the
+// only recovery step here: a full reconfigure would rebind again, outside the
+// limit.
+func recoverUnverifiedHost(target usbRecoveryTarget, pullupDown bool, admitted time.Time) string {
+	// The host may have enumerated during the soft reconnect.
+	state := target.GetUsbState()
+	if state != usbgadget.USBStateNotAttached {
+		return state
+	}
+
+	reason, maxBinds, gaveUp := unverifiedHostRecovery.ShouldRebind(pullupDown, target.MassStorageInUse(), admitted)
+	if gaveUp {
+		usbLogger.Warn().Str("reason", reason).Int("rebinds", usbgadget.USBUnverifiedHostRebindLimit).
+			Msg("USB is still not attached after the permitted controller rebinds; no more until USB stays configured or the cable state changes")
+	}
+	if maxBinds == 0 {
+		return state
+	}
+
+	// Serialize the last checks and the rebind with setUSBEmulationDesired
+	// and setUSBRecoveryTimer: a disable request or a deliberate
+	// reconfiguration either prevents the rebind or runs after it. A timer
+	// that moved means such a change started after this attempt was admitted.
+	usbStateLock.Lock()
+	if !usbEmulationDesired || !lastUSBRecoveryTry.Equal(admitted) {
+		usbStateLock.Unlock()
+		usbLogger.Debug().Str("reason", reason).Msg("USB was turned off or reconfigured during recovery; not rebinding")
+		return target.GetUsbState()
+	}
+	usbLogger.Info().Str("reason", reason).Msg("no USB host session; rebinding USB device controller")
+	binds, err := target.RebindUsbIfIdle(maxBinds)
+	usbStateLock.Unlock()
+	unverifiedHostRecovery.RecordBinds(binds, admitted)
+
+	switch {
+	case errors.Is(err, usbgadget.ErrUSBInUse):
+		usbLogger.Debug().Err(err).Msg("not rebinding USB device controller")
+	case err != nil:
+		usbLogger.Warn().Err(err).Int("binds", binds).Msg("failed to rebind USB device controller")
+	case binds > 0:
+		target.ResetHIDFiles()
+		if target.HasKeyboard() && !tryReopenKeyboardOn(target, "unverified_host_rebind", false) {
+			usbLogger.Warn().Msg("keyboard HID file not ready after UDC rebind")
+		}
+	}
+	return target.GetUsbState()
 }
 
 var usbRecoveryReopenDelays = []time.Duration{
@@ -337,22 +418,26 @@ var usbRecoveryReopenDelays = []time.Duration{
 const keyboardProbeFailureLimit = 3
 
 func tryReopenKeyboard(reason string, requireWritable bool) bool {
+	return tryReopenKeyboardOn(gadget, reason, requireWritable)
+}
+
+func tryReopenKeyboardOn(target keyboardReopener, reason string, requireWritable bool) bool {
 	probeFailures := 0
 	for _, delay := range usbRecoveryReopenDelays {
 		setUSBRecoveryTimer(time.Now())
 		time.Sleep(delay)
-		if err := gadget.ReopenKeyboardHidFile(); err != nil {
+		if err := target.ReopenKeyboardHidFile(); err != nil {
 			usbLogger.Debug().Err(err).Str("reason", reason).Msg("keyboard HID file reopen failed")
 			continue
 		}
-		if gadget.GetUsbState() != usbgadget.USBStateConfigured {
+		if target.GetUsbState() != usbgadget.USBStateConfigured {
 			if requireWritable {
 				continue
 			}
 			usbLogger.Info().Str("reason", reason).Msg("keyboard HID file reopened successfully after USB recovery")
 			return true
 		}
-		if err := gadget.VerifyKeyboardWritable(); err != nil {
+		if err := target.VerifyKeyboardWritable(); err != nil {
 			probeFailures++
 			usbLogger.Warn().Err(err).Str("reason", reason).Int("probe_failures", probeFailures).
 				Msg("keyboard HID file reopened but not writable")
@@ -471,9 +556,9 @@ func attemptUSBEnumerationRecovery(state string) string {
 func checkUSBState() {
 	newState := gadget.GetUsbState()
 	newState = attemptUSBEnumerationRecovery(newState)
-	if newState == usbgadget.USBStateNotAttached {
-		newState = attemptUSBRecovery(newState)
-	} else {
+	polledState := newState
+	newState = attemptUSBRecovery(gadget, polledState, time.Now())
+	if polledState != usbgadget.USBStateNotAttached {
 		newState = attemptHidWriteRecovery(newState)
 	}
 

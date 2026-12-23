@@ -88,6 +88,29 @@ func TestExtconHostState(t *testing.T) {
 	}
 }
 
+func TestExtconChargerState(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		want    bool
+	}{
+		{"charger", "USB=1\nUSB-HOST=0\nUSB_VBUS_EN=1\nSDP=0\nCDP=0\nDCP=1\nSLOW-CHARGER=0\n", true},
+		{"data host", "USB=1\nUSB-HOST=0\nUSB_VBUS_EN=1\nSDP=1\nCDP=0\nDCP=0\nSLOW-CHARGER=0\n", false},
+		{"charger and data host", "USB-HOST=1\nSDP=0\nDCP=1\n", false},
+		{"slow charger", "USB=1\nSDP=0\nDCP=0\nSLOW-CHARGER=1\n", false},
+		{"no cable", "USB=0\nUSB-HOST=0\nSDP=0\nCDP=0\nDCP=0\n", false},
+		{"malformed value", "DCP=notanumber\n", false},
+		{"empty payload", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := extconChargerState(tt.payload); got != tt.want {
+				t.Fatalf("extconChargerState(%q) = %v, want %v", tt.payload, got, tt.want)
+			}
+		})
+	}
+}
+
 func writeExtconFixture(t *testing.T, root string, device string, name string, state string) {
 	t.Helper()
 	dir := filepath.Join(root, device)
@@ -128,12 +151,29 @@ func TestIsUsbHostPresent(t *testing.T) {
 		}
 	})
 
+	t.Run("charger", func(t *testing.T) {
+		root := t.TempDir()
+		writeExtconFixture(t, root, "extcon0", "ff3e0000.usb2-phy", "USB=1\nUSB-HOST=0\nSDP=0\nDCP=1\n")
+		extconClassPath = root
+
+		gadget := &UsbGadget{}
+		if present, known := gadget.IsUsbHostPresent(); !known || present {
+			t.Fatalf("IsUsbHostPresent() = (%v, %v), want (false, true)", present, known)
+		}
+		if got, want := gadget.UsbCable(), (USBCableReading{Known: true, Charger: true}); got != want {
+			t.Fatalf("UsbCable() = %+v, want %+v", got, want)
+		}
+	})
+
 	t.Run("no extcon class", func(t *testing.T) {
 		extconClassPath = filepath.Join(t.TempDir(), "does-not-exist")
 
 		present, known := (&UsbGadget{}).IsUsbHostPresent()
 		if known || present {
 			t.Fatalf("IsUsbHostPresent() = (%v, %v), want (false, false)", present, known)
+		}
+		if got := (&UsbGadget{}).UsbCable(); got != (USBCableReading{}) {
+			t.Fatalf("UsbCable() = %+v, want the zero reading", got)
 		}
 	})
 
@@ -147,4 +187,25 @@ func TestIsUsbHostPresent(t *testing.T) {
 			t.Fatalf("IsUsbHostPresent() = (%v, %v), want (false, false)", present, known)
 		}
 	})
+}
+
+func TestExtconCableReading(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		want    USBCableReading
+	}{
+		{"data host", "USB=1\nUSB-HOST=0\nSDP=1\nCDP=0\nDCP=0\n", USBCableReading{Known: true, HostPresent: true}},
+		{"charger", "USB=1\nUSB-HOST=0\nSDP=0\nCDP=0\nDCP=1\n", USBCableReading{Known: true, Charger: true}},
+		{"charger and data host", "USB-HOST=1\nSDP=0\nDCP=1\n", USBCableReading{Known: true, HostPresent: true}},
+		{"no cable", "USB=0\nUSB-HOST=0\nSDP=0\nCDP=0\nDCP=0\n", USBCableReading{Known: true}},
+		{"empty payload", "", USBCableReading{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := extconCableReading(tt.payload); got != tt.want {
+				t.Fatalf("extconCableReading(%q) = %+v, want %+v", tt.payload, got, tt.want)
+			}
+		})
+	}
 }

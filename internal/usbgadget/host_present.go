@@ -31,9 +31,42 @@ func readSysfsSmall(filePath string, buf []byte) (int, error) {
 }
 
 func (u *UsbGadget) IsUsbHostPresent() (present bool, known bool) {
+	payload, ok := readUsbPhyExtconState()
+	if !ok {
+		return false, false
+	}
+	return extconHostState(payload)
+}
+
+// USBCableReading is what the PHY reports about the cable at one moment.
+type USBCableReading struct {
+	// Known is false when the read failed or named no cable type.
+	Known       bool
+	HostPresent bool
+	// Charger: the PHY classified the cable as a dedicated charger. It has
+	// been seen to report this with a computer on the cable, so it does not
+	// prove that no host is there.
+	Charger bool
+}
+
+// UsbCable classifies the cable from a single read.
+func (u *UsbGadget) UsbCable() USBCableReading {
+	payload, ok := readUsbPhyExtconState()
+	if !ok {
+		return USBCableReading{}
+	}
+	return extconCableReading(payload)
+}
+
+func extconCableReading(payload string) USBCableReading {
+	hostPresent, known := extconHostState(payload)
+	return USBCableReading{Known: known, HostPresent: hostPresent, Charger: extconChargerState(payload)}
+}
+
+func readUsbPhyExtconState() (string, bool) {
 	statePath := findUsbPhyExtconStatePath()
 	if statePath == "" {
-		return false, false
+		return "", false
 	}
 
 	var buf [256]byte
@@ -46,10 +79,34 @@ func (u *UsbGadget) IsUsbHostPresent() (present bool, known bool) {
 			extconCachedPath = ""
 		}
 		extconCacheMu.Unlock()
-		return false, false
+		return "", false
 	}
 
-	return extconHostState(string(buf[:n]))
+	return string(buf[:n]), true
+}
+
+// extconChargerState reports a DCP reading without a data host cable. The
+// PHY detects the charger type when VBUS appears, so DCP=1 also means that
+// the cable supplies power.
+func extconChargerState(payload string) bool {
+	charger := false
+	for line := range strings.SplitSeq(payload, "\n") {
+		key, val, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		enabled, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil || enabled == 0 {
+			continue
+		}
+		switch key {
+		case "USB-HOST", "SDP", "CDP":
+			return false
+		case "DCP":
+			charger = true
+		}
+	}
+	return charger
 }
 
 func extconHostState(payload string) (hostPresent bool, known bool) {
