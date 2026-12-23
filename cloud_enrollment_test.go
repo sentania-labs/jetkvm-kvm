@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jetkvm/kvm/internal/native"
 )
 
 type fakeEnrollmentCloud struct {
@@ -123,6 +126,11 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
 	}))
 
 	previousConfig, previousPath, previousUnit := config, configPath, cloudEnrollmentIntervalUnit
+	previousCapture := cloudEnrollmentCapture
+	// No test reaches the video capture. A start goes on without an image.
+	cloudEnrollmentCapture = func(time.Duration) (*native.Snapshot, error) {
+		return nil, errors.New("this test has no capture")
+	}
 	config = &Config{CloudURL: f.server.URL}
 	configPath = filepath.Join(t.TempDir(), "kvm_config.json")
 	cloudEnrollmentIntervalUnit = 10 * time.Millisecond
@@ -130,8 +138,13 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
 		cloudEnrollment.cancel()
 		// A poll that is left behind makes this wait forever.
 		cloudEnrollment.wg.Wait()
+		// A capture that a start left behind still reads the capture function.
+		for cloudEnrollmentCapturing.Load() {
+			time.Sleep(time.Millisecond)
+		}
 		f.server.Close()
 		config, configPath, cloudEnrollmentIntervalUnit = previousConfig, previousPath, previousUnit
+		cloudEnrollmentCapture = previousCapture
 		cloudEnrollment.mu.Lock()
 		cloudEnrollment.state = CloudEnrollmentState{}
 		cloudEnrollment.mu.Unlock()
@@ -179,7 +192,7 @@ func expectNoMorePolls(t *testing.T, f *fakeEnrollmentCloud) {
 func TestCloudEnrollmentStartSendsOnlyTheHashOfTheSecret(t *testing.T) {
 	f := setupCloudEnrollmentTest(t)
 
-	started, err := rpcStartCloudEnrollment()
+	started, err := rpcStartCloudEnrollment(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +236,7 @@ func TestCloudEnrollmentPendingThenApprovedStoresTheCredential(t *testing.T) {
 		{http.StatusOK, map[string]any{"status": "approved", "secretToken": "issued-token", "googleIdentity": "client:subject"}},
 	}
 
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	state := waitForEnrollmentStatus(t, CloudEnrollmentApproved)
@@ -256,7 +269,7 @@ func TestCloudEnrollmentApprovedWithoutTokenFails(t *testing.T) {
 	f := setupCloudEnrollmentTest(t)
 	f.answers = []fakeEnrollmentAnswer{{http.StatusOK, map[string]any{"status": "approved"}}}
 
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	state := waitForEnrollmentStatus(t, CloudEnrollmentFailed)
@@ -273,7 +286,7 @@ func TestCloudEnrollmentRejected(t *testing.T) {
 		{http.StatusOK, map[string]any{"status": "rejected"}},
 	}
 
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	waitForEnrollmentStatus(t, CloudEnrollmentRejected)
@@ -288,7 +301,7 @@ func TestCloudEnrollmentExpiresAtTheTimeTheCloudGave(t *testing.T) {
 	f := setupCloudEnrollmentTest(t)
 	f.lifetime = 150 * time.Millisecond
 
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	waitForEnrollmentStatus(t, CloudEnrollmentExpired)
@@ -300,7 +313,7 @@ func TestCloudEnrollmentCloudForgetsTheEnrollment(t *testing.T) {
 	f := setupCloudEnrollmentTest(t)
 	f.answers = []fakeEnrollmentAnswer{{http.StatusNotFound, nil}}
 
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	waitForEnrollmentStatus(t, CloudEnrollmentFailed)
@@ -310,7 +323,7 @@ func TestCloudEnrollmentCloudForgetsTheEnrollment(t *testing.T) {
 func TestCloudEnrollmentCancel(t *testing.T) {
 	f := setupCloudEnrollmentTest(t)
 
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	for f.pollCount() == 0 {
@@ -329,7 +342,7 @@ func TestCloudEnrollmentCancel(t *testing.T) {
 	if err := rpcCancelCloudEnrollment(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatalf("start after cancel: %v", err)
 	}
 }
@@ -340,7 +353,7 @@ func TestCloudEnrollmentApprovalAfterCancelIsNotStored(t *testing.T) {
 
 	// Hold the config lock before the first poll (200ms) so the poll gets its answer but cannot store it.
 	f.interval = 20
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	localAccessMu.Lock()
@@ -365,7 +378,7 @@ func TestCloudEnrollmentStopsWhenTheCloudURLChanges(t *testing.T) {
 	other := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(other.Close)
 
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	for f.pollCount() == 0 {
@@ -386,7 +399,7 @@ func TestCloudEnrollmentAlreadyAdopted(t *testing.T) {
 	f := setupCloudEnrollmentTest(t)
 	config.CloudToken = "existing-token"
 
-	if _, err := rpcStartCloudEnrollment(); err == nil {
+	if _, err := rpcStartCloudEnrollment(nil); err == nil {
 		t.Fatal("an adopted device started an enrollment")
 	}
 	f.mu.Lock()
@@ -403,7 +416,7 @@ func TestCloudEnrollmentNoCloudURL(t *testing.T) {
 	f := setupCloudEnrollmentTest(t)
 	config.CloudURL = ""
 
-	if _, err := rpcStartCloudEnrollment(); err == nil {
+	if _, err := rpcStartCloudEnrollment(nil); err == nil {
 		t.Fatal("an enrollment started without a cloud URL")
 	}
 	if len(f.starts) != 0 || rpcGetCloudEnrollmentState().Status != CloudEnrollmentIdle {
@@ -422,7 +435,7 @@ func TestCloudEnrollmentCloudErrors(t *testing.T) {
 			f := setupCloudEnrollmentTest(t)
 			f.startStatus = status
 
-			if _, err := rpcStartCloudEnrollment(); err == nil {
+			if _, err := rpcStartCloudEnrollment(nil); err == nil {
 				t.Fatal("start succeeded")
 			}
 			if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
@@ -440,7 +453,7 @@ func TestCloudEnrollmentCloudUnreachable(t *testing.T) {
 	f := setupCloudEnrollmentTest(t)
 	f.server.Close()
 
-	if _, err := rpcStartCloudEnrollment(); err == nil {
+	if _, err := rpcStartCloudEnrollment(nil); err == nil {
 		t.Fatal("start succeeded without a cloud")
 	}
 	if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
@@ -452,16 +465,16 @@ func TestCloudEnrollmentUnusableAnswerToStart(t *testing.T) {
 	f := setupCloudEnrollmentTest(t)
 	f.lifetime = -time.Minute
 
-	if _, err := rpcStartCloudEnrollment(); err == nil {
+	if _, err := rpcStartCloudEnrollment(nil); err == nil {
 		t.Fatal("start accepted an enrollment that is already over")
 	}
 	f.lifetime = 48 * time.Hour
-	if _, err := rpcStartCloudEnrollment(); err == nil {
+	if _, err := rpcStartCloudEnrollment(nil); err == nil {
 		t.Fatal("start accepted an enrollment that lasts two days")
 	}
 	f.lifetime = time.Minute
 	f.userCode = ""
-	if _, err := rpcStartCloudEnrollment(); err == nil {
+	if _, err := rpcStartCloudEnrollment(nil); err == nil {
 		t.Fatal("start accepted an enrollment without a user code")
 	}
 }
@@ -469,14 +482,14 @@ func TestCloudEnrollmentUnusableAnswerToStart(t *testing.T) {
 func TestCloudEnrollmentSecondStartWhilePendingKeepsTheFirst(t *testing.T) {
 	f := setupCloudEnrollmentTest(t)
 
-	first, err := rpcStartCloudEnrollment()
+	first, err := rpcStartCloudEnrollment(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
 	f.userCode = "ZZZZ-ZZZZ"
 	f.mu.Unlock()
-	second, err := rpcStartCloudEnrollment()
+	second, err := rpcStartCloudEnrollment(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -502,7 +515,7 @@ func TestCloudEnrollmentSimultaneousStartsAskTheCloudOnce(t *testing.T) {
 	results := make(chan CloudEnrollmentStart, 2)
 	for range 2 {
 		go func() {
-			started, err := rpcStartCloudEnrollment()
+			started, err := rpcStartCloudEnrollment(nil)
 			if err != nil {
 				t.Error(err)
 			}
@@ -529,7 +542,7 @@ func TestCloudEnrollmentCancelDuringStart(t *testing.T) {
 
 	result := make(chan error, 1)
 	go func() {
-		_, err := rpcStartCloudEnrollment()
+		_, err := rpcStartCloudEnrollment(nil)
 		result <- err
 	}()
 	for {
@@ -561,7 +574,7 @@ func TestCloudEnrollmentPollsNoFasterThanTheCloudInterval(t *testing.T) {
 	f.interval = 5
 	cloudEnrollmentIntervalUnit = 20 * time.Millisecond
 
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	for f.pollCount() < 4 {
@@ -585,7 +598,7 @@ func TestCloudEnrollmentKeepsPollingThroughCloudErrors(t *testing.T) {
 		{http.StatusOK, map[string]any{"status": "approved", "secretToken": "issued-token", "googleIdentity": "client:subject"}},
 	}
 
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	waitForEnrollmentStatus(t, CloudEnrollmentApproved)
@@ -635,7 +648,7 @@ func TestCloudEnrollmentApprovalStoresTheCloudsIssuer(t *testing.T) {
 	provider := startFakeIssuer(t)
 	f.answers = approvedAnswerWithIssuer("issued-token", "cloud-client:user-1", provider.url)
 
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	waitForEnrollmentStatus(t, CloudEnrollmentApproved)
@@ -667,7 +680,7 @@ func TestCloudEnrollmentApprovalWithoutAnIssuerUsesGoogle(t *testing.T) {
 			// An issuer left from an earlier registration does not survive.
 			config.CloudOIDCIssuer = provider.url
 
-			if _, err := rpcStartCloudEnrollment(); err != nil {
+			if _, err := rpcStartCloudEnrollment(nil); err != nil {
 				t.Fatal(err)
 			}
 			waitForEnrollmentStatus(t, CloudEnrollmentApproved)
@@ -694,7 +707,7 @@ func TestCloudEnrollmentApprovalRefusesAnIssuerThatIsNotAnHTTPURL(t *testing.T) 
 			f.answers = approvedAnswerWithIssuer("issued-token", "cloud-client:user-1", issuer)
 			config.CloudOIDCIssuer = "https://previous-issuer.example"
 
-			if _, err := rpcStartCloudEnrollment(); err != nil {
+			if _, err := rpcStartCloudEnrollment(nil); err != nil {
 				t.Fatal(err)
 			}
 			state := waitForEnrollmentStatus(t, CloudEnrollmentFailed)
@@ -725,7 +738,7 @@ func TestCloudEnrollmentIssuerIsClearedByDeregister(t *testing.T) {
 		cloudConnectionStateLock.Unlock()
 	})
 
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	waitForEnrollmentStatus(t, CloudEnrollmentApproved)
@@ -754,7 +767,7 @@ func TestCloudEnrollmentDoesNotFollowRedirects(t *testing.T) {
 	t.Run("start", func(t *testing.T) {
 		f := setupCloudEnrollmentTest(t)
 		f.redirectTo = target.URL + "/elsewhere"
-		if _, err := rpcStartCloudEnrollment(); err == nil {
+		if _, err := rpcStartCloudEnrollment(nil); err == nil {
 			t.Fatal("start followed a redirect")
 		}
 		if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
@@ -764,7 +777,7 @@ func TestCloudEnrollmentDoesNotFollowRedirects(t *testing.T) {
 
 	t.Run("poll", func(t *testing.T) {
 		f := setupCloudEnrollmentTest(t)
-		if _, err := rpcStartCloudEnrollment(); err != nil {
+		if _, err := rpcStartCloudEnrollment(nil); err != nil {
 			t.Fatal(err)
 		}
 		f.mu.Lock()
@@ -786,7 +799,7 @@ func TestCloudEnrollmentApprovalNeedsAWellFormedIdentity(t *testing.T) {
 			f := setupCloudEnrollmentTest(t)
 			f.answers = approvedAnswer("issued-token", identity)
 
-			if _, err := rpcStartCloudEnrollment(); err != nil {
+			if _, err := rpcStartCloudEnrollment(nil); err != nil {
 				t.Fatal(err)
 			}
 			if state := waitForEnrollmentStatus(t, CloudEnrollmentFailed); state.Error == "" {
@@ -808,7 +821,7 @@ func TestCloudEnrollmentURLChangeBeforeApprovalIsNotStored(t *testing.T) {
 	other := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(other.Close)
 
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	localAccessMu.Lock()
@@ -833,7 +846,7 @@ func TestCloudEnrollmentURLChangeBeforeApprovalIsNotStored(t *testing.T) {
 func TestCloudEnrollmentBrowserAdoptionRetiresTheEnrollment(t *testing.T) {
 	f := setupCloudEnrollmentTest(t)
 
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := adoptCloudRegistration("browser-token", "client:browser", "https://issuer.example"); err != nil {
@@ -848,7 +861,7 @@ func TestCloudEnrollmentBrowserAdoptionRetiresTheEnrollment(t *testing.T) {
 	f.mu.Unlock()
 	expectPollEnded(t)
 	expectNoMorePolls(t, f)
-	if _, err := rpcStartCloudEnrollment(); err == nil {
+	if _, err := rpcStartCloudEnrollment(nil); err == nil {
 		t.Fatal("an adopted device started an enrollment")
 	}
 	if config.CloudToken != "browser-token" || config.GoogleIdentity != "client:browser" || config.CloudOIDCIssuer != "https://issuer.example" {
@@ -874,7 +887,7 @@ func TestCloudEnrollmentApprovalDoesNotReplaceAToken(t *testing.T) {
 
 func TestCloudEnrollmentFactoryResetStopsTheApproval(t *testing.T) {
 	f := setupCloudEnrollmentTest(t)
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -899,7 +912,7 @@ func TestCloudEnrollmentFactoryResetStopsTheApproval(t *testing.T) {
 
 func TestCloudEnrollmentDeregisterRetiresItEvenWithoutAToken(t *testing.T) {
 	f := setupCloudEnrollmentTest(t)
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := rpcDeregisterDevice(); err == nil {
@@ -918,7 +931,7 @@ func TestCloudEnrollmentStartWaitsForTheConfigLock(t *testing.T) {
 	localAccessMu.Lock()
 	result := make(chan error, 1)
 	go func() {
-		_, err := rpcStartCloudEnrollment()
+		_, err := rpcStartCloudEnrollment(nil)
 		result <- err
 	}()
 	time.Sleep(100 * time.Millisecond)
@@ -944,7 +957,7 @@ func TestCloudEnrollmentFailedSaveKeepsThePreviousCredential(t *testing.T) {
 	config.CloudOIDCIssuer = "https://previous-issuer.example"
 	configPath = filepath.Join(t.TempDir(), "missing", "kvm_config.json")
 
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	waitForEnrollmentStatus(t, CloudEnrollmentFailed)
@@ -960,7 +973,7 @@ func TestCloudEnrollmentNeverPollsFasterThanTheCloudAsked(t *testing.T) {
 	f.lifetime = 10 * time.Minute
 	cloudEnrollmentIntervalUnit = 5 * time.Millisecond
 
-	started, err := rpcStartCloudEnrollment()
+	started, err := rpcStartCloudEnrollment(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -977,11 +990,11 @@ func TestCloudEnrollmentRefusesAnUnusableInterval(t *testing.T) {
 	f := setupCloudEnrollmentTest(t)
 	f.interval = 301
 
-	if _, err := rpcStartCloudEnrollment(); err == nil {
+	if _, err := rpcStartCloudEnrollment(nil); err == nil {
 		t.Fatal("start accepted an interval above 5 minutes")
 	}
 	f.interval = 300
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatalf("start refused an interval of 5 minutes: %v", err)
 	}
 }
@@ -992,7 +1005,7 @@ func TestCloudEnrollmentPollEndsWithTheEnrollment(t *testing.T) {
 	f.pollBlock = make(chan struct{})
 	t.Cleanup(func() { close(f.pollBlock) })
 
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	waitForEnrollmentStatus(t, CloudEnrollmentExpired)
@@ -1007,7 +1020,7 @@ func TestCloudEnrollmentApprovalAfterExpiryIsNotStored(t *testing.T) {
 	f.answers = approvedAnswer("late-token", "client:late")
 
 	// The first poll comes after 200ms. Hold the lock before then, until the enrollment is over.
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	localAccessMu.Lock()
@@ -1030,7 +1043,7 @@ func TestCloudEnrollmentErrorsDoNotCarryTheCloudsText(t *testing.T) {
 	f := setupCloudEnrollmentTest(t)
 	f.answers = []fakeEnrollmentAnswer{{http.StatusOK, map[string]any{"status": "leak-marker"}}}
 
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	state := waitForEnrollmentStatus(t, CloudEnrollmentFailed)
@@ -1040,7 +1053,7 @@ func TestCloudEnrollmentErrorsDoNotCarryTheCloudsText(t *testing.T) {
 
 	f2 := setupCloudEnrollmentTest(t)
 	f2.startRaw = `{"userCode": leak-marker}`
-	_, err := rpcStartCloudEnrollment()
+	_, err := rpcStartCloudEnrollment(nil)
 	if err == nil || strings.Contains(err.Error(), "leak-marker") || strings.Contains(err.Error(), "invalid character") {
 		t.Fatalf("the error repeats the cloud's text: %v", err)
 	}
@@ -1050,18 +1063,18 @@ func TestCloudEnrollmentUserCodeShapeAndLifetime(t *testing.T) {
 	for _, code := range []string{"ABCD-EFGH", "bcdf-ghjk", "BCDFGHJK", "BCDF-GHJ", "BCDF-GHJKL", "BCDF GHJK", "BCDF-GHJ1"} {
 		f := setupCloudEnrollmentTest(t)
 		f.userCode = code
-		if _, err := rpcStartCloudEnrollment(); err == nil {
+		if _, err := rpcStartCloudEnrollment(nil); err == nil {
 			t.Fatalf("start accepted the user code %q", code)
 		}
 	}
 
 	f := setupCloudEnrollmentTest(t)
 	f.lifetime = 26 * time.Hour
-	if _, err := rpcStartCloudEnrollment(); err == nil {
+	if _, err := rpcStartCloudEnrollment(nil); err == nil {
 		t.Fatal("start accepted a lifetime of 26 hours")
 	}
 	f.lifetime = 24 * time.Hour
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatalf("start refused a lifetime of 24 hours: %v", err)
 	}
 }
@@ -1069,13 +1082,13 @@ func TestCloudEnrollmentUserCodeShapeAndLifetime(t *testing.T) {
 func TestCloudEnrollmentRefusesDataAfterTheAnswer(t *testing.T) {
 	f := setupCloudEnrollmentTest(t)
 	f.startRaw = `{"userCode":"BCDF-GHJK","expiresAt":"` + time.Now().Add(time.Minute).UTC().Format(time.RFC3339) + `","interval":2} trailing`
-	if _, err := rpcStartCloudEnrollment(); err == nil {
+	if _, err := rpcStartCloudEnrollment(nil); err == nil {
 		t.Fatal("start accepted data after the answer")
 	}
 
 	f2 := setupCloudEnrollmentTest(t)
 	f2.pollRaw = `{"status":"approved","secretToken":"t","googleIdentity":"a:b"} {"x":1}`
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(150 * time.Millisecond)
@@ -1089,7 +1102,7 @@ func TestCloudEnrollmentCollectsAnApprovalLostOnce(t *testing.T) {
 	f.dropPolls = 1
 	f.answers = approvedAnswer("issued-token", "client:subject")
 
-	if _, err := rpcStartCloudEnrollment(); err != nil {
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}
 	waitForEnrollmentStatus(t, CloudEnrollmentApproved)

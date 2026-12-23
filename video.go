@@ -20,6 +20,14 @@ const (
 	defaultVideoSleepModeDuration = 1 * time.Minute
 )
 
+// hardwareVideoState is the last state the video capture reported. The capture writes it
+// under vncScreenMu.
+func hardwareVideoState() native.VideoState {
+	vncScreenMu.Lock()
+	defer vncScreenMu.Unlock()
+	return lastVideoState
+}
+
 func triggerVideoStateUpdate() {
 	go func() {
 		writeJSONRPCEvent("videoInputState", currentVideoState(), currentSession)

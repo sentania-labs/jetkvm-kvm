@@ -49,6 +49,8 @@ type CloudEnrollmentState struct {
 	UserCode  string                `json:"userCode,omitempty"`
 	ExpiresAt *time.Time            `json:"expiresAt,omitempty"`
 	Error     string                `json:"error,omitempty"`
+	// ScreenSent tells that the cloud got an image of the connected computer's screen with this enrollment.
+	ScreenSent bool `json:"screenSent"`
 }
 
 type CloudEnrollmentStart struct {
@@ -63,6 +65,8 @@ type cloudEnrollmentSession struct {
 	cancel   context.CancelFunc
 	// expiresAt is set when the cloud has answered the start.
 	expiresAt time.Time
+	// screenSent is set when the cloud took the start that carried an image.
+	screenSent bool
 }
 
 type cloudEnrollmentManager struct {
@@ -131,7 +135,9 @@ func (m *cloudEnrollmentManager) snapshot() CloudEnrollmentState {
 	return state
 }
 
-func (m *cloudEnrollmentManager) start() (CloudEnrollmentStart, error) {
+// start asks the cloud for an enrollment. With sendScreen it adds an image of the connected
+// computer's screen, when there is one.
+func (m *cloudEnrollmentManager) start(sendScreen bool) (CloudEnrollmentStart, error) {
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
 
@@ -179,10 +185,19 @@ func (m *cloudEnrollmentManager) start() (CloudEnrollmentStart, error) {
 		ExpiresAt time.Time `json:"expiresAt"`
 		Interval  int       `json:"interval"`
 	}
-	status, err := cloudEnrollmentPost(ctx, cloudURL, "/devices/enrollments", map[string]string{
+	request := map[string]string{
 		"deviceId":   GetDeviceID(),
 		"secretHash": hex.EncodeToString(secretHash[:]),
-	}, &created)
+	}
+	if sendScreen {
+		// The image is taken now, so the user sees what the computer shows at this request.
+		// Without an image the enrollment goes on.
+		if screen := cloudEnrollmentScreen(ctx); screen != "" {
+			request["screen"] = screen
+		}
+	}
+	_, screenSent := request["screen"]
+	status, err := cloudEnrollmentPost(ctx, cloudURL, "/devices/enrollments", request, &created)
 
 	if err == nil {
 		switch {
@@ -218,15 +233,17 @@ func (m *cloudEnrollmentManager) start() (CloudEnrollmentStart, error) {
 
 	expiresAt := created.ExpiresAt
 	session.expiresAt = expiresAt
+	session.screenSent = screenSent
 	m.started = CloudEnrollmentStart{
 		UserCode:  created.UserCode,
 		ExpiresAt: expiresAt,
 		Interval:  seconds,
 	}
 	m.state = CloudEnrollmentState{
-		Status:    CloudEnrollmentPending,
-		UserCode:  created.UserCode,
-		ExpiresAt: &expiresAt,
+		Status:     CloudEnrollmentPending,
+		UserCode:   created.UserCode,
+		ExpiresAt:  &expiresAt,
+		ScreenSent: screenSent,
 	}
 
 	m.wg.Add(1)
@@ -235,7 +252,7 @@ func (m *cloudEnrollmentManager) start() (CloudEnrollmentStart, error) {
 		m.poll(ctx, session, interval, expiresAt)
 	}()
 
-	cloudLogger.Info().Time("expiresAt", expiresAt).Msg("cloud enrollment started")
+	cloudLogger.Info().Time("expiresAt", expiresAt).Bool("screenSent", screenSent).Msg("cloud enrollment started")
 	return m.started, nil
 }
 
@@ -267,6 +284,7 @@ func (m *cloudEnrollmentManager) finish(session *cloudEnrollmentSession, state C
 	}
 	session.cancel()
 	m.current = nil
+	state.ScreenSent = session.screenSent
 	m.state = state
 }
 
@@ -390,13 +408,14 @@ func (m *cloudEnrollmentManager) approve(session *cloudEnrollmentSession, secret
 
 	session.cancel()
 	m.current = nil
-	m.state = CloudEnrollmentState{Status: CloudEnrollmentApproved}
+	m.state = CloudEnrollmentState{Status: CloudEnrollmentApproved, ScreenSent: session.screenSent}
 	cloudLogger.Info().Msg("cloud enrollment approved")
 	return nil
 }
 
-func rpcStartCloudEnrollment() (CloudEnrollmentStart, error) {
-	return cloudEnrollment.start()
+// rpcStartCloudEnrollment sends an image of the connected computer's screen unless sendScreen is false.
+func rpcStartCloudEnrollment(sendScreen *bool) (CloudEnrollmentStart, error) {
+	return cloudEnrollment.start(sendScreen == nil || *sendScreen)
 }
 
 func rpcGetCloudEnrollmentState() CloudEnrollmentState {

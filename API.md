@@ -434,7 +434,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 | `setVideoSleepMode` | `duration`: number |  |
 | `setWakeOnLanDevices` | `params`: object |  |
 | `setWireguardSettings` | `settings`: object |  |
-| `startCloudEnrollment` |  | object |
+| `startCloudEnrollment` | `sendScreen?`: boolean | object |
 | `startStorageFileUpload` | `filename`: string, `size`: number | object |
 | `switchTailscaleToBuiltin` |  |  |
 | `testMqttConnection` | `settings`: object | object |

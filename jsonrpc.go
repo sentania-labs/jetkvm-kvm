@@ -728,6 +728,11 @@ func riskyCallRPCHandler(logger zerolog.Logger, handler RPCHandler, params map[s
 					return nil, fmt.Errorf("failed to unmarshal JSON into struct: %v for parameter %s", err, paramName)
 				}
 				args[i] = reflect.ValueOf(newStruct).Elem()
+			} else if paramType.Kind() == reflect.Pointer && convertedValue.Type().ConvertibleTo(paramType.Elem()) {
+				// A pointer parameter tells a value that was not sent from a zero value.
+				pointer := reflect.New(paramType.Elem())
+				pointer.Elem().Set(convertedValue.Convert(paramType.Elem()))
+				args[i] = pointer
 			} else {
 				return nil, fmt.Errorf("invalid parameter type for: %s, type: %s", paramName, paramType.Kind())
 			}
@@ -1660,7 +1665,7 @@ var rpcHandlers = map[string]RPCHandler{
 	"getDeviceID":                {Func: rpcGetDeviceID, Role: APIRoleView},
 	"getDeviceCapabilities":      {Func: rpcGetDeviceCapabilities, Role: APIRoleView},
 	"deregisterDevice":           {Func: rpcDeregisterDevice},
-	"startCloudEnrollment":       {Func: rpcStartCloudEnrollment},
+	"startCloudEnrollment":       {Func: rpcStartCloudEnrollment, OptionalParams: []string{"sendScreen"}},
 	"getCloudEnrollmentState":    {Func: rpcGetCloudEnrollmentState},
 	"cancelCloudEnrollment":      {Func: rpcCancelCloudEnrollment},
 	"getCloudState":              {Func: rpcGetCloudState},
