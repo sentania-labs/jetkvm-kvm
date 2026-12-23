@@ -2,8 +2,13 @@ package native
 
 import (
 	"slices"
+	"sync"
 	"time"
 )
+
+// UIVarCurrentScreen is a read-only variable that is not in the UI project: the name of
+// the screen on the display. It is empty when the screen has no name.
+const UIVarCurrentScreen = "current_screen"
 
 func (n *Native) setUIVars() {
 	uiSetVar("app_version", n.appVersion.String())
@@ -57,6 +62,9 @@ func (n *Native) UISetVar(name string, value string) {
 
 // UIGetVar gets the variable
 func (n *Native) UIGetVar(name string) string {
+	if name == UIVarCurrentScreen {
+		return uiGetCurrentScreen()
+	}
 	return uiGetVar(name)
 }
 
@@ -141,18 +149,33 @@ func (n *Native) UpdateLabelAndChangeVisibility(objName string, newText string) 
 	}
 }
 
+// switchScreenIf loads screenName unless it is the current screen, or shouldSwitch is not
+// empty and leaves the current screen out. It holds lock from the check to the load. The
+// UI tick handles a touch under the same lock, so a touch cannot open another screen
+// between the two.
+func switchScreenIf(lock sync.Locker, current func() string, load func(string), screenName string, shouldSwitch []string) (from string, switched bool) {
+	lock.Lock()
+	defer lock.Unlock()
+
+	from = current()
+	if from == screenName {
+		return from, false
+	}
+	if len(shouldSwitch) > 0 && !slices.Contains(shouldSwitch, from) {
+		return from, false
+	}
+	load(screenName)
+	return from, true
+}
+
 // SwitchToScreenIf switches to the screen if the screen name is different from the current screen and the screen name is in the shouldSwitch list
 func (n *Native) SwitchToScreenIf(screenName string, shouldSwitch []string) {
-	currentScreen := uiGetCurrentScreen()
-	if currentScreen == screenName {
-		return
-	}
-	if len(shouldSwitch) > 0 && !slices.Contains(shouldSwitch, currentScreen) {
+	currentScreen, switched := uiSwitchToScreenIf(screenName, shouldSwitch)
+	if switched {
+		n.lD.Info().Str("from", currentScreen).Str("to", screenName).Msg("switched screen")
+	} else if currentScreen != screenName {
 		n.lD.Trace().Str("from", currentScreen).Str("to", screenName).Msg("skipping screen switch")
-		return
 	}
-	n.lD.Info().Str("from", currentScreen).Str("to", screenName).Msg("switching screen")
-	uiSwitchToScreen(screenName)
 }
 
 // SwitchToScreenIfDifferent switches to the screen if the screen name is different from the current screen

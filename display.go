@@ -82,6 +82,7 @@ func updateDisplay() {
 		nativeInstance.UISetVar("main_screen", "no_network_screen")
 		nativeInstance.SwitchToScreenIf("no_network_screen", []string{"home_screen", "boot_screen"})
 	}
+	updateCloudEnrollmentDisplay()
 
 	if cloudConnectionState == CloudConnectionStateNotConfigured {
 		_, _ = nativeInstance.UIObjHide("cloud_status_icon")
@@ -176,24 +177,38 @@ var (
 	displayInited     = false
 	displayUpdateLock = sync.Mutex{}
 	waitDisplayUpdate = sync.Mutex{}
+	// displayUpdates are the updates that have not ended yet.
+	displayUpdates sync.WaitGroup
 )
 
-func requestDisplayUpdate(shouldWakeDisplay bool, reason string) {
+// startDisplayUpdate runs update on its own goroutine, unless the display is not inited.
+func startDisplayUpdate(update func()) bool {
 	displayUpdateLock.Lock()
 	defer displayUpdateLock.Unlock()
 
 	if !displayInited {
-		displayLogger.Info().Msg("display not inited, skipping updates")
-		return
+		return false
 	}
+	displayUpdates.Add(1)
 	go func() {
+		defer displayUpdates.Done()
+		update()
+	}()
+	return true
+}
+
+func requestDisplayUpdate(shouldWakeDisplay bool, reason string) {
+	started := startDisplayUpdate(func() {
 		if shouldWakeDisplay {
 			noticeDisplay(reason)
 		}
 		displayLogger.Debug().Msg("display updating")
 		// TODO: only run once regardless how many pending updates
 		updateDisplay()
-	}()
+	})
+	if !started {
+		displayLogger.Info().Msg("display not inited, skipping updates")
+	}
 }
 
 func waitCtrlAndRequestDisplayUpdate(shouldWakeDisplay bool, reason string) {

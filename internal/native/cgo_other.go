@@ -28,7 +28,9 @@ func uiGetVar(name string) string {
 	return ""
 }
 
-func uiSwitchToScreen(screen string) {}
+func uiSwitchToScreenIf(screen string, shouldSwitch []string) (from string, switched bool) {
+	return "", false
+}
 
 func uiGetCurrentScreen() string {
 	return ""

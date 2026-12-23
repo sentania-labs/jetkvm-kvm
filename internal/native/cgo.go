@@ -7,7 +7,6 @@ var (
 	_ func() uint32                      = uiTick
 	_ func(string, string)               = uiSetVar
 	_ func(string) string                = uiGetVar
-	_ func(string)                       = uiSwitchToScreen
 	_ func() string                      = uiGetCurrentScreen
 	_ func(string, string) (bool, error) = uiObjAddState
 	_ func(string, string) (bool, error) = uiObjClearState

@@ -135,6 +135,12 @@ func (m *cloudEnrollmentManager) snapshot() CloudEnrollmentState {
 	return state
 }
 
+// setState records the state and lets the built-in display follow it. The caller holds mu.
+func (m *cloudEnrollmentManager) setState(state CloudEnrollmentState) {
+	m.state = state
+	requestDisplayUpdate(false, "cloud_enrollment")
+}
+
 // start asks the cloud for an enrollment. With sendScreen it adds an image of the connected
 // computer's screen, when there is one.
 func (m *cloudEnrollmentManager) start(sendScreen bool) (CloudEnrollmentStart, error) {
@@ -176,7 +182,7 @@ func (m *cloudEnrollmentManager) start(sendScreen bool) (CloudEnrollmentStart, e
 	session := &cloudEnrollmentSession{cloudURL: cloudURL, secret: secret, cancel: cancel}
 	// Cancel can stop the start while the cloud request is in flight.
 	m.current = session
-	m.state = CloudEnrollmentState{Status: CloudEnrollmentIdle}
+	m.setState(CloudEnrollmentState{Status: CloudEnrollmentIdle})
 	m.mu.Unlock()
 	localAccessMu.Unlock()
 
@@ -239,12 +245,12 @@ func (m *cloudEnrollmentManager) start(sendScreen bool) (CloudEnrollmentStart, e
 		ExpiresAt: expiresAt,
 		Interval:  seconds,
 	}
-	m.state = CloudEnrollmentState{
+	m.setState(CloudEnrollmentState{
 		Status:     CloudEnrollmentPending,
 		UserCode:   created.UserCode,
 		ExpiresAt:  &expiresAt,
 		ScreenSent: screenSent,
-	}
+	})
 
 	m.wg.Add(1)
 	go func() {
@@ -271,7 +277,7 @@ func (m *cloudEnrollmentManager) cancel() {
 		m.current.cancel()
 		m.current = nil
 	}
-	m.state = CloudEnrollmentState{Status: CloudEnrollmentIdle}
+	m.setState(CloudEnrollmentState{Status: CloudEnrollmentIdle})
 }
 
 // finish records how the enrollment ended, unless it was cancelled or replaced.
@@ -285,7 +291,7 @@ func (m *cloudEnrollmentManager) finish(session *cloudEnrollmentSession, state C
 	session.cancel()
 	m.current = nil
 	state.ScreenSent = session.screenSent
-	m.state = state
+	m.setState(state)
 }
 
 func (m *cloudEnrollmentManager) fail(session *cloudEnrollmentSession, err error) {
@@ -408,7 +414,7 @@ func (m *cloudEnrollmentManager) approve(session *cloudEnrollmentSession, secret
 
 	session.cancel()
 	m.current = nil
-	m.state = CloudEnrollmentState{Status: CloudEnrollmentApproved, ScreenSent: session.screenSent}
+	m.setState(CloudEnrollmentState{Status: CloudEnrollmentApproved, ScreenSent: session.screenSent})
 	cloudLogger.Info().Msg("cloud enrollment approved")
 	return nil
 }
