@@ -11,6 +11,7 @@ import { Button, LinkButton } from "@components/Button";
 import EmptyCard from "@components/EmptyCard";
 import DashboardNavbar from "@components/Header";
 import KvmCard from "@components/KvmCard";
+import { PendingDevices } from "@components/PendingDevices";
 import { User } from "@hooks/stores";
 import { m } from "@localizations/messages";
 
@@ -88,6 +89,8 @@ export default function DevicesRoute() {
               }}
               onAdded={revalidate.revalidate}
             />
+
+            <PendingDevices onAdded={revalidate.revalidate} />
 
             {devices.length === 0 ? (
               <div className="max-w-3xl">

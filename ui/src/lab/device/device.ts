@@ -604,7 +604,13 @@ export function createLabDevice(scenario: string) {
       const image = found.hasScreen && state.cloud.screenAvailable ? await screenImage() : null;
       return image ? new Response(image) : json({ error: "Not found" }, 404);
     }
+    if (route === "reject") {
+      state.cloud.enrollments = enrollments.filter(candidate => candidate !== found);
+      return new Response(null, { status: 204 });
+    }
     if (route !== "claim") return json({ error: "Not found" }, 404);
+    if (devices.some(device => device.id === found.deviceId))
+      return json({ error: "Device is already adopted" }, 409);
     const name = typeof body.name === "string" ? body.name : null;
     state.cloud.enrollments = enrollments.filter(candidate => candidate !== found);
     devices.unshift({
@@ -622,6 +628,12 @@ export function createLabDevice(scenario: string) {
     if (path === "me") return json(user);
     if (path === "devices") return json({ devices });
     const [route, query] = path.split("?");
+    if (route === "devices/enrollments/settings")
+      return json({ pendingList: state.cloud.pendingList });
+    if (route === "devices/enrollments")
+      return state.cloud.pendingList
+        ? json(state.cloud.enrollments)
+        : json({ error: "Not found" }, 404);
     if (route.startsWith("devices/enrollments/"))
       return enrollment(
         request,

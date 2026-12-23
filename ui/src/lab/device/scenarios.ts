@@ -200,6 +200,34 @@ export const scenarios: Record<string, (state: DeviceState) => void> = {
   "cloud-no-screen-image": state => {
     state.cloud.screenAvailable = false;
   },
+  "cloud-pending-devices": state => {
+    state.cloud.pendingList = true;
+    state.cloud.enrollments.push(
+      {
+        deviceId: "f607182930415263",
+        userCode: "HTNW-CZPD",
+        createdAt: new Date(Date.now() - 540_000).toISOString(),
+        expiresAt: new Date(Date.now() + 360_000).toISOString(),
+        hasScreen: true,
+      },
+      {
+        // Already in the account, so the cloud refuses to add it again.
+        deviceId: "d4e5f60718293041",
+        userCode: "QVSL-RGHN",
+        createdAt: new Date(Date.now() - 60_000).toISOString(),
+        expiresAt: new Date(Date.now() + 840_000).toISOString(),
+        hasScreen: false,
+      },
+    );
+  },
+  "cloud-pending-no-screen-image": state => {
+    state.cloud.pendingList = true;
+    state.cloud.screenAvailable = false;
+  },
+  "cloud-pending-none": state => {
+    state.cloud.pendingList = true;
+    state.cloud.enrollments = [];
+  },
   "no-wake-devices": state => {
     state.values.getWakeOnLanDevices = [];
   },

@@ -9,10 +9,10 @@ import { FieldError, InputFieldWithLabel } from "@components/InputField";
 import { m } from "@localizations/messages.js";
 import { getLocale } from "@localizations/runtime.js";
 
-const enrollments = `${CLOUD_API}/devices/enrollments`;
+export const enrollments = `${CLOUD_API}/devices/enrollments`;
 const answerMs = 15_000;
 
-interface FoundEnrollment {
+export interface FoundEnrollment {
   userCode: string;
   deviceId: string;
   createdAt: string;
@@ -21,7 +21,7 @@ interface FoundEnrollment {
 
 // A request to the cloud that gives up by itself after a while. Abort it when
 // its answer is no longer wanted, and when it is done.
-function attempt() {
+export function attempt() {
   const request = new AbortController();
   const timer = setTimeout(
     () => request.abort(new DOMException("No answer in time", "TimeoutError")),
@@ -35,7 +35,7 @@ const isJson = (answer: Response) => !!answer.headers.get("Content-Type")?.inclu
 
 // The cloud gives one answer for a code it does not know and for one that expired.
 // It words its own errors as JSON, so any other 404 is a route that it does not have.
-function failure(answer: unknown, route?: "lookup") {
+export function failure(answer: unknown, route?: "lookup") {
   if (answer instanceof DOMException && answer.name === "TimeoutError")
     return m.cloud_enroll_no_answer();
   if (!(answer instanceof Response)) return m.cloud_enroll_failed({ error: String(answer) });
@@ -47,14 +47,14 @@ function failure(answer: unknown, route?: "lookup") {
   return m.cloud_enroll_failed({ error: answer.statusText || String(answer.status) });
 }
 
-const clockTime = (date: string) =>
+export const clockTime = (date: string) =>
   new Intl.DateTimeFormat(getLocale() || "en-US", { hour: "2-digit", minute: "2-digit" }).format(
     new Date(date),
   );
 
 // The image needs the session cookie, so it is fetched and shown from memory.
 // It belongs to one enrollment: another one never shows the picture of the last.
-function useEnrollmentScreen(enrollment: FoundEnrollment | null) {
+export function useEnrollmentScreen(enrollment: FoundEnrollment | null) {
   const [screen, setScreen] = useState<{ url: string } | "failed" | null>(null);
   const userCode = enrollment?.hasScreen ? enrollment.userCode : null;
   const { deviceId, createdAt } = enrollment ?? {};
@@ -96,11 +96,11 @@ function useEnrollmentScreen(enrollment: FoundEnrollment | null) {
   };
 }
 
-const screenFrame =
+export const screenFrame =
   "aspect-video w-full rounded-md bg-black object-contain ring-1 ring-line-strong";
 
 // Stands where a screen image would be.
-function ScreenPlaceholder({ text }: { text: string }) {
+export function ScreenPlaceholder({ text }: { text: string }) {
   return (
     <div className="grid aspect-video w-full place-items-center rounded-md bg-surface-strong px-2 text-center text-[11px] leading-[14px] text-ink-subtle">
       {text}

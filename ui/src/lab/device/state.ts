@@ -84,6 +84,7 @@ export function createDeviceState() {
       lookup: true,
       // The image an enrollment says it has can still be gone.
       screenAvailable: true,
+      pendingList: false,
     },
     // What a cloud enrollment that starts in the lab ends as, after a moment.
     enrollmentOutcome: null as "approved" | "rejected" | null,
