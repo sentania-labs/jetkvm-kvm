@@ -165,6 +165,41 @@ export const scenarios: Record<string, (state: DeviceState) => void> = {
   "cloud-no-devices": state => {
     state.cloud.devices = [];
   },
+  "cloud-enroll-pending": state => {
+    state.values.getCloudEnrollmentState = {
+      status: "pending",
+      userCode: "DFGH-JKLM",
+      expiresAt: new Date(Date.now() + 872_000).toISOString(),
+      screenSent: true,
+    };
+  },
+  "cloud-enroll-approved": state => {
+    state.enrollmentOutcome = "approved";
+  },
+  "cloud-enroll-rejected": state => {
+    state.values.getCloudEnrollmentState = { status: "rejected" };
+  },
+  "cloud-enroll-expired": state => {
+    state.values.getCloudEnrollmentState = { status: "expired" };
+  },
+  "cloud-enroll-failed": state => {
+    state.values.getCloudEnrollmentState = {
+      status: "failed",
+      error: "failed to reach the cloud: dial tcp: lookup api.cloud.example.com: no such host",
+    };
+  },
+  "cloud-enroll-refused": state => {
+    state.values.getCloudEnrollmentState = {
+      status: "failed",
+      error: "the cloud already has this device",
+    };
+  },
+  "cloud-no-lookup": state => {
+    state.cloud.lookup = false;
+  },
+  "cloud-no-screen-image": state => {
+    state.cloud.screenAvailable = false;
+  },
   "no-wake-devices": state => {
     state.values.getWakeOnLanDevices = [];
   },

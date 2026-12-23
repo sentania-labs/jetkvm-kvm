@@ -1,12 +1,13 @@
 import { ArrowRightIcon } from "@phosphor-icons/react/ArrowRight";
 import { DevicesIcon } from "@phosphor-icons/react/Devices";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Outlet, useLoaderData, useRevalidator, type LoaderFunction } from "react-router";
 import { useInterval } from "usehooks-ts";
 
 import { checkAuth } from "@/main";
 import { CLOUD_API } from "@/ui.config";
-import { LinkButton } from "@components/Button";
+import { AddDeviceByCode } from "@components/AddDeviceByCode";
+import { Button, LinkButton } from "@components/Button";
 import EmptyCard from "@components/EmptyCard";
 import DashboardNavbar from "@components/Header";
 import KvmCard from "@components/KvmCard";
@@ -50,6 +51,8 @@ export default function DevicesRoute() {
   if (loaded && loaded !== devices) setDevices(loaded);
   const revalidate = useRevalidator();
   useInterval(revalidate.revalidate, 4000);
+  const [adding, setAdding] = useState(false);
+  const addButton = useRef<HTMLButtonElement>(null);
   return (
     <div className="relative h-full bg-column">
       <div className="grid h-full grid-rows-(--grid-headerBody) select-none">
@@ -62,12 +65,29 @@ export default function DevicesRoute() {
 
         <div className="flex h-full overflow-y-auto">
           <div className="mx-auto h-full w-full space-y-6 px-4 sm:max-w-6xl sm:px-8 md:max-w-7xl md:px-12 lg:max-w-8xl">
-            <div className="mt-8 flex items-center justify-between border-b border-line pb-4">
+            <div className="mt-8 flex flex-wrap items-center justify-between gap-3 border-b border-line pb-4">
               <div>
                 <h1 className="text-xl font-semibold text-ink">{m.cloud_kvms()}</h1>
                 <p className="text-sm text-ink-muted">{m.cloud_kvms_description()}</p>
               </div>
+              <Button
+                ref={addButton}
+                size="SM"
+                theme="primary"
+                text={m.cloud_enroll_add()}
+                aria-expanded={adding}
+                onClick={() => setAdding(true)}
+              />
             </div>
+
+            <AddDeviceByCode
+              open={adding}
+              onClose={() => {
+                setAdding(false);
+                addButton.current?.focus();
+              }}
+              onAdded={revalidate.revalidate}
+            />
 
             {devices.length === 0 ? (
               <div className="max-w-3xl">

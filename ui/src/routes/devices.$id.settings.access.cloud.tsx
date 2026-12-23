@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
 import { isOnDevice } from "@/main";
 import notifications from "@/notifications";
 import { cloudAdoptUrl } from "@/utils";
 import { Button } from "@components/Button";
+import { CloudEnrollment } from "@components/CloudEnrollment";
 import { ExtraCaSection } from "@components/ExtraCaSection";
 import { InputFieldWithLabel } from "@components/InputField";
 import { LinkCard, LinkCards } from "@components/LinkCard";
@@ -27,26 +28,48 @@ export default function SettingsAccessCloudRoute() {
   const [cloudApiUrl, setCloudApiUrl] = useState("");
   const [cloudAppUrl, setCloudAppUrl] = useState("");
   const [selectedProvider, setSelectedProvider] = useState<string>("jetkvm");
+  // The cloud the device has saved, whatever the fields below say by now.
+  const [savedCloud, setSavedCloud] = useState({ apiUrl: "", appUrl: "" });
+  const [enrolling, setEnrolling] = useState(false);
+  const readingApproval = useRef(false);
 
-  const getCloudState = useCallback(() => {
-    send("getCloudState", {}, (resp: JsonRpcResponse) => {
-      if ("error" in resp) return console.error(resp.error);
-      const cloudState = resp.result as CloudState;
-      setAdopted(cloudState.connected);
-      setCloudApiUrl(cloudState.url);
+  const getCloudState = useCallback(
+    (options?: { timeoutMs: number; done: () => void }) => {
+      void send(
+        "getCloudState",
+        {},
+        (resp: JsonRpcResponse) => {
+          options?.done();
+          if ("error" in resp) return console.error(resp.error);
+          const cloudState = resp.result as CloudState;
+          setAdopted(cloudState.connected);
+          setCloudApiUrl(cloudState.url);
+          setSavedCloud({ apiUrl: cloudState.url, appUrl: cloudState.appUrl ?? "" });
 
-      if (cloudState.appUrl) setCloudAppUrl(cloudState.appUrl);
+          if (cloudState.appUrl) setCloudAppUrl(cloudState.appUrl);
 
-      const isAPIJetKVMProd = cloudState.url === "https://api.jetkvm.com";
-      const isAppJetKVMProd = cloudState.appUrl === "https://app.jetkvm.com";
+          const isAPIJetKVMProd = cloudState.url === "https://api.jetkvm.com";
+          const isAppJetKVMProd = cloudState.appUrl === "https://app.jetkvm.com";
 
-      if (isAPIJetKVMProd && isAppJetKVMProd) {
-        setSelectedProvider("jetkvm");
-      } else {
-        setSelectedProvider("custom");
-      }
-    });
-  }, [send]);
+          if (isAPIJetKVMProd && isAppJetKVMProd) {
+            setSelectedProvider("jetkvm");
+          } else {
+            setSelectedProvider("custom");
+          }
+        },
+        options && { timeoutMs: options.timeoutMs },
+      ).then(sent => sent || options?.done());
+    },
+    [send],
+  );
+
+  // An approved enrollment asks again until the device says that it is adopted,
+  // one request at a time.
+  const onEnrollmentApproved = useCallback(() => {
+    if (readingApproval.current) return;
+    readingApproval.current = true;
+    getCloudState({ timeoutMs: 10_000, done: () => (readingApproval.current = false) });
+  }, [getCloudState]);
 
   const deregisterDevice = () => {
     send("deregisterDevice", {}, (resp: JsonRpcResponse) => {
@@ -69,6 +92,11 @@ export default function SettingsAccessCloudRoute() {
     (cloudApiUrl: string, cloudAppUrl: string) => {
       if (!deviceId) {
         notifications.error(m.access_no_device_id());
+        return;
+      }
+      // Signing in would point the device at another cloud than the one that holds its code.
+      if (enrolling) {
+        notifications.error(m.access_enroll_adopt_blocked());
         return;
       }
 
@@ -96,7 +124,7 @@ export default function SettingsAccessCloudRoute() {
         });
       });
     },
-    [deviceId, send],
+    [deviceId, enrolling, send],
   );
 
   const handleProviderChange = (value: string) => {
@@ -174,6 +202,15 @@ export default function SettingsAccessCloudRoute() {
               art={<CloudArt />}
             />
           </LinkCards>
+
+          <CloudEnrollment
+            cloudApiUrl={cloudApiUrl}
+            cloudAppUrl={cloudAppUrl}
+            savedApiUrl={savedCloud.apiUrl}
+            savedAppUrl={savedCloud.appUrl}
+            onApproved={onEnrollmentApproved}
+            onActive={setEnrolling}
+          />
 
           <SettingsSection footer={securityNote}>
             <SettingsItem
