@@ -210,6 +210,11 @@ func (u *UsbGadget) UpdateGadgetConfig() error {
 	u.configLock.Lock()
 	defer u.configLock.Unlock()
 
+	return u.updateGadgetConfig()
+}
+
+// updateGadgetConfig requires configLock.
+func (u *UsbGadget) updateGadgetConfig() error {
 	u.loadGadgetConfig()
 
 	// Callers ask for this on config changes and as the recovery fallback,
@@ -244,6 +249,7 @@ func (u *UsbGadget) configureUsbGadgetLocked(resetUsb bool, forceRebind bool) (b
 	disconnected := false
 	adopted := false
 	attachAfterCommit := false
+	rebindQueued := false
 	err := u.WithTransaction(func() error {
 		attachAfterCommit = u.tx.attachAfterCommit
 		u.tx.MountConfigFS()
@@ -281,9 +287,13 @@ func (u *UsbGadget) configureUsbGadgetLocked(resetUsb bool, forceRebind bool) (b
 		}
 		if !attachAfterCommit {
 			u.tx.RebindUsb(true)
+			rebindQueued = true
 		}
 		return nil
 	})
+	if rebindQueued {
+		u.controllerRebinds++
+	}
 	if err == nil && attachAfterCommit && disconnected {
 		err = u.rebindController(true)
 		if err == nil && !u.IsGadgetAttachedToUDC() {

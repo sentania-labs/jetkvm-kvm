@@ -16,6 +16,9 @@ import { remoteHostExec } from "./shared";
 
 const agent = createRemoteAgent();
 const softConnect = `/sys/class/udc/${UDC_NAME}/soft_connect`;
+// The poller soft-reconnects after 60 s in `default` and rebinds 60 s later.
+// Only the rebind removes the state overlay that stallEnumeration mounts.
+const stuckThresholdMs = 60_000;
 const faultFile = "/tmp/e2e-usb-enumeration-state";
 const noOptionalClasses = {
   keyboard: false,
@@ -155,8 +158,43 @@ async function stallEnumeration() {
   expect((await sshExec(`cat ${UDC_STATE_PATH}`)).trim()).toBe("default");
 }
 
+async function stuckLogLines(): Promise<string[]> {
+  return (await sshExec("cat /userdata/jetkvm/last.log"))
+    .split("\n")
+    .filter(line => line.includes("USB enumeration stalled;"));
+}
+
+// The sequence of the stuck rule, step by step. A binary that rebinds once
+// after 15 s, as before the rule, fails the first check: its rebind removes
+// the overlay and the host is back long before the threshold.
+async function expectSoftReconnectThenRebind() {
+  const logged = (await stuckLogLines()).length;
+
+  // 1. Nothing happens during the threshold.
+  const quietUntil = Date.now() + stuckThresholdMs - 15_000;
+  while (Date.now() < quietUntil) {
+    expect(await agent!.expectJetKVMConnected(), "no reconnect before the threshold").toBeFalsy();
+    expect((await sshExec(`cat ${UDC_STATE_PATH}`)).trim()).toBe("default");
+    await new Promise(resolve => setTimeout(resolve, 5_000));
+  }
+
+  // 2. The first attempt is a soft reconnect: the host sees the JetKVM
+  // again, and the overlay, which only a rebind removes, is still there.
+  await expect.poll(() => agent!.expectJetKVMConnected(), { timeout: 40_000 }).toBeTruthy();
+  expect((await sshExec(`cat ${UDC_STATE_PATH}`)).trim()).toBe("default");
+
+  // 3. The state still reads `default`, so the second attempt, a rebind,
+  // follows one minute after the first.
+  await waitForUdcState("configured", stuckThresholdMs + 30_000);
+
+  const lines = (await stuckLogLines()).slice(logged);
+  expect(lines.length, lines.join("\n")).toBe(2);
+  expect(lines[0]).toContain("soft-reconnected gadget");
+  expect(lines[1]).toContain("rebound USB device controller");
+}
+
 test("stalled enumeration recovers after startup with keyboard only @ssh", async ({ page }) => {
-  test.setTimeout(180_000);
+  test.setTimeout(480_000);
   await startWithClasses(page, keyboardOnly);
   expect(await linkedFunctions()).toEqual(["hid.usb0"]);
   expect((await waitForKeyboardReady(agent!, page, 30_000)).length).toBeGreaterThan(0);
@@ -167,9 +205,8 @@ test("stalled enumeration recovers after startup with keyboard only @ssh", async
   expect(before?.interfaces).toEqual(interfaces);
   await stallEnumeration();
 
-  // This times out on the old binary: its poller ignores `default`, leaving
-  // the host disconnected. Do not manually rebind or reconnect in this path.
-  await waitForUdcState("configured", 40_000);
+  // Do not manually rebind or reconnect in this path.
+  await expectSoftReconnectThenRebind();
   await expect.poll(() => agent!.expectJetKVMConnected(), { timeout: 15_000 }).toBeTruthy();
   const recovered = hostDevice();
   expect(recovered?.interfaces).toEqual(interfaces);
@@ -181,26 +218,27 @@ test("stalled enumeration recovers after startup with keyboard only @ssh", async
     "keyboard reports must reach the host after recovery",
   ).toBeGreaterThan(0);
 
-  // More than a full watchdog grace period: successful recovery must not
+  // More than a full watchdog threshold: successful recovery must not
   // turn into repeated disconnects or silently restore disabled classes.
-  const until = Date.now() + 20_000;
+  const until = Date.now() + stuckThresholdMs + 15_000;
   while (Date.now() < until) {
     expect(hostDevice()).toEqual(recovered);
     await page.waitForTimeout(1_000);
   }
   expect(await linkedFunctions()).toEqual(["hid.usb0"]);
 
-  // A successful enumeration must rearm the watchdog in this same process.
-  // Restarting the app here would hide a latch that never rearms.
+  // A session that lasted longer than a minute must rearm the watchdog in
+  // this same process, with the soft reconnect first again. Restarting the
+  // app here would hide a latch that never rearms.
   await stallEnumeration();
-  await waitForUdcState("configured", 40_000);
+  await expectSoftReconnectThenRebind();
   await expect.poll(() => hostDevice()?.interfaces, { timeout: 15_000 }).toEqual(interfaces);
   expect(hostDevice()!.address).not.toBe(recovered!.address);
   expect((await waitForKeyboardReady(agent!, page, 15_000)).length).toBeGreaterThan(0);
   expect(await linkedFunctions()).toEqual(["hid.usb0"]);
   expect(await callJsonRpc(page, "getUsbDevices")).toEqual(keyboardOnly);
   expect(await sshExec("cat /userdata/jetkvm/last.log")).not.toContain(
-    "automatic enumeration retry exhausted",
+    "automatic reconnect gave up",
   );
 });
 
@@ -233,7 +271,7 @@ test("with every class disabled the gadget stays detached after startup, and rec
 test("disabling USB during stalled enumeration cancels recovery until explicitly enabled @ssh", async ({
   page,
 }) => {
-  test.setTimeout(120_000);
+  test.setTimeout(240_000);
   await startWithClasses(page, keyboardOnly);
   await stallEnumeration();
   await callJsonRpc(page, "setUsbEmulationState", { enabled: false });
@@ -241,7 +279,7 @@ test("disabling USB during stalled enumeration cancels recovery until explicitly
   await page.reload({ waitUntil: "networkidle" });
   await ensureRpcReady(page);
 
-  const until = Date.now() + 25_000;
+  const until = Date.now() + stuckThresholdMs + 15_000;
   while (Date.now() < until) {
     expect(await callJsonRpc(page, "getUsbEmulationState")).toBe(false);
     expect(await agent!.expectJetKVMConnected()).toBeFalsy();

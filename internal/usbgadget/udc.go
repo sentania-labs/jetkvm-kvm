@@ -42,12 +42,22 @@ const hidgDevicePath = "/dev/hidg0"
 func (u *UsbGadget) rebindController(ignoreUnbindError bool) error {
 	_ = softDisconnect(u.udc)
 
-	err := os.WriteFile(path.Join(dwc3Path, "unbind"), []byte(u.udc), 0644)
+	unbind := func() error { return os.WriteFile(path.Join(dwc3Path, "unbind"), []byte(u.udc), 0644) }
+	pause := func() { time.Sleep(100 * time.Millisecond) }
+	rebinds, err := rebindControllerWith(unbind, u.bindController, isHidgChardevHealthy, pause, ignoreUnbindError)
+	u.controllerRebinds += rebinds
+	return err
+}
+
+// rebindControllerWith reports how many times it rebound the controller. One
+// call can rebind twice, and each rebind leaks kernel memory.
+func rebindControllerWith(unbind, bind func() error, hidgHealthy func() bool, pause func(), ignoreUnbindError bool) (int, error) {
+	err := unbind()
 	if err != nil && !ignoreUnbindError {
-		return err
+		return 0, err
 	}
-	if err := u.bindController(); err != nil {
-		return err
+	if err := bind(); err != nil {
+		return 1, err
 	}
 
 	// The DWC3 controller on the RV1106 has a race condition where rapid
@@ -55,15 +65,16 @@ func (u *UsbGadget) rebindController(ignoreUnbindError bool) error {
 	// returning ENXIO even though the sysfs entry and device node exist.
 	// Verify the chardev is functional; if not, rebind once more with a
 	// brief pause to allow the kernel to finish cleanup.
-	if !isHidgChardevHealthy() {
-		_ = os.WriteFile(path.Join(dwc3Path, "unbind"), []byte(u.udc), 0644)
-		time.Sleep(100 * time.Millisecond)
-		if err := u.bindController(); err != nil {
-			return fmt.Errorf("retry bind after hidg verification failed: %w", err)
+	if !hidgHealthy() {
+		_ = unbind()
+		pause()
+		if err := bind(); err != nil {
+			return 2, fmt.Errorf("retry bind after hidg verification failed: %w", err)
 		}
+		return 2, nil
 	}
 
-	return nil
+	return 1, nil
 }
 
 func (u *UsbGadget) bindController() error {
@@ -140,12 +151,69 @@ func (u *UsbGadget) SoftReconnect() error {
 	u.configLock.Lock()
 	defer u.configLock.Unlock()
 
+	return u.softReconnect()
+}
+
+// softReconnect requires configLock.
+func (u *UsbGadget) softReconnect() error {
 	if err := softDisconnect(u.udc); err != nil {
 		return err
 	}
 	// The host re-enumerates on reconnect, the same as after a rebind.
 	u.resetHidHandover()
 	return softConnect(u.udc)
+}
+
+// RecoveryView is what a recovery step decides on. It is read under the lock
+// that covers the step, so a mount, an eject or another reconnect cannot come
+// between the decision and the step.
+type RecoveryView struct {
+	State string
+	// MediumMounted is also true when the mounted image cannot be read.
+	MediumMounted bool
+}
+
+// recoveryView requires configLock.
+func (u *UsbGadget) recoveryView() RecoveryView {
+	return RecoveryView{State: u.GetUsbState(), MediumMounted: mediumMounted(u.GetMassStorageImage())}
+}
+
+// SoftReconnectIf cycles the pull-up unless admit refuses the current view.
+func (u *UsbGadget) SoftReconnectIf(admit func(RecoveryView) error) error {
+	u.configLock.Lock()
+	defer u.configLock.Unlock()
+
+	if err := admit(u.recoveryView()); err != nil {
+		return err
+	}
+	return u.softReconnect()
+}
+
+// RebindUsbIf rebinds the controller unless admit refuses the current view.
+// It reports how many times the controller was rebound.
+func (u *UsbGadget) RebindUsbIf(admit func(RecoveryView) error) (int, error) {
+	return u.countRebinds(admit, func() error {
+		return u.withHIDRebind(func() error { return u.rebindUsb(true) })
+	})
+}
+
+// UpdateGadgetConfigIf rewrites the gadget and rebinds the controller unless
+// admit refuses the current view. It reports how many times the controller
+// was rebound.
+func (u *UsbGadget) UpdateGadgetConfigIf(admit func(RecoveryView) error) (int, error) {
+	return u.countRebinds(admit, u.updateGadgetConfig)
+}
+
+func (u *UsbGadget) countRebinds(admit func(RecoveryView) error, step func() error) (int, error) {
+	u.configLock.Lock()
+	defer u.configLock.Unlock()
+
+	if err := admit(u.recoveryView()); err != nil {
+		return 0, err
+	}
+	before := u.controllerRebinds
+	err := step()
+	return u.controllerRebinds - before, err
 }
 
 func isHidgChardevHealthy() bool {
