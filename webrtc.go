@@ -1107,7 +1107,7 @@ func releaseVideo(reason string) {
 }
 
 func releaseVideoLocked(reason string) {
-	if !screenshotUntil.IsZero() || videoIdleTimer != nil || vncVideoHeld.Load() ||
+	if !screenshotUntil.IsZero() || screenshotOnce > 0 || videoIdleTimer != nil || vncVideoHeld.Load() ||
 		(getActiveSessions() > 0 && videoPausedBy == nil) {
 		return
 	}

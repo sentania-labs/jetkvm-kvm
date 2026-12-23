@@ -28,6 +28,8 @@ const (
 var (
 	screenshotMu    sync.Mutex
 	screenshotUntil time.Time
+	// screenshotOnce counts the captures of captureScreenshotOnce that hold the video.
+	screenshotOnce int
 )
 
 func startScreenshotVideo() bool {
@@ -89,12 +91,71 @@ func captureScreenshot(opts native.SnapshotOptions) (*native.Snapshot, error) {
 	opts.Timeout = screenshotStartTimeout
 	snapshot, err = nativeInstance.VideoSnapshot(opts)
 	if errors.Is(err, native.ErrSnapshotNoFrame) {
-		if state := lastVideoState; state.Error != "" {
-			return nil, fmt.Errorf("the connected computer sends no picture: %s", state.Error)
-		}
-		return nil, errors.New("the connected computer sends no picture")
+		return nil, screenshotNoPictureError()
 	}
 	return snapshot, err
+}
+
+func screenshotNoPictureError() error {
+	if state := hardwareVideoState(); state.Error != "" {
+		return fmt.Errorf("the connected computer sends no picture: %s", state.Error)
+	}
+	return errors.New("the connected computer sends no picture")
+}
+
+// captureScreenshotOnce takes one screenshot for a caller that takes no second one soon.
+// Unlike captureScreenshot it does not start video that a session has paused, it does not
+// lengthen the hold of captureScreenshot, and video that it starts stops when the capture
+// ends. It waits for a frame for at most wait.
+func captureScreenshotOnce(wait time.Duration) (*native.Snapshot, error) {
+	if osServicesOwnsVideo() {
+		return osServicesScreenshot(native.SnapshotOptions{}, 0)
+	}
+
+	deadline := time.Now().Add(wait)
+	snapshot, err := nativeInstance.VideoSnapshot(native.SnapshotOptions{Timeout: min(wait, screenshotFrameTimeout)})
+	if !errors.Is(err, native.ErrSnapshotNoFrame) {
+		return snapshot, err
+	}
+
+	wait = time.Until(deadline)
+	if wait <= 0 {
+		return nil, screenshotNoPictureError()
+	}
+	if !startScreenshotVideoOnce() {
+		return nil, errors.New("a screenshot is not available while a session has paused the video")
+	}
+	defer releaseScreenshotVideoOnce()
+	snapshot, err = nativeInstance.VideoSnapshot(native.SnapshotOptions{Timeout: wait})
+	if errors.Is(err, native.ErrSnapshotNoFrame) {
+		return nil, screenshotNoPictureError()
+	}
+	return snapshot, err
+}
+
+func startScreenshotVideoOnce() bool {
+	screenshotMu.Lock()
+	defer screenshotMu.Unlock()
+	videoPauseMu.Lock()
+	defer videoPauseMu.Unlock()
+	if videoPausedBy != nil {
+		return false
+	}
+
+	screenshotOnce++
+	stopVideoSleepModeTicker()
+	_ = setHostDisplayAdvertised(true, "screenshot", false)
+	_ = nativeInstance.VideoStart()
+	return true
+}
+
+func releaseScreenshotVideoOnce() {
+	screenshotMu.Lock()
+	defer screenshotMu.Unlock()
+	videoPauseMu.Lock()
+	defer videoPauseMu.Unlock()
+	screenshotOnce--
+	releaseVideoLocked("screenshot_done")
 }
 
 type screenView struct {
