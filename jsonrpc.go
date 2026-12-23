@@ -836,8 +836,18 @@ var factoryResetPaths = []string{
 	osServicesKeyPath,
 }
 
+// beginFactoryReset takes the lock the registration writers hold and retires a pending
+// enrollment, so it cannot store a credential into the config being deleted. It returns the unlock.
+func beginFactoryReset() func() {
+	localAccessMu.Lock()
+	cloudEnrollment.cancel()
+	return localAccessMu.Unlock
+}
+
 func rpcFactoryReset() error {
 	logger.Info().Msg("Factory reset initiated, removing all user data")
+
+	defer beginFactoryReset()()
 
 	if config.CloudToken != "" && config.CloudURL != "" {
 		if err := deregisterDevice(); err != nil {
@@ -1156,6 +1166,9 @@ func rpcSetCloudUrl(apiUrl string, appUrl string) error {
 		if err := keepRemoteWayIn(remoteWayCloud); err != nil {
 			return err
 		}
+	}
+	if currentCloudURL != apiUrl {
+		cloudEnrollment.cancel()
 	}
 	config.CloudURL = apiUrl
 	config.CloudAppURL = appUrl
@@ -1647,6 +1660,9 @@ var rpcHandlers = map[string]RPCHandler{
 	"getDeviceID":                {Func: rpcGetDeviceID, Role: APIRoleView},
 	"getDeviceCapabilities":      {Func: rpcGetDeviceCapabilities, Role: APIRoleView},
 	"deregisterDevice":           {Func: rpcDeregisterDevice},
+	"startCloudEnrollment":       {Func: rpcStartCloudEnrollment},
+	"getCloudEnrollmentState":    {Func: rpcGetCloudEnrollmentState},
+	"cancelCloudEnrollment":      {Func: rpcCancelCloudEnrollment},
 	"getCloudState":              {Func: rpcGetCloudState},
 	"getNetworkState":            {Func: rpcGetNetworkState},
 	"getNetworkSettings":         {Func: rpcGetNetworkSettings},

@@ -46,6 +46,16 @@ func oidcIssuerOrGoogle(issuer string) string {
 	return issuer
 }
 
+// usableCloudOIDCIssuer reports whether the issuer a cloud sent can be stored:
+// none at all, or an http(s) URL with a host. Adoption and enrollment both ask it.
+func usableCloudOIDCIssuer(issuer string) bool {
+	if issuer == "" {
+		return true
+	}
+	issuerURL, err := url.Parse(issuer)
+	return err == nil && (issuerURL.Scheme == "https" || issuerURL.Scheme == "http") && issuerURL.Host != ""
+}
+
 type cloudAdoptionCode struct {
 	mu      sync.Mutex
 	code    string
@@ -327,12 +337,9 @@ func handleCloudRegister(c *gin.Context) {
 		return
 	}
 
-	if tokenResp.OIDCIssuer != "" {
-		issuerURL, err := url.Parse(tokenResp.OIDCIssuer)
-		if err != nil || (issuerURL.Scheme != "https" && issuerURL.Scheme != "http") || issuerURL.Host == "" {
-			c.JSON(500, gin.H{"error": fmt.Sprintf("The cloud sent an OIDC issuer that is not an http(s) URL: %q", tokenResp.OIDCIssuer)})
-			return
-		}
+	if !usableCloudOIDCIssuer(tokenResp.OIDCIssuer) {
+		c.JSON(500, gin.H{"error": fmt.Sprintf("The cloud sent an OIDC issuer that is not an http(s) URL: %q", tokenResp.OIDCIssuer)})
+		return
 	}
 
 	issuer := oidcIssuerOrGoogle(tokenResp.OIDCIssuer)
@@ -355,17 +362,38 @@ func handleCloudRegister(c *gin.Context) {
 		return
 	}
 
-	config.CloudToken = tokenResp.SecretToken
-	config.GoogleIdentity = tokenResp.GoogleClientID + ":" + idToken.Subject
-	config.CloudOIDCIssuer = tokenResp.OIDCIssuer
-
-	// Save the updated configuration
-	if err := SaveConfig(); err != nil {
+	if err := adoptCloudRegistration(tokenResp.SecretToken, tokenResp.GoogleClientID+":"+idToken.Subject, tokenResp.OIDCIssuer); err != nil {
 		c.JSON(500, gin.H{"error": "Failed to save configuration"})
 		return
 	}
 
 	c.JSON(200, gin.H{"message": "Cloud registration successful"})
+}
+
+// adoptCloudRegistration stores a credential from the browser flow. It retires a pending
+// enrollment first, under the lock the other registration writers hold.
+func adoptCloudRegistration(secretToken string, googleIdentity string, oidcIssuer string) error {
+	localAccessMu.Lock()
+	defer localAccessMu.Unlock()
+	cloudEnrollment.cancel()
+	return storeCloudCredential(secretToken, googleIdentity, oidcIssuer)
+}
+
+// storeCloudCredential keeps the token the cloud issued to this device and the
+// OIDC issuer its sessions are checked against (empty means Google). The
+// websocket client picks the token up and connects. The caller holds localAccessMu.
+// When the config cannot be saved, the previous credential stays.
+func storeCloudCredential(secretToken string, googleIdentity string, oidcIssuer string) error {
+	previousToken, previousIdentity, previousIssuer := config.CloudToken, config.GoogleIdentity, config.CloudOIDCIssuer
+	config.CloudToken = secretToken
+	config.GoogleIdentity = googleIdentity
+	config.CloudOIDCIssuer = oidcIssuer
+
+	if err := SaveConfig(); err != nil {
+		config.CloudToken, config.GoogleIdentity, config.CloudOIDCIssuer = previousToken, previousIdentity, previousIssuer
+		return err
+	}
+	return nil
 }
 
 func disconnectCloud(reason error) {
@@ -644,6 +672,8 @@ func removeDeviceFromCloud(cloudURL string, cloudToken string) error {
 func rpcDeregisterDevice() error {
 	localAccessMu.Lock()
 	defer localAccessMu.Unlock()
+	// Even an attempt that fails retires a pending enrollment.
+	cloudEnrollment.cancel()
 	if err := keepRemoteWayIn(remoteWayCloud); err != nil {
 		return err
 	}
