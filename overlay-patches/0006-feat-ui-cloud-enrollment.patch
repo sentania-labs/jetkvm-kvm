@@ -1,0 +1,2986 @@
+From 9bb79faeb121f10d9077297ec3407a080a0251ca Mon Sep 17 00:00:00 2001
+From: overlay-build <overlay-build@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:32:22 -0600
+Subject: [PATCH] feat(ui): request cloud enrollment and add a device by code
+
+The cloud settings page of the device gets Request enrollment next to the sign-in adoption. It shows the code with a countdown and a Cancel, and reports an approved, rejected, expired or failed request. A pending code is read from the device, so it survives a reload. The request can send a still image of the connected screen, which is on by default.
+
+The waiting message names the cloud that got the code, not the one in the fields below. While a request waits, the sign-in adoption does nothing and says why. A failure that came from a cloud that answered is not blamed on the network. After an approval the page asks for the cloud state until the device says that it is adopted.
+
+Every request to the device has a deadline: useJsonRpc takes an optional timeout and answers the callback with an error when no reply comes. A start, a cancel or a state request without an answer says so and can be made again. The state is asked one request at a time, and not after the page is left.
+
+The cloud devices page gets Add device by code in two steps: find the device by its code, with the screen image when one was sent, then add it with an optional name. An unknown and an expired code get the same message, and a cloud without the lookup gets its own. A lookup or claim gives up after 15 seconds, and its answer is dropped when the form was closed or opened again in the meantime. An image that cannot be loaded shows Image not available.
+
+The lab device answers the three enrollment RPCs and the lookup, screen and claim routes. All 18 locales are updated.
+---
+ ui/localization/messages/cy.json              |  38 +
+ ui/localization/messages/da.json              |  38 +
+ ui/localization/messages/de.json              |  38 +
+ ui/localization/messages/en.json              |  38 +
+ ui/localization/messages/es.json              |  38 +
+ ui/localization/messages/fr.json              |  38 +
+ ui/localization/messages/it.json              |  38 +
+ ui/localization/messages/ja.json              |  38 +
+ ui/localization/messages/ko.json              |  38 +
+ ui/localization/messages/nb.json              |  38 +
+ ui/localization/messages/pt.json              |  38 +
+ ui/localization/messages/ru.json              |  38 +
+ ui/localization/messages/sk.json              |  38 +
+ ui/localization/messages/sv.json              |  38 +
+ ui/localization/messages/tr.json              |  38 +
+ ui/localization/messages/uk.json              |  38 +
+ ui/localization/messages/zh-tw.json           |  38 +
+ ui/localization/messages/zh.json              |  38 +
+ ui/src/components/AddDeviceByCode.tsx         | 325 +++++++++
+ ui/src/components/CloudEnrollment.tsx         | 336 +++++++++
+ ui/src/hooks/useJsonRpc.ts                    |  18 +-
+ ui/src/lab/device/device.ts                   |  62 +-
+ ui/src/lab/device/scenarios.ts                |  35 +
+ ui/src/lab/device/screen.ts                   |  15 +
+ ui/src/lab/device/state.ts                    |  18 +
+ ui/src/lab/registry.ts                        |   8 +
+ .../devices.$id.settings.access.cloud.tsx     |  73 +-
+ ui/src/routes/devices.tsx                     |  26 +-
+ ui/src/utils/cloudEnrollment.ts               |  53 ++
+ ui/tests/cloud-enrollment-ui.mjs              | 656 ++++++++++++++++++
+ ui/tests/cloud-enrollment.mjs                 |  57 ++
+ 31 files changed, 2343 insertions(+), 23 deletions(-)
+ create mode 100644 ui/src/components/AddDeviceByCode.tsx
+ create mode 100644 ui/src/components/CloudEnrollment.tsx
+ create mode 100644 ui/src/utils/cloudEnrollment.ts
+ create mode 100644 ui/tests/cloud-enrollment-ui.mjs
+ create mode 100644 ui/tests/cloud-enrollment.mjs
+
+diff --git a/ui/localization/messages/cy.json b/ui/localization/messages/cy.json
+index 96b5f134..d4f7168d 100644
+--- a/ui/localization/messages/cy.json
++++ b/ui/localization/messages/cy.json
+@@ -19,6 +19,24 @@
+     "access_description": "Sut mae'r JetKVM hwn wedi'i ddiogelu ar eich rhwydwaith.",
+     "access_disable_protection": "Tynnu cyfrinair",
+     "access_enable_password": "Gosod cyfrinair",
++    "access_enroll_adopt_blocked": "Mae cais cofrestru yn aros am gymeradwyaeth. Canslwch ef cyn ychwanegu'r JetKVM hwn drwy fewngofnodi.",
++    "access_enroll_approved_title": "Cymeradwyodd y cwmwl y JetKVM hwn. Wrthi'n cysylltu…",
++    "access_enroll_description": "Mae'r JetKVM hwn yn gofyn i'ch cwmwl am god byr. Rhowch y cod yn nangosfwrdd eich cwmwl i'w ychwanegu, heb fewngofnodi yma.",
++    "access_enroll_expired_description": "Ni wnaeth neb ei gymeradwyo mewn pryd.",
++    "access_enroll_expired_title": "Daeth y cod i ben.",
++    "access_enroll_expires_in": "Yn dod i ben ymhen {time}.",
++    "access_enroll_failed_description": "Gwiriwch URL API'r cwmwl a rhwydwaith y JetKVM hwn, yna ceisiwch eto.",
++    "access_enroll_failed_title": "Methu cyrraedd y cwmwl.",
++    "access_enroll_new_code": "Gofyn am god newydd",
++    "access_enroll_no_answer": "Nid atebodd y JetKVM hwn mewn pryd.",
++    "access_enroll_pending_title": "Rhowch y cod hwn yn nangosfwrdd eich cwmwl",
++    "access_enroll_refused_title": "Ni lwyddodd y cais.",
++    "access_enroll_rejected_description": "Ni wnaeth neb ychwanegu'r JetKVM hwn. Gallwch ofyn eto.",
++    "access_enroll_rejected_title": "Gwrthododd y cwmwl y cais hwn.",
++    "access_enroll_screen_sent": "Anfonwyd llun llonydd o'r sgrin gysylltiedig gyda'r cais hwn fel y gall y cymeradwywr adnabod y ddyfais hon.",
++    "access_enroll_send_screen": "Anfon llun llonydd o'r sgrin gysylltiedig",
++    "access_enroll_title": "Gofyn am gofrestru",
++    "access_enroll_waiting": "Yn aros am gymeradwyaeth ar {host}.",
+     "access_extra_hostnames_description": "Heb gyfrinair, dim ond i'w enwau ei hun ac i'r rhain y mae'r JetKVM hwn yn ymateb.",
+     "access_extra_hostnames_label": "Un enw ar bob llinell",
+     "access_extra_hostnames_save": "Cadw enwau",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "Nid oes testun ar eich clipfwrdd i'w ludo",
+     "clipboard_too_large": "Mae'r testun yn fwy nag y mae'r clipfwrdd pell yn ei dderbyn: 64 KB, neu lai gyda nodau rheoli",
+     "close": "Cau",
++    "cloud_enroll_add": "Ychwanegu dyfais â chod",
++    "cloud_enroll_add_device": "Ychwanegu dyfais",
++    "cloud_enroll_added": "Ychwanegwyd \"{name}\". Mae'n ymddangos yn eich dyfeisiau nawr.",
++    "cloud_enroll_already_adopted": "Mae'r ddyfais hon eisoes mewn cyfrif cwmwl.",
++    "cloud_enroll_asked": "Gofynnwyd {time}",
++    "cloud_enroll_code_hint": "Mae priflythrennau a'r cysylltnod yn ddewisol.",
++    "cloud_enroll_code_label": "Cod",
++    "cloud_enroll_device_id": "ID y ddyfais",
++    "cloud_enroll_failed": "Ni dderbyniodd y cwmwl y cais: {error}",
++    "cloud_enroll_find": "Canfod y ddyfais",
++    "cloud_enroll_instructions": "Ar y ddyfais, agorwch Gosodiadau, Mynediad o bell, Cwmwl JetKVM a dewiswch Gofyn am gofrestru. Rhowch y cod sy'n ymddangos.",
++    "cloud_enroll_invalid": "Nid yw'r cod hwnnw'n ddilys, neu mae wedi dod i ben. Gwiriwch y cod ar y ddyfais, neu gofynnwch am un newydd.",
++    "cloud_enroll_name_label": "Enw (dewisol)",
++    "cloud_enroll_no_answer": "Nid atebodd y cwmwl mewn pryd. Rhowch gynnig arall arni.",
++    "cloud_enroll_no_lookup": "Ni all y cwmwl hwn chwilio am ddyfais yn ôl ei chod. Mae angen fersiwn mwy diweddar o feddalwedd y cwmwl.",
++    "cloud_enroll_rate_limited": "Gormod o gynigion. Arhoswch funud a cheisiwch eto.",
++    "cloud_enroll_screen_alt": "Y sgrin gysylltiedig pan ofynnodd y ddyfais",
++    "cloud_enroll_screen_at": "Y sgrin am {time}",
++    "cloud_enroll_screen_unavailable": "Nid yw'r ddelwedd ar gael",
++    "cloud_enroll_step": "Cam {step} o {total}",
+     "cloud_kvms": "KVMs Cwmwl",
+     "cloud_kvms_description": "Rheoli eich KVMs cwmwl a chysylltu â nhw'n ddiogel.",
+     "cloud_kvms_no_devices": "Dim dyfeisiau wedi'u canfod",
+diff --git a/ui/localization/messages/da.json b/ui/localization/messages/da.json
+index a985b7fc..fcd36b8e 100644
+--- a/ui/localization/messages/da.json
++++ b/ui/localization/messages/da.json
+@@ -19,6 +19,24 @@
+     "access_description": "Sådan er denne JetKVM beskyttet på dit netværk.",
+     "access_disable_protection": "Fjern adgangskode",
+     "access_enable_password": "Angiv adgangskode",
++    "access_enroll_adopt_blocked": "En tilmeldingsanmodning venter på godkendelse. Annuller den, før du tilføjer denne JetKVM ved at logge ind.",
++    "access_enroll_approved_title": "Skyen godkendte denne JetKVM. Opretter forbindelse…",
++    "access_enroll_description": "Denne JetKVM beder din cloud om en kort kode. Indtast koden i dit cloud-dashboard for at tilføje den, uden at logge ind her.",
++    "access_enroll_expired_description": "Ingen godkendte den i tide.",
++    "access_enroll_expired_title": "Koden er udløbet.",
++    "access_enroll_expires_in": "Udløber om {time}.",
++    "access_enroll_failed_description": "Tjek Cloud API-URL'en og denne JetKVM's netværk, og prøv igen.",
++    "access_enroll_failed_title": "Kunne ikke nå clouden.",
++    "access_enroll_new_code": "Anmod om en ny kode",
++    "access_enroll_no_answer": "Denne JetKVM svarede ikke i tide.",
++    "access_enroll_pending_title": "Indtast denne kode i dit cloud-dashboard",
++    "access_enroll_refused_title": "Anmodningen gik ikke igennem.",
++    "access_enroll_rejected_description": "Ingen tilføjede denne JetKVM. Du kan anmode igen.",
++    "access_enroll_rejected_title": "Clouden afviste anmodningen.",
++    "access_enroll_screen_sent": "Et stillbillede af den tilsluttede skærm blev sendt med anmodningen, så godkenderen kan genkende denne enhed.",
++    "access_enroll_send_screen": "Send et stillbillede af den tilsluttede skærm",
++    "access_enroll_title": "Anmod om tilmelding",
++    "access_enroll_waiting": "Venter på godkendelse på {host}.",
+     "access_extra_hostnames_description": "Uden adgangskode svarer denne JetKVM kun på sine egne navne og disse.",
+     "access_extra_hostnames_label": "Ét navn pr. linje",
+     "access_extra_hostnames_save": "Gem navne",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "Din udklipsholder indeholder ingen tekst at indsætte",
+     "clipboard_too_large": "Teksten er større, end fjernudklipsholderen accepterer: 64 KB, eller mindre med kontroltegn",
+     "close": "Luk",
++    "cloud_enroll_add": "Tilføj enhed med kode",
++    "cloud_enroll_add_device": "Tilføj enhed",
++    "cloud_enroll_added": "\"{name}\" er tilføjet. Den vises nu blandt dine enheder.",
++    "cloud_enroll_already_adopted": "Denne enhed er allerede på en cloud-konto.",
++    "cloud_enroll_asked": "Anmodet {time}",
++    "cloud_enroll_code_hint": "Store bogstaver og bindestregen er valgfrie.",
++    "cloud_enroll_code_label": "Kode",
++    "cloud_enroll_device_id": "Enheds-id",
++    "cloud_enroll_failed": "Clouden accepterede ikke anmodningen: {error}",
++    "cloud_enroll_find": "Find enhed",
++    "cloud_enroll_instructions": "Åbn Indstillinger, Fjernadgang, JetKVM Cloud på enheden, og vælg Anmod om tilmelding. Indtast den kode, der vises.",
++    "cloud_enroll_invalid": "Koden er ikke gyldig, eller den er udløbet. Tjek koden på enheden, eller anmod om en ny.",
++    "cloud_enroll_name_label": "Navn (valgfrit)",
++    "cloud_enroll_no_answer": "Skyen svarede ikke i tide. Prøv igen.",
++    "cloud_enroll_no_lookup": "Denne sky kan ikke slå en enhed op ud fra dens kode. Den kræver en nyere version af skysoftwaren.",
++    "cloud_enroll_rate_limited": "For mange forsøg. Vent et minut, og prøv igen.",
++    "cloud_enroll_screen_alt": "Den tilsluttede skærm, da enheden anmodede",
++    "cloud_enroll_screen_at": "Skærm kl. {time}",
++    "cloud_enroll_screen_unavailable": "Billedet er ikke tilgængeligt",
++    "cloud_enroll_step": "Trin {step} af {total}",
+     "cloud_kvms": "Cloud KVM'er",
+     "cloud_kvms_description": "Administrer dine cloud-KVM'er, og opret forbindelse til dem sikkert.",
+     "cloud_kvms_no_devices": "Ingen enheder fundet",
+diff --git a/ui/localization/messages/de.json b/ui/localization/messages/de.json
+index ff105d57..48365c60 100644
+--- a/ui/localization/messages/de.json
++++ b/ui/localization/messages/de.json
+@@ -19,6 +19,24 @@
+     "access_description": "Wie dieser JetKVM in Ihrem Netzwerk geschützt ist.",
+     "access_disable_protection": "Passwort entfernen",
+     "access_enable_password": "Passwort festlegen",
++    "access_enroll_adopt_blocked": "Eine Registrierungsanfrage wartet auf Genehmigung. Brechen Sie sie ab, bevor Sie dieses JetKVM per Anmeldung hinzufügen.",
++    "access_enroll_approved_title": "Die Cloud hat dieses JetKVM genehmigt. Verbindung wird hergestellt…",
++    "access_enroll_description": "Dieser JetKVM fordert von Ihrer Cloud einen kurzen Code an. Geben Sie den Code im Dashboard Ihrer Cloud ein, um ihn hinzuzufügen. Eine Anmeldung ist hier nicht nötig.",
++    "access_enroll_expired_description": "Niemand hat ihn rechtzeitig genehmigt.",
++    "access_enroll_expired_title": "Der Code ist abgelaufen.",
++    "access_enroll_expires_in": "Läuft in {time} ab.",
++    "access_enroll_failed_description": "Prüfen Sie die Cloud-API-URL und das Netzwerk dieses JetKVM und versuchen Sie es erneut.",
++    "access_enroll_failed_title": "Die Cloud ist nicht erreichbar.",
++    "access_enroll_new_code": "Neuen Code anfordern",
++    "access_enroll_no_answer": "Dieses JetKVM hat nicht rechtzeitig geantwortet.",
++    "access_enroll_pending_title": "Geben Sie diesen Code im Dashboard Ihrer Cloud ein",
++    "access_enroll_refused_title": "Die Anfrage ist nicht durchgegangen.",
++    "access_enroll_rejected_description": "Niemand hat diesen JetKVM hinzugefügt. Sie können erneut anfragen.",
++    "access_enroll_rejected_title": "Die Cloud hat diese Anfrage abgelehnt.",
++    "access_enroll_screen_sent": "Mit dieser Anfrage wurde ein Standbild des angeschlossenen Bildschirms gesendet, damit die genehmigende Person dieses Gerät erkennt.",
++    "access_enroll_send_screen": "Standbild des angeschlossenen Bildschirms senden",
++    "access_enroll_title": "Registrierung anfordern",
++    "access_enroll_waiting": "Warten auf Genehmigung bei {host}.",
+     "access_extra_hostnames_description": "Ohne Passwort antwortet dieser JetKVM nur unter seinen eigenen Namen und diesen.",
+     "access_extra_hostnames_label": "Ein Name pro Zeile",
+     "access_extra_hostnames_save": "Namen speichern",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "Ihre Zwischenablage enthält keinen Text zum Einfügen",
+     "clipboard_too_large": "Der Text ist größer, als die entfernte Zwischenablage annimmt: 64 KB, mit Steuerzeichen weniger",
+     "close": "Schließen",
++    "cloud_enroll_add": "Gerät per Code hinzufügen",
++    "cloud_enroll_add_device": "Gerät hinzufügen",
++    "cloud_enroll_added": "„{name}“ wurde hinzugefügt. Das Gerät erscheint jetzt in Ihren Geräten.",
++    "cloud_enroll_already_adopted": "Dieses Gerät ist bereits in einem Cloud-Konto.",
++    "cloud_enroll_asked": "Angefragt {time}",
++    "cloud_enroll_code_hint": "Großbuchstaben und der Bindestrich sind optional.",
++    "cloud_enroll_code_label": "Code",
++    "cloud_enroll_device_id": "Geräte-ID",
++    "cloud_enroll_failed": "Die Cloud hat die Anfrage nicht angenommen: {error}",
++    "cloud_enroll_find": "Gerät suchen",
++    "cloud_enroll_instructions": "Öffnen Sie auf dem Gerät Einstellungen, Fernzugriff, JetKVM Cloud und wählen Sie Registrierung anfordern. Geben Sie den angezeigten Code ein.",
++    "cloud_enroll_invalid": "Dieser Code ist ungültig oder abgelaufen. Prüfen Sie den Code auf dem Gerät oder fordern Sie einen neuen an.",
++    "cloud_enroll_name_label": "Name (optional)",
++    "cloud_enroll_no_answer": "Die Cloud hat nicht rechtzeitig geantwortet. Versuchen Sie es erneut.",
++    "cloud_enroll_no_lookup": "Diese Cloud kann ein Gerät nicht anhand seines Codes finden. Sie benötigt eine neuere Version der Cloud-Software.",
++    "cloud_enroll_rate_limited": "Zu viele Versuche. Warten Sie eine Minute und versuchen Sie es erneut.",
++    "cloud_enroll_screen_alt": "Der angeschlossene Bildschirm zum Zeitpunkt der Anfrage",
++    "cloud_enroll_screen_at": "Bildschirm um {time}",
++    "cloud_enroll_screen_unavailable": "Bild nicht verfügbar",
++    "cloud_enroll_step": "Schritt {step} von {total}",
+     "cloud_kvms": "Cloud-KVMs",
+     "cloud_kvms_description": "Verwalten Sie Ihre Cloud-KVMs und stellen Sie eine sichere Verbindung zu ihnen her.",
+     "cloud_kvms_no_devices": "Keine Geräte gefunden",
+diff --git a/ui/localization/messages/en.json b/ui/localization/messages/en.json
+index 658769b0..8eac1613 100644
+--- a/ui/localization/messages/en.json
++++ b/ui/localization/messages/en.json
+@@ -19,6 +19,24 @@
+     "access_description": "How this JetKVM is protected on your network.",
+     "access_disable_protection": "Remove password",
+     "access_enable_password": "Set password",
++    "access_enroll_adopt_blocked": "An enrollment request is waiting for approval. Cancel it before you add this JetKVM by signing in.",
++    "access_enroll_approved_title": "The cloud approved this JetKVM. Connecting…",
++    "access_enroll_description": "This JetKVM asks your cloud for a short code. Enter the code in your cloud dashboard to add it, no sign-in needed here.",
++    "access_enroll_expired_description": "Nobody approved it in time.",
++    "access_enroll_expired_title": "The code expired.",
++    "access_enroll_expires_in": "Expires in {time}.",
++    "access_enroll_failed_description": "Check the Cloud API URL and this JetKVM's network, then try again.",
++    "access_enroll_failed_title": "Could not reach the cloud.",
++    "access_enroll_new_code": "Request a new code",
++    "access_enroll_no_answer": "This JetKVM did not answer in time.",
++    "access_enroll_pending_title": "Enter this code in your cloud dashboard",
++    "access_enroll_refused_title": "The request did not go through.",
++    "access_enroll_rejected_description": "Nobody added this JetKVM. You can ask again.",
++    "access_enroll_rejected_title": "The cloud rejected this request.",
++    "access_enroll_screen_sent": "A still image of the connected screen was sent with this request so the approver can recognize this device.",
++    "access_enroll_send_screen": "Send a still image of the connected screen",
++    "access_enroll_title": "Request enrollment",
++    "access_enroll_waiting": "Waiting for approval on {host}.",
+     "access_extra_hostnames_description": "Without a password, this JetKVM answers only to its own names and these.",
+     "access_extra_hostnames_label": "One name per line",
+     "access_extra_hostnames_save": "Save names",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "Your clipboard holds no text to paste",
+     "clipboard_too_large": "The text is larger than the remote clipboard accepts: 64 KB, or less with control characters",
+     "close": "Close",
++    "cloud_enroll_add": "Add device by code",
++    "cloud_enroll_add_device": "Add device",
++    "cloud_enroll_added": "Added \"{name}\". It shows in your devices now.",
++    "cloud_enroll_already_adopted": "This device is already in a cloud account.",
++    "cloud_enroll_asked": "Asked {time}",
++    "cloud_enroll_code_hint": "Capital letters and the dash are optional.",
++    "cloud_enroll_code_label": "Code",
++    "cloud_enroll_device_id": "Device ID",
++    "cloud_enroll_failed": "The cloud did not accept the request: {error}",
++    "cloud_enroll_find": "Find device",
++    "cloud_enroll_instructions": "On the device, open Settings, Remote access, JetKVM Cloud and choose Request enrollment. Enter the code it shows.",
++    "cloud_enroll_invalid": "That code is not valid, or it has expired. Check the code on the device, or request a new one.",
++    "cloud_enroll_name_label": "Name (optional)",
++    "cloud_enroll_no_answer": "The cloud did not answer in time. Try again.",
++    "cloud_enroll_no_lookup": "This cloud cannot look up a device by its code. It needs a newer version of the cloud software.",
++    "cloud_enroll_rate_limited": "Too many attempts. Wait a minute and try again.",
++    "cloud_enroll_screen_alt": "The connected screen when the device asked",
++    "cloud_enroll_screen_at": "Screen at {time}",
++    "cloud_enroll_screen_unavailable": "Image not available",
++    "cloud_enroll_step": "Step {step} of {total}",
+     "cloud_kvms": "Cloud KVMs",
+     "cloud_kvms_description": "Manage your cloud KVMs and connect to them securely.",
+     "cloud_kvms_no_devices": "No devices found",
+diff --git a/ui/localization/messages/es.json b/ui/localization/messages/es.json
+index b9acb174..bd5a906b 100644
+--- a/ui/localization/messages/es.json
++++ b/ui/localization/messages/es.json
+@@ -19,6 +19,24 @@
+     "access_description": "Cómo se protege este JetKVM en su red.",
+     "access_disable_protection": "Quitar contraseña",
+     "access_enable_password": "Establecer contraseña",
++    "access_enroll_adopt_blocked": "Hay una solicitud de inscripción a la espera de aprobación. Cancélela antes de añadir este JetKVM iniciando sesión.",
++    "access_enroll_approved_title": "La nube aprobó este JetKVM. Conectando…",
++    "access_enroll_description": "Este JetKVM pide un código corto a su nube. Introduzca el código en el panel de su nube para añadirlo, sin iniciar sesión aquí.",
++    "access_enroll_expired_description": "Nadie lo aprobó a tiempo.",
++    "access_enroll_expired_title": "El código caducó.",
++    "access_enroll_expires_in": "Caduca en {time}.",
++    "access_enroll_failed_description": "Compruebe la URL de la API de Cloud y la red de este JetKVM, y vuelva a intentarlo.",
++    "access_enroll_failed_title": "No se pudo conectar con la nube.",
++    "access_enroll_new_code": "Solicitar un código nuevo",
++    "access_enroll_no_answer": "Este JetKVM no respondió a tiempo.",
++    "access_enroll_pending_title": "Introduzca este código en el panel de su nube",
++    "access_enroll_refused_title": "La solicitud no se completó.",
++    "access_enroll_rejected_description": "Nadie añadió este JetKVM. Puede volver a solicitarlo.",
++    "access_enroll_rejected_title": "La nube rechazó esta solicitud.",
++    "access_enroll_screen_sent": "Con esta solicitud se envió una imagen fija de la pantalla conectada para que quien la apruebe reconozca este dispositivo.",
++    "access_enroll_send_screen": "Enviar una imagen fija de la pantalla conectada",
++    "access_enroll_title": "Solicitar inscripción",
++    "access_enroll_waiting": "Esperando la aprobación en {host}.",
+     "access_extra_hostnames_description": "Sin contraseña, este JetKVM solo responde a sus propios nombres y a estos.",
+     "access_extra_hostnames_label": "Un nombre por línea",
+     "access_extra_hostnames_save": "Guardar nombres",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "Su portapapeles no contiene texto para pegar",
+     "clipboard_too_large": "El texto supera lo que admite el portapapeles remoto: 64 KB, o menos con caracteres de control",
+     "close": "Cerrar",
++    "cloud_enroll_add": "Añadir dispositivo con código",
++    "cloud_enroll_add_device": "Añadir dispositivo",
++    "cloud_enroll_added": "Se añadió «{name}». Ya aparece en sus dispositivos.",
++    "cloud_enroll_already_adopted": "Este dispositivo ya está en una cuenta de la nube.",
++    "cloud_enroll_asked": "Solicitado {time}",
++    "cloud_enroll_code_hint": "Las mayúsculas y el guion son opcionales.",
++    "cloud_enroll_code_label": "Código",
++    "cloud_enroll_device_id": "ID del dispositivo",
++    "cloud_enroll_failed": "La nube no aceptó la solicitud: {error}",
++    "cloud_enroll_find": "Buscar dispositivo",
++    "cloud_enroll_instructions": "En el dispositivo, abra Ajustes, Acceso remoto, Nube JetKVM y elija Solicitar inscripción. Introduzca el código que aparece.",
++    "cloud_enroll_invalid": "Ese código no es válido o ha caducado. Compruebe el código en el dispositivo o solicite uno nuevo.",
++    "cloud_enroll_name_label": "Nombre (opcional)",
++    "cloud_enroll_no_answer": "La nube no respondió a tiempo. Inténtelo de nuevo.",
++    "cloud_enroll_no_lookup": "Esta nube no puede buscar un dispositivo por su código. Necesita una versión más reciente del software de la nube.",
++    "cloud_enroll_rate_limited": "Demasiados intentos. Espere un minuto y vuelva a intentarlo.",
++    "cloud_enroll_screen_alt": "La pantalla conectada cuando el dispositivo hizo la solicitud",
++    "cloud_enroll_screen_at": "Pantalla a las {time}",
++    "cloud_enroll_screen_unavailable": "Imagen no disponible",
++    "cloud_enroll_step": "Paso {step} de {total}",
+     "cloud_kvms": "KVM en la nube",
+     "cloud_kvms_description": "Administre sus KVM en la nube y conéctese a ellos de forma segura.",
+     "cloud_kvms_no_devices": "No se encontraron dispositivos",
+diff --git a/ui/localization/messages/fr.json b/ui/localization/messages/fr.json
+index a3a81a21..fc57be29 100644
+--- a/ui/localization/messages/fr.json
++++ b/ui/localization/messages/fr.json
+@@ -19,6 +19,24 @@
+     "access_description": "Comment ce JetKVM est protégé sur votre réseau.",
+     "access_disable_protection": "Supprimer le mot de passe",
+     "access_enable_password": "Définir un mot de passe",
++    "access_enroll_adopt_blocked": "Une demande d'inscription attend une approbation. Annulez-la avant d'ajouter ce JetKVM en vous connectant.",
++    "access_enroll_approved_title": "Le cloud a approuvé ce JetKVM. Connexion…",
++    "access_enroll_description": "Ce JetKVM demande un code court à votre cloud. Saisissez le code dans le tableau de bord de votre cloud pour l'ajouter, sans vous connecter ici.",
++    "access_enroll_expired_description": "Personne ne l'a approuvé à temps.",
++    "access_enroll_expired_title": "Le code a expiré.",
++    "access_enroll_expires_in": "Expire dans {time}.",
++    "access_enroll_failed_description": "Vérifiez l'URL de l'API Cloud et le réseau de ce JetKVM, puis réessayez.",
++    "access_enroll_failed_title": "Impossible de joindre le cloud.",
++    "access_enroll_new_code": "Demander un nouveau code",
++    "access_enroll_no_answer": "Ce JetKVM n'a pas répondu à temps.",
++    "access_enroll_pending_title": "Saisissez ce code dans le tableau de bord de votre cloud",
++    "access_enroll_refused_title": "La demande n'a pas abouti.",
++    "access_enroll_rejected_description": "Personne n'a ajouté ce JetKVM. Vous pouvez refaire une demande.",
++    "access_enroll_rejected_title": "Le cloud a refusé cette demande.",
++    "access_enroll_screen_sent": "Une image fixe de l'écran connecté a été envoyée avec cette demande pour que la personne qui l'approuve reconnaisse cet appareil.",
++    "access_enroll_send_screen": "Envoyer une image fixe de l'écran connecté",
++    "access_enroll_title": "Demander l'inscription",
++    "access_enroll_waiting": "En attente d'approbation sur {host}.",
+     "access_extra_hostnames_description": "Sans mot de passe, ce JetKVM ne répond que sous ses propres noms et ceux-ci.",
+     "access_extra_hostnames_label": "Un nom par ligne",
+     "access_extra_hostnames_save": "Enregistrer les noms",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "Votre presse-papiers ne contient pas de texte à coller",
+     "clipboard_too_large": "Le texte dépasse la taille acceptée par le presse-papiers distant : 64 Ko, ou moins avec des caractères de contrôle",
+     "close": "Fermer",
++    "cloud_enroll_add": "Ajouter un appareil par code",
++    "cloud_enroll_add_device": "Ajouter l'appareil",
++    "cloud_enroll_added": "« {name} » a été ajouté. Il apparaît maintenant dans vos appareils.",
++    "cloud_enroll_already_adopted": "Cet appareil est déjà dans un compte cloud.",
++    "cloud_enroll_asked": "Demandé {time}",
++    "cloud_enroll_code_hint": "Les majuscules et le tiret sont facultatifs.",
++    "cloud_enroll_code_label": "Code",
++    "cloud_enroll_device_id": "ID de l'appareil",
++    "cloud_enroll_failed": "Le cloud n'a pas accepté la demande : {error}",
++    "cloud_enroll_find": "Rechercher l'appareil",
++    "cloud_enroll_instructions": "Sur l'appareil, ouvrez Paramètres, Accès à distance, JetKVM Cloud et choisissez Demander l'inscription. Saisissez le code affiché.",
++    "cloud_enroll_invalid": "Ce code n'est pas valide ou a expiré. Vérifiez le code sur l'appareil ou demandez-en un nouveau.",
++    "cloud_enroll_name_label": "Nom (facultatif)",
++    "cloud_enroll_no_answer": "Le cloud n'a pas répondu à temps. Réessayez.",
++    "cloud_enroll_no_lookup": "Ce cloud ne peut pas rechercher un appareil par son code. Il lui faut une version plus récente du logiciel cloud.",
++    "cloud_enroll_rate_limited": "Trop de tentatives. Patientez une minute, puis réessayez.",
++    "cloud_enroll_screen_alt": "L'écran connecté au moment de la demande",
++    "cloud_enroll_screen_at": "Écran à {time}",
++    "cloud_enroll_screen_unavailable": "Image non disponible",
++    "cloud_enroll_step": "Étape {step} sur {total}",
+     "cloud_kvms": "KVM Cloud",
+     "cloud_kvms_description": "Gérez vos KVM cloud et connectez-vous à eux en toute sécurité.",
+     "cloud_kvms_no_devices": "Aucun appareil trouvé",
+diff --git a/ui/localization/messages/it.json b/ui/localization/messages/it.json
+index bfb1d581..04df178e 100644
+--- a/ui/localization/messages/it.json
++++ b/ui/localization/messages/it.json
+@@ -19,6 +19,24 @@
+     "access_description": "Come è protetto questo JetKVM sulla tua rete.",
+     "access_disable_protection": "Rimuovi password",
+     "access_enable_password": "Imposta password",
++    "access_enroll_adopt_blocked": "Una richiesta di registrazione è in attesa di approvazione. Annullala prima di aggiungere questo JetKVM effettuando l'accesso.",
++    "access_enroll_approved_title": "Il cloud ha approvato questo JetKVM. Connessione in corso…",
++    "access_enroll_description": "Questo JetKVM chiede un codice breve al tuo cloud. Inserisci il codice nella dashboard del tuo cloud per aggiungerlo, senza accedere da qui.",
++    "access_enroll_expired_description": "Nessuno lo ha approvato in tempo.",
++    "access_enroll_expired_title": "Il codice è scaduto.",
++    "access_enroll_expires_in": "Scade tra {time}.",
++    "access_enroll_failed_description": "Controlla l'URL dell'API cloud e la rete di questo JetKVM, poi riprova.",
++    "access_enroll_failed_title": "Impossibile raggiungere il cloud.",
++    "access_enroll_new_code": "Richiedi un nuovo codice",
++    "access_enroll_no_answer": "Questo JetKVM non ha risposto in tempo.",
++    "access_enroll_pending_title": "Inserisci questo codice nella dashboard del tuo cloud",
++    "access_enroll_refused_title": "La richiesta non è andata a buon fine.",
++    "access_enroll_rejected_description": "Nessuno ha aggiunto questo JetKVM. Puoi fare una nuova richiesta.",
++    "access_enroll_rejected_title": "Il cloud ha rifiutato questa richiesta.",
++    "access_enroll_screen_sent": "Con questa richiesta è stata inviata un'immagine fissa dello schermo collegato, così chi approva può riconoscere questo dispositivo.",
++    "access_enroll_send_screen": "Invia un'immagine fissa dello schermo collegato",
++    "access_enroll_title": "Richiedi registrazione",
++    "access_enroll_waiting": "In attesa di approvazione su {host}.",
+     "access_extra_hostnames_description": "Senza password, questo JetKVM risponde solo ai propri nomi e a questi.",
+     "access_extra_hostnames_label": "Un nome per riga",
+     "access_extra_hostnames_save": "Salva nomi",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "I tuoi appunti non contengono testo da incollare",
+     "clipboard_too_large": "Il testo supera la dimensione accettata dagli appunti remoti: 64 KB, o meno con caratteri di controllo",
+     "close": "Chiudi",
++    "cloud_enroll_add": "Aggiungi dispositivo con codice",
++    "cloud_enroll_add_device": "Aggiungi dispositivo",
++    "cloud_enroll_added": "\"{name}\" è stato aggiunto. Ora compare tra i tuoi dispositivi.",
++    "cloud_enroll_already_adopted": "Questo dispositivo è già in un account cloud.",
++    "cloud_enroll_asked": "Richiesto {time}",
++    "cloud_enroll_code_hint": "Le maiuscole e il trattino sono facoltativi.",
++    "cloud_enroll_code_label": "Codice",
++    "cloud_enroll_device_id": "ID del dispositivo",
++    "cloud_enroll_failed": "Il cloud non ha accettato la richiesta: {error}",
++    "cloud_enroll_find": "Trova dispositivo",
++    "cloud_enroll_instructions": "Sul dispositivo, apri Impostazioni, Accesso remoto, JetKVM Cloud e scegli Richiedi registrazione. Inserisci il codice mostrato.",
++    "cloud_enroll_invalid": "Il codice non è valido oppure è scaduto. Controlla il codice sul dispositivo o richiedine uno nuovo.",
++    "cloud_enroll_name_label": "Nome (facoltativo)",
++    "cloud_enroll_no_answer": "Il cloud non ha risposto in tempo. Riprova.",
++    "cloud_enroll_no_lookup": "Questo cloud non può cercare un dispositivo tramite il suo codice. Serve una versione più recente del software del cloud.",
++    "cloud_enroll_rate_limited": "Troppi tentativi. Attendi un minuto e riprova.",
++    "cloud_enroll_screen_alt": "Lo schermo collegato al momento della richiesta",
++    "cloud_enroll_screen_at": "Schermo alle {time}",
++    "cloud_enroll_screen_unavailable": "Immagine non disponibile",
++    "cloud_enroll_step": "Passaggio {step} di {total}",
+     "cloud_kvms": "KVM cloud",
+     "cloud_kvms_description": "Gestisci i tuoi KVM cloud e connettiti ad essi in modo sicuro.",
+     "cloud_kvms_no_devices": "Nessun dispositivo trovato",
+diff --git a/ui/localization/messages/ja.json b/ui/localization/messages/ja.json
+index 29108efa..213b3f29 100644
+--- a/ui/localization/messages/ja.json
++++ b/ui/localization/messages/ja.json
+@@ -19,6 +19,24 @@
+     "access_description": "ネットワーク上でこのJetKVMを保護する方法。",
+     "access_disable_protection": "パスワードを削除",
+     "access_enable_password": "パスワードを設定",
++    "access_enroll_adopt_blocked": "登録リクエストが承認待ちです。サインインしてこの JetKVM を追加する前に、リクエストをキャンセルしてください。",
++    "access_enroll_approved_title": "クラウドがこの JetKVM を承認しました。接続中…",
++    "access_enroll_description": "このJetKVMがクラウドに短いコードを要求します。クラウドのダッシュボードにコードを入力すると追加され、ここでサインインする必要はありません。",
++    "access_enroll_expired_description": "時間内に承認されませんでした。",
++    "access_enroll_expired_title": "コードの有効期限が切れました。",
++    "access_enroll_expires_in": "{time} 後に期限切れになります。",
++    "access_enroll_failed_description": "クラウドAPI URLとこのJetKVMのネットワークを確認して、もう一度お試しください。",
++    "access_enroll_failed_title": "クラウドに接続できませんでした。",
++    "access_enroll_new_code": "新しいコードをリクエスト",
++    "access_enroll_no_answer": "この JetKVM から時間内に応答がありませんでした。",
++    "access_enroll_pending_title": "クラウドのダッシュボードにこのコードを入力してください",
++    "access_enroll_refused_title": "リクエストは受け付けられませんでした。",
++    "access_enroll_rejected_description": "このJetKVMは追加されませんでした。もう一度リクエストできます。",
++    "access_enroll_rejected_title": "クラウドがこのリクエストを拒否しました。",
++    "access_enroll_screen_sent": "承認者がこのデバイスを見分けられるよう、接続中の画面の静止画をこのリクエストと一緒に送信しました。",
++    "access_enroll_send_screen": "接続中の画面の静止画を送信する",
++    "access_enroll_title": "登録をリクエスト",
++    "access_enroll_waiting": "{host} での承認を待っています。",
+     "access_extra_hostnames_description": "パスワードが未設定の間、このJetKVMは自身の名前とここに入力した名前にのみ応答します。",
+     "access_extra_hostnames_label": "1行に1つの名前",
+     "access_extra_hostnames_save": "名前を保存",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "クリップボードに貼り付けるテキストがありません",
+     "clipboard_too_large": "テキストがリモートクリップボードの上限を超えています: 64 KB（制御文字を含む場合はそれ未満）",
+     "close": "閉じる",
++    "cloud_enroll_add": "コードでデバイスを追加",
++    "cloud_enroll_add_device": "デバイスを追加",
++    "cloud_enroll_added": "「{name}」を追加しました。デバイス一覧に表示されます。",
++    "cloud_enroll_already_adopted": "このデバイスはすでにクラウドアカウントに登録されています。",
++    "cloud_enroll_asked": "リクエスト: {time}",
++    "cloud_enroll_code_hint": "大文字とハイフンは省略できます。",
++    "cloud_enroll_code_label": "コード",
++    "cloud_enroll_device_id": "デバイスID",
++    "cloud_enroll_failed": "クラウドがリクエストを受け付けませんでした: {error}",
++    "cloud_enroll_find": "デバイスを検索",
++    "cloud_enroll_instructions": "デバイスで「設定」「リモートアクセス」「JetKVM Cloud」を開き、「登録をリクエスト」を選択します。表示されたコードを入力してください。",
++    "cloud_enroll_invalid": "このコードは無効か、有効期限が切れています。デバイスのコードを確認するか、新しいコードをリクエストしてください。",
++    "cloud_enroll_name_label": "名前（任意）",
++    "cloud_enroll_no_answer": "クラウドから時間内に応答がありませんでした。もう一度お試しください。",
++    "cloud_enroll_no_lookup": "このクラウドはコードでデバイスを検索できません。クラウドソフトウェアの新しいバージョンが必要です。",
++    "cloud_enroll_rate_limited": "試行回数が多すぎます。1分ほど待ってからもう一度お試しください。",
++    "cloud_enroll_screen_alt": "リクエスト時の接続中の画面",
++    "cloud_enroll_screen_at": "{time} 時点の画面",
++    "cloud_enroll_screen_unavailable": "画像を表示できません",
++    "cloud_enroll_step": "ステップ {step}/{total}",
+     "cloud_kvms": "クラウドKVM",
+     "cloud_kvms_description": "クラウドKVMを管理し、安全に接続します。",
+     "cloud_kvms_no_devices": "デバイスが見つかりません",
+diff --git a/ui/localization/messages/ko.json b/ui/localization/messages/ko.json
+index c856adf5..b82cd8dd 100644
+--- a/ui/localization/messages/ko.json
++++ b/ui/localization/messages/ko.json
+@@ -19,6 +19,24 @@
+     "access_description": "네트워크에서 이 JetKVM을 보호하는 방식입니다.",
+     "access_disable_protection": "비밀번호 제거",
+     "access_enable_password": "비밀번호 설정",
++    "access_enroll_adopt_blocked": "등록 요청이 승인을 기다리고 있습니다. 로그인하여 이 JetKVM을 추가하려면 먼저 요청을 취소하세요.",
++    "access_enroll_approved_title": "클라우드가 이 JetKVM을 승인했습니다. 연결 중…",
++    "access_enroll_description": "이 JetKVM이 클라우드에 짧은 코드를 요청합니다. 클라우드 대시보드에 코드를 입력하면 추가되며, 여기서 로그인할 필요가 없습니다.",
++    "access_enroll_expired_description": "제시간에 승인되지 않았습니다.",
++    "access_enroll_expired_title": "코드가 만료되었습니다.",
++    "access_enroll_expires_in": "{time} 후 만료됩니다.",
++    "access_enroll_failed_description": "클라우드 API URL과 이 JetKVM의 네트워크를 확인한 후 다시 시도하세요.",
++    "access_enroll_failed_title": "클라우드에 연결할 수 없습니다.",
++    "access_enroll_new_code": "새 코드 요청",
++    "access_enroll_no_answer": "이 JetKVM이 제시간에 응답하지 않았습니다.",
++    "access_enroll_pending_title": "클라우드 대시보드에 이 코드를 입력하세요",
++    "access_enroll_refused_title": "요청이 처리되지 않았습니다.",
++    "access_enroll_rejected_description": "이 JetKVM은 추가되지 않았습니다. 다시 요청할 수 있습니다.",
++    "access_enroll_rejected_title": "클라우드가 이 요청을 거부했습니다.",
++    "access_enroll_screen_sent": "승인자가 이 장치를 알아볼 수 있도록 연결된 화면의 정지 이미지를 이 요청과 함께 보냈습니다.",
++    "access_enroll_send_screen": "연결된 화면의 정지 이미지 보내기",
++    "access_enroll_title": "등록 요청",
++    "access_enroll_waiting": "{host}에서 승인을 기다리는 중입니다.",
+     "access_extra_hostnames_description": "비밀번호가 없는 동안 이 JetKVM은 자체 이름과 여기에 입력한 이름에만 응답합니다.",
+     "access_extra_hostnames_label": "한 줄에 이름 하나",
+     "access_extra_hostnames_save": "이름 저장",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "클립보드에 붙여넣을 텍스트가 없습니다",
+     "clipboard_too_large": "텍스트가 원격 클립보드 한도보다 큽니다. 한도는 64 KB이며, 제어 문자가 있으면 더 작습니다",
+     "close": "닫기",
++    "cloud_enroll_add": "코드로 장치 추가",
++    "cloud_enroll_add_device": "장치 추가",
++    "cloud_enroll_added": "\"{name}\"을(를) 추가했습니다. 이제 장치 목록에 표시됩니다.",
++    "cloud_enroll_already_adopted": "이 장치는 이미 클라우드 계정에 있습니다.",
++    "cloud_enroll_asked": "요청: {time}",
++    "cloud_enroll_code_hint": "대문자와 하이픈은 생략할 수 있습니다.",
++    "cloud_enroll_code_label": "코드",
++    "cloud_enroll_device_id": "장치 ID",
++    "cloud_enroll_failed": "클라우드가 요청을 받아들이지 않았습니다: {error}",
++    "cloud_enroll_find": "장치 찾기",
++    "cloud_enroll_instructions": "장치에서 '설정', '원격 접근', 'JetKVM Cloud' 순서로 연 다음 '등록 요청'을(를) 선택하세요. 표시된 코드를 입력하세요.",
++    "cloud_enroll_invalid": "코드가 올바르지 않거나 만료되었습니다. 장치의 코드를 확인하거나 새 코드를 요청하세요.",
++    "cloud_enroll_name_label": "이름(선택 사항)",
++    "cloud_enroll_no_answer": "클라우드가 제시간에 응답하지 않았습니다. 다시 시도하세요.",
++    "cloud_enroll_no_lookup": "이 클라우드는 코드로 장치를 찾을 수 없습니다. 클라우드 소프트웨어의 최신 버전이 필요합니다.",
++    "cloud_enroll_rate_limited": "시도 횟수가 너무 많습니다. 1분 후 다시 시도하세요.",
++    "cloud_enroll_screen_alt": "요청 시점의 연결된 화면",
++    "cloud_enroll_screen_at": "{time}의 화면",
++    "cloud_enroll_screen_unavailable": "이미지를 사용할 수 없음",
++    "cloud_enroll_step": "{total}단계 중 {step}단계",
+     "cloud_kvms": "클라우드 KVM",
+     "cloud_kvms_description": "클라우드 KVM을 관리하고 안전하게 연결합니다.",
+     "cloud_kvms_no_devices": "장치를 찾을 수 없음",
+diff --git a/ui/localization/messages/nb.json b/ui/localization/messages/nb.json
+index dc41281a..946544f4 100644
+--- a/ui/localization/messages/nb.json
++++ b/ui/localization/messages/nb.json
+@@ -19,6 +19,24 @@
+     "access_description": "Hvordan denne JetKVM-en er beskyttet på nettverket ditt.",
+     "access_disable_protection": "Fjern passord",
+     "access_enable_password": "Angi passord",
++    "access_enroll_adopt_blocked": "En registreringsforespørsel venter på godkjenning. Avbryt den før du legger til denne JetKVM ved å logge inn.",
++    "access_enroll_approved_title": "Skyen godkjente denne JetKVM. Kobler til…",
++    "access_enroll_description": "Denne JetKVM-en ber skyen din om en kort kode. Skriv inn koden i skyens dashbord for å legge den til, uten å logge inn her.",
++    "access_enroll_expired_description": "Ingen godkjente den i tide.",
++    "access_enroll_expired_title": "Koden er utløpt.",
++    "access_enroll_expires_in": "Utløper om {time}.",
++    "access_enroll_failed_description": "Sjekk URL-adressen for Cloud API og nettverket til denne JetKVM-en, og prøv på nytt.",
++    "access_enroll_failed_title": "Kunne ikke nå skyen.",
++    "access_enroll_new_code": "Be om en ny kode",
++    "access_enroll_no_answer": "Denne JetKVM svarte ikke i tide.",
++    "access_enroll_pending_title": "Skriv inn denne koden i skyens dashbord",
++    "access_enroll_refused_title": "Forespørselen gikk ikke gjennom.",
++    "access_enroll_rejected_description": "Ingen la til denne JetKVM-en. Du kan be om det på nytt.",
++    "access_enroll_rejected_title": "Skyen avviste forespørselen.",
++    "access_enroll_screen_sent": "Et stillbilde av den tilkoblede skjermen ble sendt med forespørselen, slik at den som godkjenner, kan kjenne igjen enheten.",
++    "access_enroll_send_screen": "Send et stillbilde av den tilkoblede skjermen",
++    "access_enroll_title": "Be om registrering",
++    "access_enroll_waiting": "Venter på godkjenning på {host}.",
+     "access_extra_hostnames_description": "Uten passord svarer denne JetKVM-en bare på sine egne navn og disse.",
+     "access_extra_hostnames_label": "Ett navn per linje",
+     "access_extra_hostnames_save": "Lagre navn",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "Utklippstavlen din inneholder ingen tekst å lime inn",
+     "clipboard_too_large": "Teksten er større enn den eksterne utklippstavlen tar imot: 64 KB, eller mindre med kontrolltegn",
+     "close": "Lukk",
++    "cloud_enroll_add": "Legg til enhet med kode",
++    "cloud_enroll_add_device": "Legg til enhet",
++    "cloud_enroll_added": "«{name}» er lagt til. Den vises nå blant enhetene dine.",
++    "cloud_enroll_already_adopted": "Denne enheten er allerede i en skykonto.",
++    "cloud_enroll_asked": "Forespurt {time}",
++    "cloud_enroll_code_hint": "Store bokstaver og bindestreken er valgfrie.",
++    "cloud_enroll_code_label": "Kode",
++    "cloud_enroll_device_id": "Enhets-ID",
++    "cloud_enroll_failed": "Skyen godtok ikke forespørselen: {error}",
++    "cloud_enroll_find": "Finn enhet",
++    "cloud_enroll_instructions": "Åpne Innstillinger, Ekstern tilgang, JetKVM Cloud på enheten, og velg Be om registrering. Skriv inn koden som vises.",
++    "cloud_enroll_invalid": "Koden er ikke gyldig, eller den er utløpt. Sjekk koden på enheten, eller be om en ny.",
++    "cloud_enroll_name_label": "Navn (valgfritt)",
++    "cloud_enroll_no_answer": "Skyen svarte ikke i tide. Prøv igjen.",
++    "cloud_enroll_no_lookup": "Denne skyen kan ikke slå opp en enhet ut fra koden. Den trenger en nyere versjon av skyprogramvaren.",
++    "cloud_enroll_rate_limited": "For mange forsøk. Vent et minutt, og prøv på nytt.",
++    "cloud_enroll_screen_alt": "Den tilkoblede skjermen da enheten spurte",
++    "cloud_enroll_screen_at": "Skjerm kl. {time}",
++    "cloud_enroll_screen_unavailable": "Bildet er ikke tilgjengelig",
++    "cloud_enroll_step": "Trinn {step} av {total}",
+     "cloud_kvms": "Cloud KVM-er",
+     "cloud_kvms_description": "Administrer skybaserte KVM-er og koble til dem sikkert.",
+     "cloud_kvms_no_devices": "Ingen enheter funnet",
+diff --git a/ui/localization/messages/pt.json b/ui/localization/messages/pt.json
+index 4949b7f6..cbab09f2 100644
+--- a/ui/localization/messages/pt.json
++++ b/ui/localization/messages/pt.json
+@@ -19,6 +19,24 @@
+     "access_description": "Como este JetKVM está protegido na sua rede.",
+     "access_disable_protection": "Remover palavra-passe",
+     "access_enable_password": "Definir palavra-passe",
++    "access_enroll_adopt_blocked": "Há um pedido de registo a aguardar aprovação. Cancele-o antes de adicionar este JetKVM iniciando sessão.",
++    "access_enroll_approved_title": "A nuvem aprovou este JetKVM. A ligar…",
++    "access_enroll_description": "Este JetKVM pede um código curto à sua cloud. Introduza o código no painel da sua cloud para o adicionar, sem iniciar sessão aqui.",
++    "access_enroll_expired_description": "Ninguém o aprovou a tempo.",
++    "access_enroll_expired_title": "O código expirou.",
++    "access_enroll_expires_in": "Expira em {time}.",
++    "access_enroll_failed_description": "Verifique o URL da API da cloud e a rede deste JetKVM e tente novamente.",
++    "access_enroll_failed_title": "Não foi possível contactar a cloud.",
++    "access_enroll_new_code": "Pedir um novo código",
++    "access_enroll_no_answer": "Este JetKVM não respondeu a tempo.",
++    "access_enroll_pending_title": "Introduza este código no painel da sua cloud",
++    "access_enroll_refused_title": "O pedido não foi concluído.",
++    "access_enroll_rejected_description": "Ninguém adicionou este JetKVM. Pode pedir novamente.",
++    "access_enroll_rejected_title": "A cloud rejeitou este pedido.",
++    "access_enroll_screen_sent": "Foi enviada com este pedido uma imagem fixa do ecrã ligado, para que quem aprova reconheça este dispositivo.",
++    "access_enroll_send_screen": "Enviar uma imagem fixa do ecrã ligado",
++    "access_enroll_title": "Pedir registo",
++    "access_enroll_waiting": "A aguardar aprovação em {host}.",
+     "access_extra_hostnames_description": "Sem palavra-passe, este JetKVM responde apenas aos próprios nomes e a estes.",
+     "access_extra_hostnames_label": "Um nome por linha",
+     "access_extra_hostnames_save": "Guardar nomes",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "A sua área de transferência não tem texto para colar",
+     "clipboard_too_large": "O texto excede o que a área de transferência remota aceita: 64 KB, ou menos com caracteres de controlo",
+     "close": "Fechar",
++    "cloud_enroll_add": "Adicionar dispositivo por código",
++    "cloud_enroll_add_device": "Adicionar dispositivo",
++    "cloud_enroll_added": "\"{name}\" foi adicionado. Já aparece nos seus dispositivos.",
++    "cloud_enroll_already_adopted": "Este dispositivo já está numa conta na cloud.",
++    "cloud_enroll_asked": "Pedido {time}",
++    "cloud_enroll_code_hint": "As maiúsculas e o hífen são opcionais.",
++    "cloud_enroll_code_label": "Código",
++    "cloud_enroll_device_id": "ID do dispositivo",
++    "cloud_enroll_failed": "A cloud não aceitou o pedido: {error}",
++    "cloud_enroll_find": "Procurar dispositivo",
++    "cloud_enroll_instructions": "No dispositivo, abra Configurações, Acesso remoto, JetKVM Cloud e escolha Pedir registo. Introduza o código apresentado.",
++    "cloud_enroll_invalid": "Esse código não é válido ou expirou. Verifique o código no dispositivo ou peça um novo.",
++    "cloud_enroll_name_label": "Nome (opcional)",
++    "cloud_enroll_no_answer": "A nuvem não respondeu a tempo. Tente novamente.",
++    "cloud_enroll_no_lookup": "Esta nuvem não consegue procurar um dispositivo pelo código. Precisa de uma versão mais recente do software da nuvem.",
++    "cloud_enroll_rate_limited": "Demasiadas tentativas. Aguarde um minuto e tente novamente.",
++    "cloud_enroll_screen_alt": "O ecrã ligado no momento do pedido",
++    "cloud_enroll_screen_at": "Ecrã às {time}",
++    "cloud_enroll_screen_unavailable": "Imagem não disponível",
++    "cloud_enroll_step": "Passo {step} de {total}",
+     "cloud_kvms": "KVMs na Nuvem",
+     "cloud_kvms_description": "Gerencie seus KVMs na nuvem e conecte-se a eles com segurança.",
+     "cloud_kvms_no_devices": "Nenhum dispositivo encontrado",
+diff --git a/ui/localization/messages/ru.json b/ui/localization/messages/ru.json
+index 47f51fc4..3fd6799b 100644
+--- a/ui/localization/messages/ru.json
++++ b/ui/localization/messages/ru.json
+@@ -19,6 +19,24 @@
+     "access_description": "Как этот JetKVM защищён в вашей сети.",
+     "access_disable_protection": "Удалить пароль",
+     "access_enable_password": "Задать пароль",
++    "access_enroll_adopt_blocked": "Запрос на регистрацию ожидает одобрения. Отмените его, прежде чем добавлять этот JetKVM через вход в аккаунт.",
++    "access_enroll_approved_title": "Облако одобрило этот JetKVM. Подключение…",
++    "access_enroll_description": "Этот JetKVM запрашивает у вашего облака короткий код. Введите код в панели управления облака, чтобы добавить устройство. Входить здесь не нужно.",
++    "access_enroll_expired_description": "Никто не одобрил его вовремя.",
++    "access_enroll_expired_title": "Срок действия кода истёк.",
++    "access_enroll_expires_in": "Истекает через {time}.",
++    "access_enroll_failed_description": "Проверьте URL API облака и сеть этого JetKVM, затем повторите попытку.",
++    "access_enroll_failed_title": "Не удалось связаться с облаком.",
++    "access_enroll_new_code": "Запросить новый код",
++    "access_enroll_no_answer": "Этот JetKVM не ответил вовремя.",
++    "access_enroll_pending_title": "Введите этот код в панели управления облака",
++    "access_enroll_refused_title": "Запрос не был выполнен.",
++    "access_enroll_rejected_description": "Этот JetKVM никто не добавил. Вы можете отправить запрос ещё раз.",
++    "access_enroll_rejected_title": "Облако отклонило этот запрос.",
++    "access_enroll_screen_sent": "Вместе с запросом отправлен снимок подключённого экрана, чтобы тот, кто одобряет запрос, узнал это устройство.",
++    "access_enroll_send_screen": "Отправить снимок подключённого экрана",
++    "access_enroll_title": "Запросить регистрацию",
++    "access_enroll_waiting": "Ожидание одобрения на {host}.",
+     "access_extra_hostnames_description": "Без пароля этот JetKVM отвечает только на свои имена и на эти.",
+     "access_extra_hostnames_label": "Одно имя в строке",
+     "access_extra_hostnames_save": "Сохранить имена",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "В вашем буфере обмена нет текста для вставки",
+     "clipboard_too_large": "Текст больше, чем принимает удалённый буфер обмена: 64 КБ или меньше, если есть управляющие символы",
+     "close": "Закрыть",
++    "cloud_enroll_add": "Добавить устройство по коду",
++    "cloud_enroll_add_device": "Добавить устройство",
++    "cloud_enroll_added": "Устройство «{name}» добавлено. Теперь оно есть в списке ваших устройств.",
++    "cloud_enroll_already_adopted": "Это устройство уже привязано к облачному аккаунту.",
++    "cloud_enroll_asked": "Запрошено {time}",
++    "cloud_enroll_code_hint": "Заглавные буквы и дефис необязательны.",
++    "cloud_enroll_code_label": "Код",
++    "cloud_enroll_device_id": "ID устройства",
++    "cloud_enroll_failed": "Облако не приняло запрос: {error}",
++    "cloud_enroll_find": "Найти устройство",
++    "cloud_enroll_instructions": "На устройстве откройте «Настройки», «Удалённый доступ», «JetKVM Cloud» и выберите «Запросить регистрацию». Введите показанный код.",
++    "cloud_enroll_invalid": "Этот код недействителен или его срок истёк. Проверьте код на устройстве или запросите новый.",
++    "cloud_enroll_name_label": "Имя (необязательно)",
++    "cloud_enroll_no_answer": "Облако не ответило вовремя. Повторите попытку.",
++    "cloud_enroll_no_lookup": "Это облако не умеет искать устройство по коду. Нужна более новая версия облачного ПО.",
++    "cloud_enroll_rate_limited": "Слишком много попыток. Подождите минуту и повторите попытку.",
++    "cloud_enroll_screen_alt": "Подключённый экран в момент запроса",
++    "cloud_enroll_screen_at": "Экран в {time}",
++    "cloud_enroll_screen_unavailable": "Изображение недоступно",
++    "cloud_enroll_step": "Шаг {step} из {total}",
+     "cloud_kvms": "Облачные KVM",
+     "cloud_kvms_description": "Управляйте облачными KVM и подключайтесь к ним безопасно.",
+     "cloud_kvms_no_devices": "Устройств не найдено",
+diff --git a/ui/localization/messages/sk.json b/ui/localization/messages/sk.json
+index c213b2f3..c4264e55 100644
+--- a/ui/localization/messages/sk.json
++++ b/ui/localization/messages/sk.json
+@@ -19,6 +19,24 @@
+     "access_description": "Ako je tento JetKVM chránený vo vašej sieti.",
+     "access_disable_protection": "Odstrániť heslo",
+     "access_enable_password": "Nastaviť heslo",
++    "access_enroll_adopt_blocked": "Žiadosť o registráciu čaká na schválenie. Zrušte ju skôr, než tento JetKVM pridáte prihlásením.",
++    "access_enroll_approved_title": "Cloud schválil tento JetKVM. Pripája sa…",
++    "access_enroll_description": "Tento JetKVM požiada váš cloud o krátky kód. Zadajte kód v ovládacom paneli cloudu a zariadenie sa pridá, bez prihlásenia tu.",
++    "access_enroll_expired_description": "Nikto ho včas neschválil.",
++    "access_enroll_expired_title": "Platnosť kódu vypršala.",
++    "access_enroll_expires_in": "Platnosť vyprší o {time}.",
++    "access_enroll_failed_description": "Skontrolujte URL Cloud API a sieť tohto JetKVM a skúste to znova.",
++    "access_enroll_failed_title": "Nepodarilo sa spojiť s cloudom.",
++    "access_enroll_new_code": "Požiadať o nový kód",
++    "access_enroll_no_answer": "Tento JetKVM neodpovedal včas.",
++    "access_enroll_pending_title": "Zadajte tento kód v ovládacom paneli cloudu",
++    "access_enroll_refused_title": "Žiadosť neprešla.",
++    "access_enroll_rejected_description": "Tento JetKVM nikto nepridal. Môžete požiadať znova.",
++    "access_enroll_rejected_title": "Cloud túto žiadosť zamietol.",
++    "access_enroll_screen_sent": "S touto žiadosťou bol odoslaný statický obrázok pripojenej obrazovky, aby schvaľovateľ rozpoznal toto zariadenie.",
++    "access_enroll_send_screen": "Odoslať statický obrázok pripojenej obrazovky",
++    "access_enroll_title": "Požiadať o registráciu",
++    "access_enroll_waiting": "Čaká sa na schválenie na {host}.",
+     "access_extra_hostnames_description": "Bez hesla tento JetKVM odpovedá len pod vlastnými názvami a týmito.",
+     "access_extra_hostnames_label": "Jeden názov na riadok",
+     "access_extra_hostnames_save": "Uložiť názvy",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "Vaša schránka neobsahuje žiadny text na vloženie",
+     "clipboard_too_large": "Text je väčší, než prijme vzdialená schránka: 64 KB, s riadiacimi znakmi menej",
+     "close": "Zavrieť",
++    "cloud_enroll_add": "Pridať zariadenie kódom",
++    "cloud_enroll_add_device": "Pridať zariadenie",
++    "cloud_enroll_added": "Zariadenie „{name}“ bolo pridané. Teraz sa zobrazuje medzi vašimi zariadeniami.",
++    "cloud_enroll_already_adopted": "Toto zariadenie už je v cloudovom účte.",
++    "cloud_enroll_asked": "Vyžiadané {time}",
++    "cloud_enroll_code_hint": "Veľké písmená a pomlčka sú nepovinné.",
++    "cloud_enroll_code_label": "Kód",
++    "cloud_enroll_device_id": "ID zariadenia",
++    "cloud_enroll_failed": "Cloud žiadosť neprijal: {error}",
++    "cloud_enroll_find": "Nájsť zariadenie",
++    "cloud_enroll_instructions": "V zariadení otvorte Nastavenia, Vzdialený prístup, JetKVM Cloud a zvoľte Požiadať o registráciu. Zadajte zobrazený kód.",
++    "cloud_enroll_invalid": "Tento kód nie je platný alebo jeho platnosť vypršala. Skontrolujte kód na zariadení alebo požiadajte o nový.",
++    "cloud_enroll_name_label": "Názov (nepovinné)",
++    "cloud_enroll_no_answer": "Cloud neodpovedal včas. Skúste to znova.",
++    "cloud_enroll_no_lookup": "Tento cloud nedokáže vyhľadať zariadenie podľa kódu. Potrebuje novšiu verziu cloudového softvéru.",
++    "cloud_enroll_rate_limited": "Príliš veľa pokusov. Počkajte minútu a skúste to znova.",
++    "cloud_enroll_screen_alt": "Pripojená obrazovka v čase žiadosti",
++    "cloud_enroll_screen_at": "Obrazovka o {time}",
++    "cloud_enroll_screen_unavailable": "Obrázok nie je k dispozícii",
++    "cloud_enroll_step": "Krok {step} z {total}",
+     "cloud_kvms": "Cloud KVMs",
+     "cloud_kvms_description": "Spravujte vaše cloud KVM a bezpečne sa k nim pripájajte.",
+     "cloud_kvms_no_devices": "Nenašli sa žiadne zariadenia",
+diff --git a/ui/localization/messages/sv.json b/ui/localization/messages/sv.json
+index d50db538..1ea2d7d3 100644
+--- a/ui/localization/messages/sv.json
++++ b/ui/localization/messages/sv.json
+@@ -19,6 +19,24 @@
+     "access_description": "Hur den här JetKVM:en skyddas i ditt nätverk.",
+     "access_disable_protection": "Ta bort lösenord",
+     "access_enable_password": "Skapa lösenord",
++    "access_enroll_adopt_blocked": "En registreringsbegäran väntar på godkännande. Avbryt den innan du lägger till denna JetKVM genom att logga in.",
++    "access_enroll_approved_title": "Molnet godkände denna JetKVM. Ansluter…",
++    "access_enroll_description": "Den här JetKVM:en ber ditt moln om en kort kod. Ange koden i molnets kontrollpanel för att lägga till den, utan att logga in här.",
++    "access_enroll_expired_description": "Ingen godkände den i tid.",
++    "access_enroll_expired_title": "Koden har gått ut.",
++    "access_enroll_expires_in": "Går ut om {time}.",
++    "access_enroll_failed_description": "Kontrollera Cloud API-URL:en och den här JetKVM:ens nätverk och försök igen.",
++    "access_enroll_failed_title": "Det gick inte att nå molnet.",
++    "access_enroll_new_code": "Begär en ny kod",
++    "access_enroll_no_answer": "Denna JetKVM svarade inte i tid.",
++    "access_enroll_pending_title": "Ange den här koden i molnets kontrollpanel",
++    "access_enroll_refused_title": "Begäran gick inte igenom.",
++    "access_enroll_rejected_description": "Ingen lade till den här JetKVM:en. Du kan begära igen.",
++    "access_enroll_rejected_title": "Molnet avvisade begäran.",
++    "access_enroll_screen_sent": "En stillbild av den anslutna skärmen skickades med begäran så att den som godkänner kan känna igen enheten.",
++    "access_enroll_send_screen": "Skicka en stillbild av den anslutna skärmen",
++    "access_enroll_title": "Begär registrering",
++    "access_enroll_waiting": "Väntar på godkännande på {host}.",
+     "access_extra_hostnames_description": "Utan lösenord svarar den här JetKVM:en bara på sina egna namn och dessa.",
+     "access_extra_hostnames_label": "Ett namn per rad",
+     "access_extra_hostnames_save": "Spara namn",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "Ditt urklipp innehåller ingen text att klistra in",
+     "clipboard_too_large": "Texten är större än måldatorns urklipp tar emot: 64 KB, eller mindre med kontrolltecken",
+     "close": "Stäng",
++    "cloud_enroll_add": "Lägg till enhet med kod",
++    "cloud_enroll_add_device": "Lägg till enhet",
++    "cloud_enroll_added": "\"{name}\" har lagts till. Den visas nu bland dina enheter.",
++    "cloud_enroll_already_adopted": "Den här enheten finns redan i ett molnkonto.",
++    "cloud_enroll_asked": "Begärd {time}",
++    "cloud_enroll_code_hint": "Versaler och bindestrecket är valfria.",
++    "cloud_enroll_code_label": "Kod",
++    "cloud_enroll_device_id": "Enhets-ID",
++    "cloud_enroll_failed": "Molnet godtog inte begäran: {error}",
++    "cloud_enroll_find": "Hitta enhet",
++    "cloud_enroll_instructions": "Öppna Inställningar, Fjärråtkomst, JetKVM-molnet på enheten och välj Begär registrering. Ange koden som visas.",
++    "cloud_enroll_invalid": "Koden är inte giltig eller har gått ut. Kontrollera koden på enheten eller begär en ny.",
++    "cloud_enroll_name_label": "Namn (valfritt)",
++    "cloud_enroll_no_answer": "Molnet svarade inte i tid. Försök igen.",
++    "cloud_enroll_no_lookup": "Det här molnet kan inte slå upp en enhet med dess kod. Det behöver en nyare version av molnprogramvaran.",
++    "cloud_enroll_rate_limited": "För många försök. Vänta en minut och försök igen.",
++    "cloud_enroll_screen_alt": "Den anslutna skärmen när enheten begärde",
++    "cloud_enroll_screen_at": "Skärm kl. {time}",
++    "cloud_enroll_screen_unavailable": "Bilden är inte tillgänglig",
++    "cloud_enroll_step": "Steg {step} av {total}",
+     "cloud_kvms": "Moln-KVM:er",
+     "cloud_kvms_description": "Hantera dina moln-KVM:er och anslut till dem säkert.",
+     "cloud_kvms_no_devices": "Inga enheter hittades",
+diff --git a/ui/localization/messages/tr.json b/ui/localization/messages/tr.json
+index 181b430c..2db3c6fb 100644
+--- a/ui/localization/messages/tr.json
++++ b/ui/localization/messages/tr.json
+@@ -19,6 +19,24 @@
+     "access_description": "Bu JetKVM'nin ağınızda nasıl korunduğu.",
+     "access_disable_protection": "Şifreyi kaldır",
+     "access_enable_password": "Şifre belirle",
++    "access_enroll_adopt_blocked": "Bir kayıt isteği onay bekliyor. Bu JetKVM'yi oturum açarak eklemeden önce isteği iptal edin.",
++    "access_enroll_approved_title": "Bulut bu JetKVM'yi onayladı. Bağlanıyor…",
++    "access_enroll_description": "Bu JetKVM bulutunuzdan kısa bir kod ister. Eklemek için kodu bulut panelinize girin; burada giriş yapmanız gerekmez.",
++    "access_enroll_expired_description": "Kimse zamanında onaylamadı.",
++    "access_enroll_expired_title": "Kodun süresi doldu.",
++    "access_enroll_expires_in": "{time} içinde sona erer.",
++    "access_enroll_failed_description": "Bulut API URL'sini ve bu JetKVM'nin ağını kontrol edip tekrar deneyin.",
++    "access_enroll_failed_title": "Buluta ulaşılamadı.",
++    "access_enroll_new_code": "Yeni kod iste",
++    "access_enroll_no_answer": "Bu JetKVM zamanında yanıt vermedi.",
++    "access_enroll_pending_title": "Bu kodu bulut panelinize girin",
++    "access_enroll_refused_title": "İstek tamamlanamadı.",
++    "access_enroll_rejected_description": "Bu JetKVM'yi kimse eklemedi. Yeniden isteyebilirsiniz.",
++    "access_enroll_rejected_title": "Bulut bu isteği reddetti.",
++    "access_enroll_screen_sent": "Onaylayan kişinin bu cihazı tanıyabilmesi için bağlı ekranın sabit bir görüntüsü bu istekle birlikte gönderildi.",
++    "access_enroll_send_screen": "Bağlı ekranın sabit bir görüntüsünü gönder",
++    "access_enroll_title": "Kayıt iste",
++    "access_enroll_waiting": "{host} üzerinde onay bekleniyor.",
+     "access_extra_hostnames_description": "Şifre yokken bu JetKVM yalnızca kendi adlarına ve bu adlara yanıt verir.",
+     "access_extra_hostnames_label": "Her satıra bir ad",
+     "access_extra_hostnames_save": "Adları kaydet",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "Panonuzda yapıştırılacak metin yok",
+     "clipboard_too_large": "Metin, uzak panonun kabul ettiği boyuttan büyük: 64 KB, kontrol karakterleriyle daha az",
+     "close": "Kapat",
++    "cloud_enroll_add": "Kodla cihaz ekle",
++    "cloud_enroll_add_device": "Cihazı ekle",
++    "cloud_enroll_added": "\"{name}\" eklendi. Artık cihazlarınız arasında görünüyor.",
++    "cloud_enroll_already_adopted": "Bu cihaz zaten bir bulut hesabında.",
++    "cloud_enroll_asked": "İstek: {time}",
++    "cloud_enroll_code_hint": "Büyük harfler ve kısa çizgi isteğe bağlıdır.",
++    "cloud_enroll_code_label": "Kod",
++    "cloud_enroll_device_id": "Cihaz kimliği",
++    "cloud_enroll_failed": "Bulut isteği kabul etmedi: {error}",
++    "cloud_enroll_find": "Cihazı bul",
++    "cloud_enroll_instructions": "Cihazda sırasıyla şunları açın: Ayarlar, Uzaktan erişim, JetKVM Bulut. Ardından \"Kayıt iste\" seçeneğini belirleyin ve gösterilen kodu girin.",
++    "cloud_enroll_invalid": "Bu kod geçerli değil veya süresi dolmuş. Cihazdaki kodu kontrol edin veya yeni bir kod isteyin.",
++    "cloud_enroll_name_label": "Ad (isteğe bağlı)",
++    "cloud_enroll_no_answer": "Bulut zamanında yanıt vermedi. Yeniden deneyin.",
++    "cloud_enroll_no_lookup": "Bu bulut bir cihazı koduyla arayamıyor. Bulut yazılımının daha yeni bir sürümü gerekiyor.",
++    "cloud_enroll_rate_limited": "Çok fazla deneme yapıldı. Bir dakika bekleyip tekrar deneyin.",
++    "cloud_enroll_screen_alt": "İstek anındaki bağlı ekran",
++    "cloud_enroll_screen_at": "{time} itibarıyla ekran",
++    "cloud_enroll_screen_unavailable": "Görüntü kullanılamıyor",
++    "cloud_enroll_step": "Adım {step}/{total}",
+     "cloud_kvms": "Bulut KVM'ler",
+     "cloud_kvms_description": "Bulut KVM'lerinizi yönetin ve onlara güvenli bir şekilde bağlanın.",
+     "cloud_kvms_no_devices": "Cihaz bulunamadı",
+diff --git a/ui/localization/messages/uk.json b/ui/localization/messages/uk.json
+index e82d9478..69e64ce1 100644
+--- a/ui/localization/messages/uk.json
++++ b/ui/localization/messages/uk.json
+@@ -19,6 +19,24 @@
+     "access_description": "Як цей JetKVM захищено у вашій мережі.",
+     "access_disable_protection": "Видалити пароль",
+     "access_enable_password": "Задати пароль",
++    "access_enroll_adopt_blocked": "Запит на реєстрацію очікує схвалення. Скасуйте його, перш ніж додавати цей JetKVM через вхід в обліковий запис.",
++    "access_enroll_approved_title": "Хмара схвалила цей JetKVM. Підключення…",
++    "access_enroll_description": "Цей JetKVM запитує у вашої хмари короткий код. Введіть код на панелі керування хмари, щоб додати пристрій. Входити тут не потрібно.",
++    "access_enroll_expired_description": "Ніхто не схвалив його вчасно.",
++    "access_enroll_expired_title": "Термін дії коду сплив.",
++    "access_enroll_expires_in": "Спливає через {time}.",
++    "access_enroll_failed_description": "Перевірте URL Cloud API і мережу цього JetKVM, а потім повторіть спробу.",
++    "access_enroll_failed_title": "Не вдалося зв'язатися з хмарою.",
++    "access_enroll_new_code": "Запросити новий код",
++    "access_enroll_no_answer": "Цей JetKVM не відповів вчасно.",
++    "access_enroll_pending_title": "Введіть цей код на панелі керування хмари",
++    "access_enroll_refused_title": "Запит не було виконано.",
++    "access_enroll_rejected_description": "Цей JetKVM ніхто не додав. Ви можете надіслати запит ще раз.",
++    "access_enroll_rejected_title": "Хмара відхилила цей запит.",
++    "access_enroll_screen_sent": "Разом із запитом надіслано знімок підключеного екрана, щоб той, хто схвалює запит, упізнав цей пристрій.",
++    "access_enroll_send_screen": "Надіслати знімок підключеного екрана",
++    "access_enroll_title": "Запросити реєстрацію",
++    "access_enroll_waiting": "Очікування схвалення на {host}.",
+     "access_extra_hostnames_description": "Без пароля цей JetKVM відповідає лише за власними іменами та цими.",
+     "access_extra_hostnames_label": "Одне ім'я на рядок",
+     "access_extra_hostnames_save": "Зберегти імена",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "У вашому буфері обміну немає тексту для вставлення",
+     "clipboard_too_large": "Текст перевищує ліміт віддаленого буфера обміну: 64 КБ або менше, якщо є керівні символи",
+     "close": "Закрити",
++    "cloud_enroll_add": "Додати пристрій за кодом",
++    "cloud_enroll_add_device": "Додати пристрій",
++    "cloud_enroll_added": "Пристрій «{name}» додано. Тепер він є серед ваших пристроїв.",
++    "cloud_enroll_already_adopted": "Цей пристрій уже є в обліковому записі Cloud.",
++    "cloud_enroll_asked": "Запитано {time}",
++    "cloud_enroll_code_hint": "Великі літери та дефіс необов'язкові.",
++    "cloud_enroll_code_label": "Код",
++    "cloud_enroll_device_id": "ID пристрою",
++    "cloud_enroll_failed": "Хмара не прийняла запит: {error}",
++    "cloud_enroll_find": "Знайти пристрій",
++    "cloud_enroll_instructions": "На пристрої відкрийте «Налаштування», «Віддалений доступ», «JetKVM Cloud» і виберіть «Запросити реєстрацію». Введіть показаний код.",
++    "cloud_enroll_invalid": "Цей код недійсний або термін його дії сплив. Перевірте код на пристрої або запросіть новий.",
++    "cloud_enroll_name_label": "Назва (необов'язково)",
++    "cloud_enroll_no_answer": "Хмара не відповіла вчасно. Спробуйте ще раз.",
++    "cloud_enroll_no_lookup": "Ця хмара не вміє шукати пристрій за кодом. Потрібна новіша версія хмарного ПЗ.",
++    "cloud_enroll_rate_limited": "Забагато спроб. Зачекайте хвилину та повторіть спробу.",
++    "cloud_enroll_screen_alt": "Підключений екран на момент запиту",
++    "cloud_enroll_screen_at": "Екран о {time}",
++    "cloud_enroll_screen_unavailable": "Зображення недоступне",
++    "cloud_enroll_step": "Крок {step} з {total}",
+     "cloud_kvms": "Хмарні KVM",
+     "cloud_kvms_description": "Керуйте своїми хмарними KVM і безпечно підключайтеся до них.",
+     "cloud_kvms_no_devices": "Пристроїв не знайдено",
+diff --git a/ui/localization/messages/zh-tw.json b/ui/localization/messages/zh-tw.json
+index fb727b71..74bd85ce 100644
+--- a/ui/localization/messages/zh-tw.json
++++ b/ui/localization/messages/zh-tw.json
+@@ -19,6 +19,24 @@
+     "access_description": "此 JetKVM 在您網路上的保護方式。",
+     "access_disable_protection": "移除密碼",
+     "access_enable_password": "設定密碼",
++    "access_enroll_adopt_blocked": "有一個註冊請求正在等待核准。請先取消該請求,再透過登入新增此 JetKVM。",
++    "access_enroll_approved_title": "雲端已核准此 JetKVM。正在連線…",
++    "access_enroll_description": "此 JetKVM 會向您的雲端請求一組短代碼。在雲端控制台輸入代碼即可新增，無需在此登入。",
++    "access_enroll_expired_description": "沒有人及時核准。",
++    "access_enroll_expired_title": "代碼已過期。",
++    "access_enroll_expires_in": "{time} 後到期。",
++    "access_enroll_failed_description": "請檢查雲端 API 網址與此 JetKVM 的網路，然後重試。",
++    "access_enroll_failed_title": "無法連線至雲端。",
++    "access_enroll_new_code": "請求新代碼",
++    "access_enroll_no_answer": "此 JetKVM 未及時回應。",
++    "access_enroll_pending_title": "請在雲端控制台輸入此代碼",
++    "access_enroll_refused_title": "請求未能完成。",
++    "access_enroll_rejected_description": "沒有人新增此 JetKVM。您可以再次請求。",
++    "access_enroll_rejected_title": "雲端已拒絕此請求。",
++    "access_enroll_screen_sent": "已隨此請求傳送已連接畫面的靜態影像，方便核准者辨識此裝置。",
++    "access_enroll_send_screen": "傳送已連接畫面的靜態影像",
++    "access_enroll_title": "請求註冊",
++    "access_enroll_waiting": "正在等待 {host} 核准。",
+     "access_extra_hostnames_description": "未設定密碼時，此 JetKVM 僅回應自身的名稱和這些名稱。",
+     "access_extra_hostnames_label": "每行一個名稱",
+     "access_extra_hostnames_save": "儲存名稱",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "您的剪貼簿中沒有可貼上的文字",
+     "clipboard_too_large": "文字超過遠端剪貼簿可接受的大小：64 KB，含控制字元時更少",
+     "close": "關閉",
++    "cloud_enroll_add": "以代碼新增裝置",
++    "cloud_enroll_add_device": "新增裝置",
++    "cloud_enroll_added": "已新增「{name}」。現在會顯示在您的裝置列表中。",
++    "cloud_enroll_already_adopted": "此裝置已在雲端帳戶中。",
++    "cloud_enroll_asked": "請求時間：{time}",
++    "cloud_enroll_code_hint": "大寫字母和連字號可省略。",
++    "cloud_enroll_code_label": "代碼",
++    "cloud_enroll_device_id": "裝置 ID",
++    "cloud_enroll_failed": "雲端未接受請求：{error}",
++    "cloud_enroll_find": "尋找裝置",
++    "cloud_enroll_instructions": "在裝置上開啟「設定」、「遠端存取」、「JetKVM Cloud」，然後選擇「請求註冊」。輸入顯示的代碼。",
++    "cloud_enroll_invalid": "此代碼無效或已過期。請確認裝置上的代碼，或請求新的代碼。",
++    "cloud_enroll_name_label": "名稱（選填）",
++    "cloud_enroll_no_answer": "雲端未及時回應。請再試一次。",
++    "cloud_enroll_no_lookup": "此雲端無法依代碼查找裝置。需要較新版本的雲端軟體。",
++    "cloud_enroll_rate_limited": "嘗試次數過多。請稍候一分鐘再試。",
++    "cloud_enroll_screen_alt": "裝置請求時的已連接畫面",
++    "cloud_enroll_screen_at": "{time} 的畫面",
++    "cloud_enroll_screen_unavailable": "無法取得影像",
++    "cloud_enroll_step": "步驟 {step}/{total}",
+     "cloud_kvms": "雲端 KVM",
+     "cloud_kvms_description": "管理您的雲端 KVM 並安全地連接至它們。",
+     "cloud_kvms_no_devices": "找不到裝置",
+diff --git a/ui/localization/messages/zh.json b/ui/localization/messages/zh.json
+index 493dc487..e31e7c4c 100644
+--- a/ui/localization/messages/zh.json
++++ b/ui/localization/messages/zh.json
+@@ -19,6 +19,24 @@
+     "access_description": "此 JetKVM 在您网络中的保护方式。",
+     "access_disable_protection": "移除密码",
+     "access_enable_password": "设置密码",
++    "access_enroll_adopt_blocked": "有一个注册请求正在等待批准。请先取消该请求,再通过登录添加此 JetKVM。",
++    "access_enroll_approved_title": "云端已批准此 JetKVM。正在连接…",
++    "access_enroll_description": "此 JetKVM 会向您的云请求一个短代码。在云控制台输入代码即可添加，无需在此登录。",
++    "access_enroll_expired_description": "没有人及时批准。",
++    "access_enroll_expired_title": "代码已过期。",
++    "access_enroll_expires_in": "{time} 后过期。",
++    "access_enroll_failed_description": "请检查云 API 地址和此 JetKVM 的网络，然后重试。",
++    "access_enroll_failed_title": "无法连接到云。",
++    "access_enroll_new_code": "请求新代码",
++    "access_enroll_no_answer": "此 JetKVM 未及时响应。",
++    "access_enroll_pending_title": "请在云控制台输入此代码",
++    "access_enroll_refused_title": "请求未能完成。",
++    "access_enroll_rejected_description": "没有人添加此 JetKVM。您可以再次请求。",
++    "access_enroll_rejected_title": "云已拒绝此请求。",
++    "access_enroll_screen_sent": "已随此请求发送已连接屏幕的静态图像，便于批准者识别此设备。",
++    "access_enroll_send_screen": "发送已连接屏幕的静态图像",
++    "access_enroll_title": "请求注册",
++    "access_enroll_waiting": "正在等待 {host} 批准。",
+     "access_extra_hostnames_description": "未设置密码时，此 JetKVM 仅响应自身的名称和这些名称。",
+     "access_extra_hostnames_label": "每行一个名称",
+     "access_extra_hostnames_save": "保存名称",
+@@ -243,6 +261,26 @@
+     "clipboard_paste_empty": "您的剪贴板中没有可粘贴的文本",
+     "clipboard_too_large": "文本超出远程剪贴板的上限：64 KB，含控制字符时更少",
+     "close": "关闭",
++    "cloud_enroll_add": "通过代码添加设备",
++    "cloud_enroll_add_device": "添加设备",
++    "cloud_enroll_added": "已添加“{name}”。现在会显示在您的设备列表中。",
++    "cloud_enroll_already_adopted": "此设备已在云账户中。",
++    "cloud_enroll_asked": "请求时间：{time}",
++    "cloud_enroll_code_hint": "大写字母和连字符可省略。",
++    "cloud_enroll_code_label": "代码",
++    "cloud_enroll_device_id": "设备 ID",
++    "cloud_enroll_failed": "云未接受请求：{error}",
++    "cloud_enroll_find": "查找设备",
++    "cloud_enroll_instructions": "在设备上打开“设置”“远程访问”“JetKVM 云”，然后选择“请求注册”。输入显示的代码。",
++    "cloud_enroll_invalid": "此代码无效或已过期。请检查设备上的代码，或请求新的代码。",
++    "cloud_enroll_name_label": "名称（可选）",
++    "cloud_enroll_no_answer": "云端未及时响应。请重试。",
++    "cloud_enroll_no_lookup": "此云端无法按代码查找设备。需要更新版本的云端软件。",
++    "cloud_enroll_rate_limited": "尝试次数过多。请等待一分钟后重试。",
++    "cloud_enroll_screen_alt": "设备请求时的已连接屏幕",
++    "cloud_enroll_screen_at": "{time} 的屏幕",
++    "cloud_enroll_screen_unavailable": "图像不可用",
++    "cloud_enroll_step": "第 {step} 步，共 {total} 步",
+     "cloud_kvms": "云端 KVM 设备",
+     "cloud_kvms_description": "管理您的云端 KVM 设备并安全地进行连接。",
+     "cloud_kvms_no_devices": "未找到任何设备",
+diff --git a/ui/src/components/AddDeviceByCode.tsx b/ui/src/components/AddDeviceByCode.tsx
+new file mode 100644
+index 00000000..ad965edb
+--- /dev/null
++++ b/ui/src/components/AddDeviceByCode.tsx
+@@ -0,0 +1,325 @@
++import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
++
++import api from "@/api";
++import { CLOUD_API } from "@/ui.config";
++import { formatters } from "@/utils";
++import { normalizeUserCode } from "@/utils/cloudEnrollment";
++import { Button } from "@components/Button";
++import { FieldError, InputFieldWithLabel } from "@components/InputField";
++import { m } from "@localizations/messages.js";
++import { getLocale } from "@localizations/runtime.js";
++
++const enrollments = `${CLOUD_API}/devices/enrollments`;
++const answerMs = 15_000;
++
++interface FoundEnrollment {
++  userCode: string;
++  deviceId: string;
++  createdAt: string;
++  hasScreen: boolean;
++}
++
++// A request to the cloud that gives up by itself after a while. Abort it when
++// its answer is no longer wanted, and when it is done.
++function attempt() {
++  const request = new AbortController();
++  const timer = setTimeout(
++    () => request.abort(new DOMException("No answer in time", "TimeoutError")),
++    answerMs,
++  );
++  request.signal.addEventListener("abort", () => clearTimeout(timer));
++  return request;
++}
++
++const isJson = (answer: Response) => !!answer.headers.get("Content-Type")?.includes("json");
++
++// The cloud gives one answer for a code it does not know and for one that expired.
++// It words its own errors as JSON, so any other 404 is a route that it does not have.
++function failure(answer: unknown, route?: "lookup") {
++  if (answer instanceof DOMException && answer.name === "TimeoutError")
++    return m.cloud_enroll_no_answer();
++  if (!(answer instanceof Response)) return m.cloud_enroll_failed({ error: String(answer) });
++  if (answer.status === 404 && route === "lookup" && !isJson(answer))
++    return m.cloud_enroll_no_lookup();
++  if ([400, 404, 422].includes(answer.status)) return m.cloud_enroll_invalid();
++  if (answer.status === 409) return m.cloud_enroll_already_adopted();
++  if (answer.status === 429) return m.cloud_enroll_rate_limited();
++  return m.cloud_enroll_failed({ error: answer.statusText || String(answer.status) });
++}
++
++const clockTime = (date: string) =>
++  new Intl.DateTimeFormat(getLocale() || "en-US", { hour: "2-digit", minute: "2-digit" }).format(
++    new Date(date),
++  );
++
++// The image needs the session cookie, so it is fetched and shown from memory.
++// It belongs to one enrollment: another one never shows the picture of the last.
++function useEnrollmentScreen(enrollment: FoundEnrollment | null) {
++  const [screen, setScreen] = useState<{ url: string } | "failed" | null>(null);
++  const userCode = enrollment?.hasScreen ? enrollment.userCode : null;
++  const { deviceId, createdAt } = enrollment ?? {};
++
++  useEffect(() => {
++    if (!userCode) return;
++    let url = "";
++    const request = attempt();
++    api
++      .GET(`${enrollments}/screen?userCode=${encodeURIComponent(userCode)}`, {
++        signal: request.signal,
++      })
++      .then(async res => {
++        const image = res.ok ? await res.blob() : null;
++        if (request.signal.aborted) return;
++        if (!image?.type.startsWith("image/")) return setScreen("failed");
++        url = URL.createObjectURL(image);
++        setScreen({ url });
++      })
++      .catch(e => {
++        if (request.signal.reason === "left") return;
++        console.error(e);
++        setScreen("failed");
++      })
++      .finally(() => request.abort("left"));
++    return () => {
++      request.abort("left");
++      if (url) URL.revokeObjectURL(url);
++      setScreen(null);
++    };
++  }, [userCode, deviceId, createdAt]);
++
++  // For an image that arrived and cannot be drawn.
++  const broken = useCallback(() => setScreen("failed"), []);
++  return {
++    url: screen && screen !== "failed" ? screen.url : null,
++    failed: screen === "failed",
++    broken,
++  };
++}
++
++const screenFrame =
++  "aspect-video w-full rounded-md bg-black object-contain ring-1 ring-line-strong";
++
++// Stands where a screen image would be.
++function ScreenPlaceholder({ text }: { text: string }) {
++  return (
++    <div className="grid aspect-video w-full place-items-center rounded-md bg-surface-strong px-2 text-center text-[11px] leading-[14px] text-ink-subtle">
++      {text}
++    </div>
++  );
++}
++
++export function AddDeviceByCode({
++  open,
++  onClose,
++  onAdded,
++}: {
++  open: boolean;
++  onClose: () => void;
++  onAdded: () => void;
++}) {
++  const [code, setCode] = useState("");
++  const [name, setName] = useState("");
++  const [found, setFound] = useState<FoundEnrollment | null>(null);
++  const [error, setError] = useState<string | null>(null);
++  const [busy, setBusy] = useState(false);
++  const [added, setAdded] = useState<string | null>(null);
++  const screen = useEnrollmentScreen(found);
++  // The lookup or claim whose answer the form waits for.
++  const asked = useRef<AbortController | null>(null);
++  const headingId = useId();
++  const errorId = useId();
++
++  const [wasOpen, setWasOpen] = useState(open);
++  if (open !== wasOpen) {
++    setWasOpen(open);
++    setCode("");
++    setName("");
++    setFound(null);
++    setError(null);
++    setBusy(false);
++    if (open) setAdded(null);
++  }
++
++  // An answer that comes after the form was closed, or opened again, is for nobody.
++  useEffect(
++    () => () => {
++      asked.current?.abort("left");
++      asked.current = null;
++    },
++    [open],
++  );
++
++  // Each returns the message for a failure, and nothing when it worked.
++  const find = async (request: AbortController) => {
++    const userCode = normalizeUserCode(code);
++    if (!userCode) return m.cloud_enroll_invalid();
++    const res = await api.GET(`${enrollments}/lookup?userCode=${encodeURIComponent(userCode)}`, {
++      signal: request.signal,
++    });
++    if (!res.ok) return failure(res, "lookup");
++    const enrollment = (await res.json()) as FoundEnrollment;
++    if (asked.current === request) setFound({ ...enrollment, userCode });
++  };
++
++  const claim = async (enrollment: FoundEnrollment, request: AbortController) => {
++    const res = await api.POST(
++      `${enrollments}/claim`,
++      { userCode: enrollment.userCode, name: name.trim() || undefined },
++      { signal: request.signal },
++    );
++    if (!res.ok) {
++      // The code can expire between the two steps. Ask for it again.
++      if (res.status === 404 && asked.current === request) setFound(null);
++      return failure(res);
++    }
++    const device = (await res.json()) as { deviceId: string; name: string | null };
++    if (asked.current !== request) return;
++    setAdded(device.name || device.deviceId);
++    onAdded();
++    onClose();
++  };
++
++  const submit = async (event: FormEvent) => {
++    event.preventDefault();
++    if (busy) return;
++    const request = attempt();
++    asked.current = request;
++    setBusy(true);
++    setError(null);
++    let problem: string | undefined;
++    try {
++      problem = await (found ? claim(found, request) : find(request));
++    } catch (e) {
++      problem = failure(request.signal.aborted ? request.signal.reason : e);
++      if (asked.current === request) console.error(e);
++    }
++    if (asked.current !== request) return;
++    asked.current = null;
++    request.abort();
++    if (problem) setError(problem);
++    setBusy(false);
++  };
++
++  const alert = (
++    <div role="alert" id={errorId} className="empty:hidden">
++      {error && <FieldError error={error} />}
++    </div>
++  );
++  const actions = (text: string) => (
++    <div className="flex flex-wrap gap-2">
++      <Button size="SM" theme="primary" type="submit" text={text} loading={busy} />
++      <Button size="SM" theme="light" text={m.cancel()} onClick={onClose} />
++    </div>
++  );
++  const stepNumber = (step: number) => (
++    <p className="text-[11px] leading-4 tracking-wider text-ink-subtle uppercase">
++      {m.cloud_enroll_step({ step, total: 2 })}
++    </p>
++  );
++
++  return (
++    <>
++      {open && (
++        <form
++          aria-labelledby={headingId}
++          onSubmit={submit}
++          noValidate
++          className="grid gap-3 rounded-xl bg-surface p-4 select-text"
++        >
++          <h2 id={headingId} className="text-sm leading-5 font-semibold text-ink">
++            {m.cloud_enroll_add()}
++          </h2>
++          {!found ? (
++            <>
++              {stepNumber(1)}
++              <p className="text-[12.5px] leading-[18px] text-ink-subtle">
++                {m.cloud_enroll_instructions()}
++              </p>
++              <div className="max-w-xs">
++                <InputFieldWithLabel
++                  size="MD"
++                  label={m.cloud_enroll_code_label()}
++                  description={m.cloud_enroll_code_hint()}
++                  className="font-mono"
++                  placeholder="BKRT-MQXZ"
++                  autoComplete="off"
++                  autoCapitalize="characters"
++                  spellCheck={false}
++                  autoFocus
++                  data-1p-ignore
++                  value={code}
++                  readOnly={busy}
++                  aria-invalid={error ? true : undefined}
++                  aria-describedby={errorId}
++                  onChange={event => {
++                    setCode(event.target.value);
++                    setError(null);
++                  }}
++                />
++              </div>
++              {alert}
++              {actions(m.cloud_enroll_find())}
++            </>
++          ) : (
++            <>
++              {stepNumber(2)}
++              <div className="flex flex-wrap items-start gap-x-5 gap-y-4">
++                {screen.url && (
++                  <figure className="w-80 max-w-full shrink-0">
++                    <img
++                      src={screen.url}
++                      alt={m.cloud_enroll_screen_alt()}
++                      className={screenFrame}
++                      onError={screen.broken}
++                    />
++                    <figcaption className="mt-1 text-[11px] leading-[14px] text-ink-subtle">
++                      {m.cloud_enroll_screen_at({ time: clockTime(found.createdAt) })}
++                    </figcaption>
++                  </figure>
++                )}
++                {screen.failed && (
++                  <div className="w-80 max-w-full shrink-0">
++                    <ScreenPlaceholder text={m.cloud_enroll_screen_unavailable()} />
++                  </div>
++                )}
++                <div className="grid min-w-56 flex-1 gap-2.5">
++                  <dl className="grid grid-cols-[auto_1fr] gap-x-2 text-[12.5px] leading-5 text-ink-muted">
++                    <dt>{m.cloud_enroll_code_label()}</dt>
++                    <dd className="font-mono text-ink">{found.userCode}</dd>
++                    <dt>{m.cloud_enroll_device_id()}</dt>
++                    <dd className="font-mono break-all text-ink">{found.deviceId}</dd>
++                  </dl>
++                  <p className="-mt-2.5 text-[12.5px] leading-5 text-ink-muted">
++                    {m.cloud_enroll_asked({
++                      time: formatters.timeAgo(new Date(found.createdAt)) ?? "",
++                    })}
++                  </p>
++                  <InputFieldWithLabel
++                    size="MD"
++                    label={m.cloud_enroll_name_label()}
++                    placeholder={m.register_device_name_placeholder()}
++                    autoFocus
++                    data-1p-ignore
++                    value={name}
++                    readOnly={busy}
++                    aria-describedby={errorId}
++                    onChange={event => setName(event.target.value)}
++                  />
++                </div>
++              </div>
++              {alert}
++              {actions(m.cloud_enroll_add_device())}
++            </>
++          )}
++        </form>
++      )}
++      <div role="status" className="empty:hidden">
++        {added && (
++          <p className="rounded-lg bg-green-600/10 px-3 py-2.5 text-[13px] leading-5 text-green-700 dark:bg-green-400/15 dark:text-green-300">
++            {m.cloud_enroll_added({ name: added })}
++          </p>
++        )}
++      </div>
++    </>
++  );
++}
+diff --git a/ui/src/components/CloudEnrollment.tsx b/ui/src/components/CloudEnrollment.tsx
+new file mode 100644
+index 00000000..c1e2b352
+--- /dev/null
++++ b/ui/src/components/CloudEnrollment.tsx
+@@ -0,0 +1,336 @@
++import { useCallback, useEffect, useRef, useState } from "react";
++import { useInterval } from "usehooks-ts";
++
++import notifications from "@/notifications";
++import {
++  type CloudEnrollmentState,
++  cloudHost,
++  cloudWasReached,
++  countdown,
++  secondsLeft,
++} from "@/utils/cloudEnrollment";
++import { Button } from "@components/Button";
++import { CheckboxWithLabel } from "@components/Checkbox";
++import { FieldError } from "@components/InputField";
++import LoadingSpinner from "@components/LoadingSpinner";
++import { SettingsItem } from "@components/SettingsItem";
++import { SettingsSection } from "@components/SettingsSection";
++import { JsonRpcResponse, RPC_NO_REPLY, useJsonRpc } from "@hooks/useJsonRpc";
++import { m } from "@localizations/messages.js";
++
++const statePollMs = 2000;
++// How long the device gets to answer. A start waits for the cloud, so it gets longer.
++const replyMs = 10_000;
++const startReplyMs = 30_000;
++const methodNotFound = -32601;
++
++// What went wrong on the way to the device or in its answer to a start.
++type Problem = { unanswered: true } | { unanswered?: false; error?: string };
++
++export function CloudEnrollment({
++  cloudApiUrl,
++  cloudAppUrl,
++  savedApiUrl,
++  savedAppUrl,
++  onApproved,
++  onActive,
++}: {
++  // The cloud on the page, which a new request goes to.
++  cloudApiUrl: string;
++  cloudAppUrl: string;
++  // The cloud the device has saved, which a request that was already waiting went to.
++  savedApiUrl: string;
++  savedAppUrl: string;
++  // Called until the page shows the device as adopted and this section leaves it.
++  onApproved: () => void;
++  // Says whether a request is being made, waits, or was approved.
++  onActive?: (active: boolean) => void;
++}) {
++  const { send } = useJsonRpc();
++  // Null until the device answers. Stays null on firmware that cannot enroll.
++  const [state, setState] = useState<CloudEnrollmentState | null>(null);
++  const [supported, setSupported] = useState(true);
++  const [starting, setStarting] = useState(false);
++  const [cancelling, setCancelling] = useState(false);
++  const [problem, setProblem] = useState<Problem | null>(null);
++  // The last state request got no usable answer.
++  const [stateUnanswered, setStateUnanswered] = useState(false);
++  const [sentTo, setSentTo] = useState<string | null>(null);
++  const [sendScreen, setSendScreen] = useState(true);
++  const [now, setNow] = useState(() => Date.now());
++  const requestButton = useRef<HTMLButtonElement>(null);
++  const pendingBlock = useRef<HTMLDivElement>(null);
++  const focusAfter = useRef<"start" | "cancel" | null>(null);
++  const mounted = useRef(false);
++  // The state request whose answer is awaited. Emptied to drop that answer.
++  const asking = useRef<object | null>(null);
++
++  const status = state?.status;
++  const pending = status === "pending";
++  const approved = status === "approved";
++  const active = starting || cancelling || pending || approved;
++
++  useEffect(() => {
++    mounted.current = true;
++    return () => {
++      mounted.current = false;
++    };
++  }, []);
++
++  // Sends one request with a deadline. The answer is dropped once the page is left.
++  const call = useCallback(
++    (
++      method: string,
++      params: object,
++      timeoutMs: number,
++      answer: (reply: { result: unknown } | { failed: Problem; code?: number }) => void,
++    ) => {
++      const unanswered = { failed: { unanswered: true as const } };
++      const settle: typeof answer = reply => {
++        if (mounted.current) answer(reply);
++      };
++      void send(
++        method,
++        params,
++        (resp: JsonRpcResponse) => {
++          if (!("error" in resp)) return settle({ result: resp.result });
++          if (resp.error.code === RPC_NO_REPLY) return settle(unanswered);
++          settle({
++            failed: { error: resp.error.data || resp.error.message },
++            code: resp.error.code,
++          });
++        },
++        { timeoutMs },
++      ).then(sent => sent || settle(unanswered));
++    },
++    [send],
++  );
++
++  // One state request at a time: a tick that finds one waiting does nothing.
++  const refresh = useCallback(() => {
++    if (asking.current) return;
++    const asked = {};
++    asking.current = asked;
++    call("getCloudEnrollmentState", {}, replyMs, reply => {
++      if (asking.current !== asked) return;
++      asking.current = null;
++      if ("failed" in reply) {
++        if (reply.code === methodNotFound) return setSupported(false);
++        return setStateUnanswered(true);
++      }
++      const answered = reply.result as CloudEnrollmentState;
++      setStateUnanswered(false);
++      setState(answered);
++      // The device has news of a request, which a failed start no longer describes.
++      if (answered.status !== "idle") setProblem(null);
++    });
++  }, [call]);
++
++  useEffect(() => {
++    // A reply on a channel that was replaced never comes.
++    asking.current = null;
++    refresh();
++  }, [refresh]);
++  useInterval(refresh, pending ? statePollMs : null);
++  useInterval(() => setNow(Date.now()), pending ? 1000 : null);
++
++  // The page shows the adopted device only after it read the cloud state, which can fail.
++  useEffect(() => {
++    if (approved) onApproved();
++  }, [approved, onApproved]);
++  useInterval(onApproved, approved ? statePollMs : null);
++
++  useEffect(() => onActive?.(active), [active, onActive]);
++
++  useEffect(() => {
++    if (focusAfter.current === "start" && pending) pendingBlock.current?.focus();
++    else if (focusAfter.current === "cancel" && !pending) requestButton.current?.focus();
++    else return;
++    focusAfter.current = null;
++  }, [pending]);
++
++  const start = () => {
++    if (active) return;
++    setStarting(true);
++    setProblem(null);
++    const host = cloudHost(cloudAppUrl, cloudApiUrl);
++    const failed = (failure: Problem) => {
++      setStarting(false);
++      setProblem(failure);
++      // The device may hold a code all the same, when only its answer was lost.
++      asking.current = null;
++      refresh();
++    };
++    call("setCloudUrl", { apiUrl: cloudApiUrl, appUrl: cloudAppUrl }, replyMs, reply => {
++      if ("failed" in reply) {
++        setStarting(false);
++        if (reply.failed.unanswered) return setProblem(reply.failed);
++        return notifications.error(
++          m.access_failed_update_cloud_url({ error: reply.failed.error || m.unknown_error() }),
++        );
++      }
++      call("startCloudEnrollment", { sendScreen }, startReplyMs, reply => {
++        if ("failed" in reply) return failed(reply.failed);
++        const started = reply.result as { userCode: string; expiresAt: string };
++        asking.current = null;
++        setStarting(false);
++        setStateUnanswered(false);
++        setSentTo(host);
++        setNow(Date.now());
++        focusAfter.current = "start";
++        setState({ status: "pending", ...started });
++        // The state says whether an image went with the request.
++        refresh();
++      });
++    });
++  };
++
++  const cancel = () => {
++    if (cancelling) return;
++    setCancelling(true);
++    call("cancelCloudEnrollment", {}, replyMs, reply => {
++      setCancelling(false);
++      if ("failed" in reply) {
++        return notifications.error(
++          reply.failed.unanswered
++            ? m.access_enroll_no_answer()
++            : reply.failed.error || m.unknown_error(),
++        );
++      }
++      asking.current = null;
++      focusAfter.current = "cancel";
++      setStateUnanswered(false);
++      setState({ status: "idle" });
++    });
++  };
++
++  if (!supported) return null;
++  if (!state && !stateUnanswered) return null;
++
++  const again = (text: string) => (
++    <Button size="SM" theme="light" text={text} loading={starting} onClick={start} />
++  );
++  const failure: Problem | null = problem ?? (status === "failed" ? { error: state?.error } : null);
++  const unanswered = (
++    <div role="alert" className="flex flex-wrap items-center justify-center gap-x-3 gap-y-2">
++      <FieldError error={m.access_enroll_no_answer()} />
++      <Button size="XS" theme="light" text={m.retry()} onClick={refresh} />
++    </div>
++  );
++
++  return (
++    <SettingsSection>
++      <SettingsItem
++        title={m.access_enroll_title()}
++        description={m.access_enroll_description()}
++        action={
++          <div className="flex flex-col items-end gap-2 max-md:items-stretch">
++            {!pending && !approved && (
++              <CheckboxWithLabel
++                size="SM"
++                label={m.access_enroll_send_screen()}
++                checked={sendScreen}
++                disabled={starting}
++                onChange={event => setSendScreen(event.target.checked)}
++              />
++            )}
++            <Button
++              ref={requestButton}
++              size="SM"
++              theme="light"
++              text={m.access_enroll_title()}
++              disabled={!state || pending || approved}
++              loading={starting}
++              onClick={start}
++            />
++          </div>
++        }
++      />
++      <div aria-live="polite" data-testid="cloud-enrollment-state">
++        {!state && unanswered}
++        {state?.status === "pending" && (
++          <div
++            ref={pendingBlock}
++            tabIndex={-1}
++            className="grid justify-items-center gap-3 text-center outline-none"
++          >
++            <p className="text-sm leading-5 font-medium text-ink">
++              {m.access_enroll_pending_title()}
++            </p>
++            <p
++              data-testid="cloud-enrollment-code"
++              className="w-full rounded-xl bg-control px-2 py-4 font-mono text-[32px] leading-tight font-semibold tracking-[0.12em] text-ink ring-1 ring-line-strong select-all ring-inset sm:text-[44px]"
++            >
++              {state.userCode}
++            </p>
++            {state.screenSent && (
++              <p className="text-[12.5px] leading-[18px] text-ink-subtle">
++                {m.access_enroll_screen_sent()}
++              </p>
++            )}
++            <p className="text-[12.5px] leading-[18px] text-ink-subtle">
++              <LoadingSpinner className="mr-1.5 inline size-3 align-[-1px] text-ink-subtle" />
++              {m.access_enroll_waiting({
++                host: sentTo ?? cloudHost(savedAppUrl, savedApiUrl),
++              })}{" "}
++              <span role="timer" className="tabular-nums">
++                {m.access_enroll_expires_in({
++                  time: countdown(secondsLeft(state.expiresAt, now)),
++                })}
++              </span>
++            </p>
++            {stateUnanswered && unanswered}
++            <Button
++              size="SM"
++              theme="light"
++              text={m.cancel()}
++              loading={cancelling}
++              onClick={cancel}
++            />
++          </div>
++        )}
++        {approved && <SettingsItem status="ok" title={m.access_enroll_approved_title()} loading />}
++        {!pending && !approved && failure?.unanswered && (
++          <SettingsItem
++            status="error"
++            title={m.access_enroll_no_answer()}
++            action={again(m.access_tls_tailscale_try_again())}
++          />
++        )}
++        {!pending && !approved && failure && !failure.unanswered && (
++          <SettingsItem
++            status="error"
++            title={
++              cloudWasReached(failure.error)
++                ? m.access_enroll_refused_title()
++                : m.access_enroll_failed_title()
++            }
++            description={
++              <>
++                {!cloudWasReached(failure.error) && m.access_enroll_failed_description()}
++                {failure.error && <span className="block break-words">{failure.error}</span>}
++              </>
++            }
++            action={again(m.access_tls_tailscale_try_again())}
++          />
++        )}
++        {!failure && status === "rejected" && (
++          <SettingsItem
++            status="error"
++            title={m.access_enroll_rejected_title()}
++            description={m.access_enroll_rejected_description()}
++            action={again(m.access_enroll_title())}
++          />
++        )}
++        {!failure && status === "expired" && (
++          <SettingsItem
++            status="attention"
++            title={m.access_enroll_expired_title()}
++            description={m.access_enroll_expired_description()}
++            action={again(m.access_enroll_new_code())}
++          />
++        )}
++      </div>
++    </SettingsSection>
++  );
++}
+diff --git a/ui/src/hooks/useJsonRpc.ts b/ui/src/hooks/useJsonRpc.ts
+index 46a6977c..e9c4e240 100644
+--- a/ui/src/hooks/useJsonRpc.ts
++++ b/ui/src/hooks/useJsonRpc.ts
+@@ -29,6 +29,9 @@ export interface JsonRpcErrorResponse {
+ 
+ export type JsonRpcResponse = JsonRpcSuccessResponse | JsonRpcErrorResponse;
+ 
++// The error a callback gets when its request had a deadline and no reply came in time.
++export const RPC_NO_REPLY = -32001;
++
+ const callbackStore = new Map<number | string, (resp: JsonRpcResponse) => void>();
+ let requestCounter = 0;
+ 
+@@ -85,6 +88,8 @@ export function useJsonRpc(
+       method: string,
+       params: unknown,
+       callback?: (resp: JsonRpcResponse) => void,
++      // With a deadline, the callback gets an RPC_NO_REPLY error when no reply comes in time.
++      options?: { timeoutMs?: number },
+     ): Promise<boolean> => {
+       if (rpcDataChannel?.readyState !== "open") return false;
+ 
+@@ -120,12 +125,23 @@ export function useJsonRpc(
+       // Drop the callback so it cannot wait forever for a reply.
+       try {
+         rpcDataChannel.send(JSON.stringify(payload));
+-        return true;
+       } catch (error) {
+         callbackStore.delete(payload.id);
+         console.error(`Failed to send RPC method "${method}"`, error);
+         return false;
+       }
++      if (callback && options?.timeoutMs) {
++        setTimeout(() => {
++          // Already answered, or the entry would wait for a reply forever.
++          if (!callbackStore.delete(payload.id)) return;
++          callback({
++            jsonrpc: "2.0",
++            error: { code: RPC_NO_REPLY, message: `No reply to "${method}" in time` },
++            id: payload.id,
++          });
++        }, options.timeoutMs);
++      }
++      return true;
+     },
+     [rpcDataChannel, isFailsafeMode, reason],
+   );
+diff --git a/ui/src/lab/device/device.ts b/ui/src/lab/device/device.ts
+index 049ccce9..13f5d3f7 100644
+--- a/ui/src/lab/device/device.ts
++++ b/ui/src/lab/device/device.ts
+@@ -6,7 +6,7 @@ import { hidKeyBufferSize } from "@hooks/stores";
+ import { createExtraCa } from "./extraCa";
+ import { keyboardLayout } from "./layouts";
+ import { netbirdConnected, scenarios } from "./scenarios";
+-import { createScreen } from "./screen";
++import { createScreen, screenImage } from "./screen";
+ import { createDeviceState, deviceId } from "./state";
+ import { createWireguard } from "./wireguard";
+ 
+@@ -64,6 +64,7 @@ export function createLabDevice(scenario: string) {
+   let loginTimer = 0;
+   let tlsTimer = 0;
+   let netbirdTimer = 0;
++  let enrollmentTimer = 0;
+   let tokenCount = 0;
+ 
+   const isDown = () => Date.now() < downUntil;
+@@ -261,6 +262,30 @@ export function createLabDevice(scenario: string) {
+     },
+     setCloudUrl: ({ apiUrl, appUrl }) => merge("getCloudState", { url: apiUrl, appUrl }),
+     startCloudAdoption: () => "lab-adoption-code",
++    startCloudEnrollment: ({ sendScreen }) => {
++      const started = {
++        userCode: "DFGH-JKLM",
++        expiresAt: new Date(Date.now() + 900_000).toISOString(),
++      };
++      values.getCloudEnrollmentState = {
++        status: "pending",
++        ...started,
++        screenSent: sendScreen !== false,
++      };
++      const outcome = state.enrollmentOutcome;
++      window.clearTimeout(enrollmentTimer);
++      if (outcome) {
++        enrollmentTimer = window.setTimeout(() => {
++          values.getCloudEnrollmentState = { status: outcome };
++          if (outcome === "approved") merge("getCloudState", { connected: true, online: true });
++        }, 5000);
++      }
++      return { ...started, interval: 5 };
++    },
++    cancelCloudEnrollment: () => {
++      window.clearTimeout(enrollmentTimer);
++      values.getCloudEnrollmentState = { status: "idle" };
++    },
+     getKeyboardLayoutData: () => keyboardLayout(values.getKeyboardLayout as string),
+     checkUsbDevices: () => values.checkUsbDevices ?? { fits: true, fixes: [] },
+     setUsbDevices: ({ devices }) => {
+@@ -410,6 +435,7 @@ export function createLabDevice(scenario: string) {
+     window.clearTimeout(loginTimer);
+     window.clearTimeout(tlsTimer);
+     window.clearTimeout(netbirdTimer);
++    window.clearTimeout(enrollmentTimer);
+     for (const send of rpcChannels) {
+       for (const [method, params] of connectEvents()) {
+         send(JSON.stringify({ jsonrpc: "2.0", method, params }));
+@@ -564,10 +590,44 @@ export function createLabDevice(scenario: string) {
+     return { channel: channel as unknown as RTCDataChannel, open: () => openRpc(deliver) };
+   };
+ 
++  const enrollment = async (request: Request, route: string, query: URLSearchParams) => {
++    const { enrollments, devices } = state.cloud;
++    if (route === "lookup" && !state.cloud.lookup)
++      return new Response("Cannot GET /devices/enrollments/lookup", { status: 404 });
++    const body =
++      request.method === "GET" ? {} : ((await request.json().catch(() => ({}))) as Params);
++    const userCode = typeof body.userCode === "string" ? body.userCode : query.get("userCode");
++    const found = enrollments.find(candidate => candidate.userCode === userCode);
++    if (!found) return json({ error: "Not found" }, 404);
++    if (route === "lookup") return json(found);
++    if (route === "screen") {
++      const image = found.hasScreen && state.cloud.screenAvailable ? await screenImage() : null;
++      return image ? new Response(image) : json({ error: "Not found" }, 404);
++    }
++    if (route !== "claim") return json({ error: "Not found" }, 404);
++    const name = typeof body.name === "string" ? body.name : null;
++    state.cloud.enrollments = enrollments.filter(candidate => candidate !== found);
++    devices.unshift({
++      id: found.deviceId,
++      name: name ?? found.deviceId,
++      online: true,
++      lastSeen: new Date().toISOString(),
++      version: "0.5.12",
++    });
++    return json({ deviceId: found.deviceId, name });
++  };
++
+   const cloud = async (request: Request, path: string) => {
+     const { user, devices } = state.cloud;
+     if (path === "me") return json(user);
+     if (path === "devices") return json({ devices });
++    const [route, query] = path.split("?");
++    if (route.startsWith("devices/enrollments/"))
++      return enrollment(
++        request,
++        route.slice("devices/enrollments/".length),
++        new URLSearchParams(query),
++      );
+     const id = /^devices\/([^/]+)$/.exec(path)?.[1];
+     const device = devices.find(candidate => candidate.id === id);
+     if (!device) return json({ error: "Not found" }, 404);
+diff --git a/ui/src/lab/device/scenarios.ts b/ui/src/lab/device/scenarios.ts
+index 417f7458..efef66a7 100644
+--- a/ui/src/lab/device/scenarios.ts
++++ b/ui/src/lab/device/scenarios.ts
+@@ -165,6 +165,41 @@ export const scenarios: Record<string, (state: DeviceState) => void> = {
+   "cloud-no-devices": state => {
+     state.cloud.devices = [];
+   },
++  "cloud-enroll-pending": state => {
++    state.values.getCloudEnrollmentState = {
++      status: "pending",
++      userCode: "DFGH-JKLM",
++      expiresAt: new Date(Date.now() + 872_000).toISOString(),
++      screenSent: true,
++    };
++  },
++  "cloud-enroll-approved": state => {
++    state.enrollmentOutcome = "approved";
++  },
++  "cloud-enroll-rejected": state => {
++    state.values.getCloudEnrollmentState = { status: "rejected" };
++  },
++  "cloud-enroll-expired": state => {
++    state.values.getCloudEnrollmentState = { status: "expired" };
++  },
++  "cloud-enroll-failed": state => {
++    state.values.getCloudEnrollmentState = {
++      status: "failed",
++      error: "failed to reach the cloud: dial tcp: lookup api.cloud.example.com: no such host",
++    };
++  },
++  "cloud-enroll-refused": state => {
++    state.values.getCloudEnrollmentState = {
++      status: "failed",
++      error: "the cloud already has this device",
++    };
++  },
++  "cloud-no-lookup": state => {
++    state.cloud.lookup = false;
++  },
++  "cloud-no-screen-image": state => {
++    state.cloud.screenAvailable = false;
++  },
+   "no-wake-devices": state => {
+     state.values.getWakeOnLanDevices = [];
+   },
+diff --git a/ui/src/lab/device/screen.ts b/ui/src/lab/device/screen.ts
+index f0af2edf..c4fb9f23 100644
+--- a/ui/src/lab/device/screen.ts
++++ b/ui/src/lab/device/screen.ts
+@@ -76,3 +76,18 @@ export function createScreen() {
+   window.setInterval(() => draw(context), 500);
+   return canvas.captureStream(30).getVideoTracks()[0];
+ }
++
++// The still image a device sends along with a cloud enrollment.
++export function screenImage() {
++  const full = document.createElement("canvas");
++  full.width = width;
++  full.height = height;
++  const small = document.createElement("canvas");
++  small.width = 640;
++  small.height = 360;
++  const context = full.getContext("2d");
++  if (!context) throw new Error("The lab screen needs a 2D canvas");
++  draw(context);
++  small.getContext("2d")?.drawImage(full, 0, 0, small.width, small.height);
++  return new Promise<Blob | null>(resolve => small.toBlob(resolve, "image/jpeg", 0.7));
++}
+diff --git a/ui/src/lab/device/state.ts b/ui/src/lab/device/state.ts
+index 4c9e3091..9fb72177 100644
+--- a/ui/src/lab/device/state.ts
++++ b/ui/src/lab/device/state.ts
+@@ -71,7 +71,22 @@ export function createDeviceState() {
+           version: "0.5.12",
+         },
+       ],
++      enrollments: [
++        {
++          deviceId: "e5f6071829304152",
++          userCode: "BKRT-MQXZ",
++          createdAt: minutes(-2),
++          expiresAt: minutes(13),
++          hasScreen: true,
++        },
++      ],
++      // A cloud from before the lookup of a code has no such route.
++      lookup: true,
++      // The image an enrollment says it has can still be gone.
++      screenAvailable: true,
+     },
++    // What a cloud enrollment that starts in the lab ends as, after a moment.
++    enrollmentOutcome: null as "approved" | "rejected" | null,
+     values: {
+       getATXState: {
+         power: false,
+@@ -134,6 +149,9 @@ export function createDeviceState() {
+         loaded: 0,
+         now: minutes(0),
+       },
++      getCloudEnrollmentState: {
++        status: "idle",
++      },
+       getCloudState: {
+         connected: false,
+         url: "https://api.jetkvm.com",
+diff --git a/ui/src/lab/registry.ts b/ui/src/lab/registry.ts
+index 6559a71e..fdda224a 100644
+--- a/ui/src/lab/registry.ts
++++ b/ui/src/lab/registry.ts
+@@ -189,6 +189,12 @@ const devicePages = [
+     "extra-ca-special",
+   ),
+   page("Settings: Cloud, extra CA load fails", "/settings/access/cloud", "extra-ca-unreachable"),
++  page("Settings: Cloud enrollment pending", "/settings/access/cloud", "cloud-enroll-pending"),
++  page("Settings: Cloud enrollment approved", "/settings/access/cloud", "cloud-enroll-approved"),
++  page("Settings: Cloud enrollment rejected", "/settings/access/cloud", "cloud-enroll-rejected"),
++  page("Settings: Cloud enrollment expired", "/settings/access/cloud", "cloud-enroll-expired"),
++  page("Settings: Cloud enrollment failed", "/settings/access/cloud", "cloud-enroll-failed"),
++  page("Settings: Cloud enrollment refused", "/settings/access/cloud", "cloud-enroll-refused"),
+   page("Settings: MQTT", "/settings/mqtt"),
+   page("Settings: OS Services", "/settings/os-services"),
+   page("Settings: OS Services install", "/settings/os-services", "os-services-install"),
+@@ -220,6 +226,8 @@ const devicePages = [
+   cloud("Adopt: already adopted", "/devices/already-adopted"),
+   cloud("Devices", "/devices"),
+   cloud("Devices: none", "/devices", "cloud-no-devices"),
++  cloud("Devices: cloud without code lookup", "/devices", "cloud-no-lookup"),
++  cloud("Devices: enrollment image gone", "/devices", "cloud-no-screen-image"),
+   cloud("Rename device", `/devices/${deviceId}/rename`),
+   cloud("Deregister device", `/devices/${deviceId}/deregister`),
+ ];
+diff --git a/ui/src/routes/devices.$id.settings.access.cloud.tsx b/ui/src/routes/devices.$id.settings.access.cloud.tsx
+index c09fd968..5b9064e5 100644
+--- a/ui/src/routes/devices.$id.settings.access.cloud.tsx
++++ b/ui/src/routes/devices.$id.settings.access.cloud.tsx
+@@ -1,10 +1,11 @@
+-import { useCallback, useEffect, useState } from "react";
++import { useCallback, useEffect, useRef, useState } from "react";
+ import { useNavigate } from "react-router";
+ 
+ import { isOnDevice } from "@/main";
+ import notifications from "@/notifications";
+ import { cloudAdoptUrl } from "@/utils";
+ import { Button } from "@components/Button";
++import { CloudEnrollment } from "@components/CloudEnrollment";
+ import { ExtraCaSection } from "@components/ExtraCaSection";
+ import { InputFieldWithLabel } from "@components/InputField";
+ import { LinkCard, LinkCards } from "@components/LinkCard";
+@@ -27,26 +28,48 @@ export default function SettingsAccessCloudRoute() {
+   const [cloudApiUrl, setCloudApiUrl] = useState("");
+   const [cloudAppUrl, setCloudAppUrl] = useState("");
+   const [selectedProvider, setSelectedProvider] = useState<string>("jetkvm");
++  // The cloud the device has saved, whatever the fields below say by now.
++  const [savedCloud, setSavedCloud] = useState({ apiUrl: "", appUrl: "" });
++  const [enrolling, setEnrolling] = useState(false);
++  const readingApproval = useRef(false);
+ 
+-  const getCloudState = useCallback(() => {
+-    send("getCloudState", {}, (resp: JsonRpcResponse) => {
+-      if ("error" in resp) return console.error(resp.error);
+-      const cloudState = resp.result as CloudState;
+-      setAdopted(cloudState.connected);
+-      setCloudApiUrl(cloudState.url);
++  const getCloudState = useCallback(
++    (options?: { timeoutMs: number; done: () => void }) => {
++      void send(
++        "getCloudState",
++        {},
++        (resp: JsonRpcResponse) => {
++          options?.done();
++          if ("error" in resp) return console.error(resp.error);
++          const cloudState = resp.result as CloudState;
++          setAdopted(cloudState.connected);
++          setCloudApiUrl(cloudState.url);
++          setSavedCloud({ apiUrl: cloudState.url, appUrl: cloudState.appUrl ?? "" });
+ 
+-      if (cloudState.appUrl) setCloudAppUrl(cloudState.appUrl);
++          if (cloudState.appUrl) setCloudAppUrl(cloudState.appUrl);
+ 
+-      const isAPIJetKVMProd = cloudState.url === "https://api.jetkvm.com";
+-      const isAppJetKVMProd = cloudState.appUrl === "https://app.jetkvm.com";
++          const isAPIJetKVMProd = cloudState.url === "https://api.jetkvm.com";
++          const isAppJetKVMProd = cloudState.appUrl === "https://app.jetkvm.com";
+ 
+-      if (isAPIJetKVMProd && isAppJetKVMProd) {
+-        setSelectedProvider("jetkvm");
+-      } else {
+-        setSelectedProvider("custom");
+-      }
+-    });
+-  }, [send]);
++          if (isAPIJetKVMProd && isAppJetKVMProd) {
++            setSelectedProvider("jetkvm");
++          } else {
++            setSelectedProvider("custom");
++          }
++        },
++        options && { timeoutMs: options.timeoutMs },
++      ).then(sent => sent || options?.done());
++    },
++    [send],
++  );
++
++  // An approved enrollment asks again until the device says that it is adopted,
++  // one request at a time.
++  const onEnrollmentApproved = useCallback(() => {
++    if (readingApproval.current) return;
++    readingApproval.current = true;
++    getCloudState({ timeoutMs: 10_000, done: () => (readingApproval.current = false) });
++  }, [getCloudState]);
+ 
+   const deregisterDevice = () => {
+     send("deregisterDevice", {}, (resp: JsonRpcResponse) => {
+@@ -71,6 +94,11 @@ export default function SettingsAccessCloudRoute() {
+         notifications.error(m.access_no_device_id());
+         return;
+       }
++      // Signing in would point the device at another cloud than the one that holds its code.
++      if (enrolling) {
++        notifications.error(m.access_enroll_adopt_blocked());
++        return;
++      }
+ 
+       send("setCloudUrl", { apiUrl: cloudApiUrl, appUrl: cloudAppUrl }, (resp: JsonRpcResponse) => {
+         if ("error" in resp) {
+@@ -96,7 +124,7 @@ export default function SettingsAccessCloudRoute() {
+         });
+       });
+     },
+-    [deviceId, send],
++    [deviceId, enrolling, send],
+   );
+ 
+   const handleProviderChange = (value: string) => {
+@@ -175,6 +203,15 @@ export default function SettingsAccessCloudRoute() {
+             />
+           </LinkCards>
+ 
++          <CloudEnrollment
++            cloudApiUrl={cloudApiUrl}
++            cloudAppUrl={cloudAppUrl}
++            savedApiUrl={savedCloud.apiUrl}
++            savedAppUrl={savedCloud.appUrl}
++            onApproved={onEnrollmentApproved}
++            onActive={setEnrolling}
++          />
++
+           <SettingsSection footer={securityNote}>
+             <SettingsItem
+               title={m.access_cloud_provider_title()}
+diff --git a/ui/src/routes/devices.tsx b/ui/src/routes/devices.tsx
+index 7f3435c3..b52ce05c 100644
+--- a/ui/src/routes/devices.tsx
++++ b/ui/src/routes/devices.tsx
+@@ -1,12 +1,13 @@
+ import { ArrowRightIcon } from "@phosphor-icons/react/ArrowRight";
+ import { DevicesIcon } from "@phosphor-icons/react/Devices";
+-import { useState } from "react";
++import { useRef, useState } from "react";
+ import { Outlet, useLoaderData, useRevalidator, type LoaderFunction } from "react-router";
+ import { useInterval } from "usehooks-ts";
+ 
+ import { checkAuth } from "@/main";
+ import { CLOUD_API } from "@/ui.config";
+-import { LinkButton } from "@components/Button";
++import { AddDeviceByCode } from "@components/AddDeviceByCode";
++import { Button, LinkButton } from "@components/Button";
+ import EmptyCard from "@components/EmptyCard";
+ import DashboardNavbar from "@components/Header";
+ import KvmCard from "@components/KvmCard";
+@@ -50,6 +51,8 @@ export default function DevicesRoute() {
+   if (loaded && loaded !== devices) setDevices(loaded);
+   const revalidate = useRevalidator();
+   useInterval(revalidate.revalidate, 4000);
++  const [adding, setAdding] = useState(false);
++  const addButton = useRef<HTMLButtonElement>(null);
+   return (
+     <div className="relative h-full bg-column">
+       <div className="grid h-full grid-rows-(--grid-headerBody) select-none">
+@@ -62,13 +65,30 @@ export default function DevicesRoute() {
+ 
+         <div className="flex h-full overflow-y-auto">
+           <div className="mx-auto h-full w-full space-y-6 px-4 sm:max-w-6xl sm:px-8 md:max-w-7xl md:px-12 lg:max-w-8xl">
+-            <div className="mt-8 flex items-center justify-between border-b border-line pb-4">
++            <div className="mt-8 flex flex-wrap items-center justify-between gap-3 border-b border-line pb-4">
+               <div>
+                 <h1 className="text-xl font-semibold text-ink">{m.cloud_kvms()}</h1>
+                 <p className="text-sm text-ink-muted">{m.cloud_kvms_description()}</p>
+               </div>
++              <Button
++                ref={addButton}
++                size="SM"
++                theme="primary"
++                text={m.cloud_enroll_add()}
++                aria-expanded={adding}
++                onClick={() => setAdding(true)}
++              />
+             </div>
+ 
++            <AddDeviceByCode
++              open={adding}
++              onClose={() => {
++                setAdding(false);
++                addButton.current?.focus();
++              }}
++              onAdded={revalidate.revalidate}
++            />
++
+             {devices.length === 0 ? (
+               <div className="max-w-3xl">
+                 <EmptyCard
+diff --git a/ui/src/utils/cloudEnrollment.ts b/ui/src/utils/cloudEnrollment.ts
+new file mode 100644
+index 00000000..dacd20d9
+--- /dev/null
++++ b/ui/src/utils/cloudEnrollment.ts
+@@ -0,0 +1,53 @@
++export type CloudEnrollmentStatus =
++  | "idle"
++  | "pending"
++  | "approved"
++  | "rejected"
++  | "expired"
++  | "failed";
++
++export interface CloudEnrollmentState {
++  status: CloudEnrollmentStatus;
++  userCode?: string;
++  expiresAt?: string;
++  error?: string;
++  screenSent?: boolean;
++}
++
++// The cloud compares codes without case and without the dash. A code of the
++// usual length is written the way the device shows it.
++export function normalizeUserCode(input: string) {
++  const code = input.replace(/[\s\u2010-\u2015-]/g, "").toUpperCase();
++  return code.length === 8 ? `${code.slice(0, 4)}-${code.slice(4)}` : code;
++}
++
++export function secondsLeft(expiresAt: string | undefined, now: number) {
++  const left = Math.ceil((Date.parse(expiresAt ?? "") - now) / 1000);
++  return Number.isFinite(left) ? Math.max(left, 0) : 0;
++}
++
++export function countdown(seconds: number) {
++  const pad = (value: number) => String(value).padStart(2, "0");
++  const hours = Math.floor(seconds / 3600);
++  const minutes = Math.floor((seconds % 3600) / 60);
++  const rest = pad(seconds % 60);
++  return hours > 0 ? `${hours}:${pad(minutes)}:${rest}` : `${pad(minutes)}:${rest}`;
++}
++
++// The name of the cloud a person recognizes: the host of its app, or of its API.
++export function cloudHost(appUrl: string, apiUrl: string) {
++  for (const url of [appUrl, apiUrl]) {
++    try {
++      return new URL(url).host;
++    } catch {
++      // Not a URL, try the next one.
++    }
++  }
++  return apiUrl;
++}
++
++// The firmware words a request that never got to the cloud this way. Any other
++// error is the cloud's answer, or the device's own refusal to ask.
++export function cloudWasReached(error: string | undefined) {
++  return !!error && !error.startsWith("failed to reach the cloud");
++}
+diff --git a/ui/tests/cloud-enrollment-ui.mjs b/ui/tests/cloud-enrollment-ui.mjs
+new file mode 100644
+index 00000000..e813f843
+--- /dev/null
++++ b/ui/tests/cloud-enrollment-ui.mjs
+@@ -0,0 +1,656 @@
++import assert from "node:assert/strict";
++import { statSync } from "node:fs";
++import { fileURLToPath } from "node:url";
++
++import { chromium } from "playwright";
++import { rolldown } from "rolldown";
++
++const src = fileURLToPath(new URL("../src/", import.meta.url));
++const entry = fileURLToPath(new URL("./cloud-enrollment-ui-entry.ts", import.meta.url));
++const aliases = { "@components/": "components/", "@hooks/": "hooks/", "@/": "" };
++const mocks = {
++  "@hooks/stores": "\0stores",
++  "@/main": "\0main",
++  "./adopt": "\0adopt",
++  "@localizations/messages.js": "\0messages",
++  "@localizations/runtime.js": "\0runtime",
++  "@/notifications": "\0notifications",
++  "@/utils": "\0utils",
++  "@components/ExtraCaSection": "\0extra-ca",
++};
++
++const bundle = await rolldown({
++  input: entry,
++  checks: { moduleLevelDirective: false },
++  transform: {
++    define: {
++      "process.env.NODE_ENV": '"production"',
++      "import.meta.env": '{ "MODE": "cloud-test", "VITE_CLOUD_API": "https://api.cloud.test" }',
++      "import.meta.hot": "undefined",
++    },
++  },
++  plugins: [
++    {
++      name: "cloud-enrollment-test-env",
++      resolveId(source) {
++        if (source === entry) return entry;
++        if (mocks[source]) return mocks[source];
++        const prefix = Object.keys(aliases).find(alias => source.startsWith(alias));
++        if (!prefix) return;
++        const base = `${src}${aliases[prefix]}${source.slice(prefix.length)}`;
++        return ["", ".tsx", ".ts"]
++          .map(ext => base + ext)
++          .find(path => statSync(path, { throwIfNoEntry: false })?.isFile());
++      },
++      load(id) {
++        // The RPC hook is the real one. It sends over window.channel.
++        if (id === "\0stores")
++          return `
++        export const useRTCStore = () => ({ rpcDataChannel: window.channel });
++        export const useFailsafeModeStore = () => ({ isFailsafeMode: false, reason: "" });
++      `;
++        if (id === "\0main") return "export const isOnDevice = true;";
++        if (id === "\0adopt") return "export {};";
++        // The extra CA section has its own test. Here it would only add its requests.
++        if (id === "\0extra-ca") return "export const ExtraCaSection = () => null;";
++        if (id === "\0messages")
++          return `export const m = new Proxy({}, { get: (_, name) => params =>
++            [name, ...Object.values(params ?? {})].join(" ") });`;
++        if (id === "\0runtime") return 'export const getLocale = () => "en";';
++        if (id === "\0notifications")
++          return "export default { error: text => window.notified.push(text) };";
++        if (id === "\0utils")
++          return `
++        export const formatters = { timeAgo: () => "earlier" };
++        export const cloudAdoptUrl = () => "#adopting";
++        export const isMac = false;
++      `;
++        if (id === entry)
++          return `
++        import { createElement, useState } from "react";
++        import { createRoot } from "react-dom/client";
++        import { flushSync } from "react-dom";
++        import { createMemoryRouter, RouterProvider } from "react-router";
++        import { AddDeviceByCode } from "../src/components/AddDeviceByCode";
++        import { CloudEnrollment } from "../src/components/CloudEnrollment";
++        import Settings from "../src/routes/devices.$id.settings.access.cloud";
++        function Cloud() {
++          const [open, setOpen] = useState(true);
++          window.reopen = () => flushSync(() => setOpen(true));
++          return createElement(AddDeviceByCode, {
++            open,
++            onClose: () => (window.dismissed++, setOpen(false)),
++            onAdded: () => window.added++,
++          });
++        }
++        const views = {
++          device: () => createElement(CloudEnrollment, {
++            cloudApiUrl: "https://api.cloud.test",
++            cloudAppUrl: "https://cloud.test",
++            savedApiUrl: "https://api.saved.test",
++            savedAppUrl: "https://saved.test",
++            onApproved: () => window.approved++,
++          }),
++          settings: () => createElement(Settings),
++          cloud: () => createElement(Cloud),
++        };
++        let root = null;
++        window.mount = view => {
++          root = createRoot(document.getElementById("root"));
++          const router = createMemoryRouter([{ path: "*", element: views[view]() }]);
++          flushSync(() => root.render(createElement(RouterProvider, { router })));
++        };
++        window.unmount = () => flushSync(() => root.unmount());
++      `;
++      },
++    },
++  ],
++});
++const { output } = await bundle.generate({ format: "iife" });
++await bundle.close();
++
++const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, headless: true });
++try {
++  const page = await browser.newPage();
++  page.on("pageerror", error => console.error(error));
++  // The deadlines are long. The tests move the page's clock past them.
++  await page.clock.install();
++  await page.setContent('<div id="root"></div>');
++  await page.addScriptTag({ content: output[0].code });
++  await page.evaluate(() => {
++    window.channel = Object.assign(new EventTarget(), {
++      readyState: "open",
++      send(data) {
++        const { id, method, params } = JSON.parse(data);
++        window.calls.push([method, params]);
++        if (window.unsendable.includes(method)) throw new Error("the channel is closed");
++        if (window.silent.includes(method)) return;
++        const answer = window.device(method, params);
++        const reply = answer?.error ? answer : { result: answer };
++        setTimeout(() => {
++          const message = { data: JSON.stringify({ jsonrpc: "2.0", id, ...reply }) };
++          window.channel.dispatchEvent(new MessageEvent("message", message));
++        }, 0);
++      },
++    });
++  });
++
++  // The device answers from window.state, the way the firmware keeps the enrollment.
++  // It says nothing to the methods in window.silent, and those in
++  // window.unsendable cannot be sent at all.
++  async function mountDevice(
++    state,
++    { startError, supported = true, silent = [], view = "device", cloudStates = [] } = {},
++  ) {
++    await page.evaluate(
++      ({ state, startError, supported, silent, view, cloudStates }) => {
++        window.calls = [];
++        window.notified = [];
++        window.approved = 0;
++        window.state = state;
++        window.silent = silent;
++        window.unsendable = [];
++        window.device = (method, params) => {
++          if (method === "setCloudUrl") return null;
++          if (method === "getDeviceID") return "a1b2c3d4e5f60718";
++          if (method === "startCloudAdoption") return "adoption-code";
++          if (method === "getCloudState")
++            return (
++              cloudStates.shift() ?? {
++                connected: false,
++                url: "https://api.saved.test",
++                appUrl: "https://saved.test",
++              }
++            );
++          if (!supported) return { error: { code: -32601, message: "Method not found" } };
++          if (method === "getCloudEnrollmentState") return window.state;
++          if (method === "cancelCloudEnrollment")
++            return ((window.state = { status: "idle" }), null);
++          if (startError)
++            return { error: { code: -32603, message: "Internal error", data: startError } };
++          const started = {
++            userCode: "BKRT-MQXZ",
++            expiresAt: new Date(Date.now() + 872_000).toISOString(),
++          };
++          window.state = { status: "pending", ...started, screenSent: params.sendScreen };
++          return { ...started, interval: 5 };
++        };
++        window.mount(view);
++      },
++      { state, startError, supported, silent, view, cloudStates },
++    );
++  }
++  const unmount = () => page.evaluate(() => window.unmount());
++  const calls = method =>
++    page.evaluate(
++      method => window.calls.filter(call => call[0] === method).map(call => call[1]),
++      method,
++    );
++  const request = page.getByRole("button", { name: "access_enroll_title", exact: true });
++  const code = page.getByTestId("cloud-enrollment-code");
++  const outcome = page.getByTestId("cloud-enrollment-state");
++
++  await mountDevice({ status: "idle" }, { supported: false });
++  await page.waitForFunction(() => window.calls.length > 0);
++  assert.equal(await request.count(), 0, "device: no request on firmware that cannot enroll");
++  await unmount();
++
++  await mountDevice({ status: "idle" });
++  const sendScreen = page.getByRole("checkbox", { name: "access_enroll_send_screen" });
++  assert.equal(await sendScreen.isChecked(), true, "device: the image is sent by default");
++  await request.click();
++  assert.equal(await code.textContent(), "BKRT-MQXZ");
++  assert.deepEqual(
++    await calls("setCloudUrl"),
++    [{ apiUrl: "https://api.cloud.test", appUrl: "https://cloud.test" }],
++    "device: the cloud on the page is the one that is asked",
++  );
++  assert.deepEqual(await calls("startCloudEnrollment"), [{ sendScreen: true }]);
++  assert.match(await outcome.textContent(), /access_enroll_waiting cloud\.test/);
++  assert.match(await page.getByRole("timer").textContent(), /access_enroll_expires_in 14:\d\d/);
++  await page.getByText("access_enroll_screen_sent").waitFor();
++  assert.equal(await request.isDisabled(), true, "device: one request at a time");
++  assert.equal(await sendScreen.count(), 0, "device: no image choice while a request waits");
++  assert.equal(
++    await page.evaluate(() =>
++      document.activeElement.contains(document.querySelector("[role=timer]")),
++    ),
++    true,
++    "device: focus moves to the code",
++  );
++
++  await page.getByRole("button", { name: "cancel" }).click();
++  await code.waitFor({ state: "detached" });
++  assert.deepEqual(await calls("cancelCloudEnrollment"), [{}]);
++  assert.equal(
++    await request.evaluate(button => button === document.activeElement),
++    true,
++    "device: focus returns to the request after a cancel",
++  );
++
++  await sendScreen.uncheck();
++  await request.click();
++  await code.waitFor();
++  assert.deepEqual((await calls("startCloudEnrollment")).at(-1), { sendScreen: false });
++  assert.equal(
++    await page.getByText("access_enroll_screen_sent").count(),
++    0,
++    "device: no word of an image that was not sent",
++  );
++  await unmount();
++
++  const pending = {
++    status: "pending",
++    userCode: "HTNW-CZPD",
++    expiresAt: new Date(Date.now() + 300_000).toISOString(),
++  };
++  const cancel = page.getByRole("button", { name: "cancel" });
++  await mountDevice(pending);
++  assert.equal(await code.textContent(), "HTNW-CZPD", "device: a pending code survives a reload");
++  assert.deepEqual(
++    await calls("startCloudEnrollment"),
++    [],
++    "device: a reload asks for no new code",
++  );
++
++  await page.evaluate(() => (window.state = { status: "rejected" }));
++  await page.getByText("access_enroll_rejected_title").waitFor();
++  assert.equal(await code.count(), 0);
++  await page.evaluate(() => (window.state = { status: "idle" }));
++  await outcome.getByRole("button", { name: "access_enroll_title" }).click();
++  assert.equal(
++    await code.textContent(),
++    "BKRT-MQXZ",
++    "device: a rejected request can be made again",
++  );
++  await unmount();
++
++  await mountDevice({ status: "expired" });
++  await page.getByText("access_enroll_expired_title").waitFor();
++  await page.getByRole("button", { name: "access_enroll_new_code" }).click();
++  assert.equal(await code.textContent(), "BKRT-MQXZ", "device: an expired code can be replaced");
++  await unmount();
++
++  await mountDevice({ status: "idle" }, { startError: "the cloud already has this device" });
++  await request.click();
++  await page.getByText("access_enroll_refused_title").waitFor();
++  await page.getByText("the cloud already has this device").waitFor();
++  assert.equal(
++    await outcome.getByText(/access_enroll_failed/).count(),
++    0,
++    "device: a refusal by a cloud that answered is not blamed on the network",
++  );
++  await unmount();
++
++  await mountDevice(
++    { status: "idle" },
++    { startError: "failed to reach the cloud: dial tcp: no route to host" },
++  );
++  await request.click();
++  await page.getByText("access_enroll_failed_title").waitFor();
++  await page.getByText("access_enroll_failed_description").waitFor();
++  await unmount();
++
++  await mountDevice({ ...pending });
++  await code.waitFor();
++  await page.evaluate(() => (window.state = { status: "approved" }));
++  await page.waitForFunction(() => window.approved === 1);
++  assert.equal(await code.count(), 0, "device: an approved request shows no code");
++  await unmount();
++
++  // No answer from the device: every request has a deadline, and says so.
++  const noAnswer = outcome.getByText("access_enroll_no_answer");
++  const tryAgain = outcome.getByRole("button", { name: "access_tls_tailscale_try_again" });
++  for (const method of ["setCloudUrl", "startCloudEnrollment"]) {
++    await mountDevice({ status: "idle" }, { silent: [method] });
++    await request.click();
++    await page.clock.runFor(31_000);
++    await noAnswer.waitFor();
++    assert.equal(await request.isEnabled(), true, `device: a lost ${method} reply ends the wait`);
++    await page.evaluate(() => (window.silent = []));
++    await tryAgain.click();
++    assert.equal(await code.textContent(), "BKRT-MQXZ", "device: the request can be made again");
++    await unmount();
++  }
++
++  // The device made the request and only its answer was lost: the code shows.
++  await mountDevice({ status: "idle" }, { silent: ["startCloudEnrollment"] });
++  await request.click();
++  await page.evaluate(() => (window.state = { status: "pending", userCode: "LOST-RPLY" }));
++  await page.clock.runFor(31_000);
++  assert.equal(await code.textContent(), "LOST-RPLY");
++  await page.evaluate(() => (window.state = { status: "rejected" }));
++  await page.getByText("access_enroll_rejected_title").waitFor();
++  assert.equal(await noAnswer.count(), 0, "device: the lost answer is no longer the news");
++  await unmount();
++
++  // A cancel that cannot be sent, or that gets no answer, says so.
++  await mountDevice({ ...pending });
++  await code.waitFor();
++  await page.evaluate(() => (window.unsendable = ["cancelCloudEnrollment"]));
++  await cancel.click();
++  await page.waitForFunction(() => window.notified.includes("access_enroll_no_answer"));
++  assert.equal(await code.count(), 1, "device: a cancel that cannot be sent keeps the code");
++  await page.evaluate(
++    () => ((window.unsendable = []), (window.silent = ["cancelCloudEnrollment"])),
++  );
++  await cancel.click();
++  assert.equal(await cancel.isDisabled(), true, "device: one cancel at a time");
++  await page.clock.runFor(11_000);
++  assert.equal((await calls("cancelCloudEnrollment")).length, 2);
++  assert.deepEqual(
++    await page.evaluate(() => window.notified),
++    ["access_enroll_no_answer", "access_enroll_no_answer"],
++    "device: a cancel without a reply says so",
++  );
++  assert.equal(await cancel.isEnabled(), true);
++  await unmount();
++
++  // The state is asked once at a time, and a lost answer shows.
++  await mountDevice({ ...pending });
++  await code.waitFor();
++  await page.evaluate(() => ((window.calls = []), (window.silent = ["getCloudEnrollmentState"])));
++  await page.clock.runFor(9_000);
++  assert.equal(
++    (await calls("getCloudEnrollmentState")).length,
++    1,
++    "device: no second state request while one waits",
++  );
++  await page.clock.runFor(4_000);
++  await outcome.getByRole("alert").getByText("access_enroll_no_answer").waitFor();
++  assert.equal(await code.count(), 1);
++  await page.evaluate(() => ((window.silent = []), (window.state = { status: "expired" })));
++  await outcome.getByRole("button", { name: "retry" }).click();
++  await page.getByText("access_enroll_expired_title").waitFor();
++  await unmount();
++
++  // Leaving the page ends the poll.
++  await mountDevice({ ...pending });
++  await code.waitFor();
++  await unmount();
++  await page.evaluate(() => (window.calls = []));
++  await page.clock.runFor(10_000);
++  assert.deepEqual(await calls("getCloudEnrollmentState"), [], "device: no poll after the page");
++
++  // The state cannot be read at all: the section says so and offers to ask again.
++  await mountDevice({ status: "idle" }, { silent: ["getCloudEnrollmentState"] });
++  await page.clock.runFor(11_000);
++  await outcome.getByRole("alert").getByText("access_enroll_no_answer").waitFor();
++  assert.equal(await request.isDisabled(), true);
++  await page.evaluate(() => (window.silent = []));
++  await outcome.getByRole("button", { name: "retry" }).click();
++  await request.click();
++  assert.equal(await code.textContent(), "BKRT-MQXZ");
++  await unmount();
++
++  // The settings page around the request: the waiting message names the cloud
++  // that got the code, whatever the field says later.
++  const saved = { connected: false, url: "https://api.saved.test", appUrl: "https://saved.test" };
++  const appUrl = page.getByRole("textbox", { name: "access_cloud_app_url_label" });
++  const adopt = page.getByRole("button", { name: "access_adopt_kvm" });
++
++  await mountDevice({ status: "idle" }, { view: "settings" });
++  await appUrl.fill("https://first.test");
++  await request.click();
++  await code.waitFor();
++  assert.deepEqual((await calls("setCloudUrl")).at(-1).appUrl, "https://first.test");
++  await appUrl.fill("https://second.test");
++  assert.match(
++    await outcome.textContent(),
++    /access_enroll_waiting first\.test/,
++    "settings: the waiting message names the cloud that got the code",
++  );
++
++  // The sign-in adoption does nothing while a request waits, and says why.
++  await adopt.click();
++  await page.waitForFunction(() => window.notified.includes("access_enroll_adopt_blocked"));
++  assert.deepEqual(
++    [(await calls("startCloudAdoption")).length, (await calls("setCloudUrl")).length],
++    [0, 1],
++    "settings: no sign-in adoption while a request waits",
++  );
++  await cancel.click();
++  await code.waitFor({ state: "detached" });
++  await adopt.click();
++  await page.waitForFunction(() => window.calls.some(call => call[0] === "startCloudAdoption"));
++  await unmount();
++
++  // A code that waited before the page opened went to the cloud the device has saved.
++  await mountDevice({ ...pending }, { view: "settings" });
++  await code.waitFor();
++  await appUrl.fill("https://second.test");
++  assert.match(
++    await outcome.textContent(),
++    /access_enroll_waiting saved\.test/,
++    "settings: a code found on the device waits on the cloud the device has saved",
++  );
++
++  // Approved, and the first reads of the cloud state fail: the page keeps asking.
++  await page.evaluate(() => (window.calls = []));
++  await unmount();
++  const noCloudState = { error: { code: -32603, message: "Internal error" } };
++  await mountDevice(
++    { ...pending },
++    { view: "settings", cloudStates: [saved, noCloudState, noCloudState] },
++  );
++  await code.waitFor();
++  await page.evaluate(() => (window.state = { status: "approved" }));
++  await outcome.getByText("access_enroll_approved_title").waitFor();
++  assert.equal(await request.isDisabled(), true, "settings: no new request once approved");
++  await page.evaluate(() => {
++    const cloudState = window.device;
++    window.device = (method, params) =>
++      method === "getCloudState" && window.calls.filter(call => call[0] === method).length > 3
++        ? { connected: true, url: "https://api.saved.test", appUrl: "https://saved.test" }
++        : cloudState(method, params);
++  });
++  await page.getByText("access_adopted_message").waitFor();
++  await unmount();
++
++  // The cloud answers from window.routes: a status or a body per route. The
++  // routes in window.held answer only when window.release is called, and an
++  // aborted request fails the way fetch fails it.
++  async function mountCloud(routes) {
++    await page.evaluate(routes => {
++      window.requests = [];
++      window.dismissed = 0;
++      window.added = 0;
++      window.routes = routes;
++      window.held = [];
++      window.waiting = [];
++      window.release = () => window.waiting.splice(0).forEach(answer => answer());
++      URL.createObjectURL = () =>
++        "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
++      const json = { "Content-Type": "application/json" };
++      window.fetch = (url, options = {}) =>
++        new Promise((resolve, reject) => {
++          const { pathname, searchParams } = new URL(url);
++          const route = pathname.split("/").pop();
++          const body = options.body ? JSON.parse(options.body) : Object.fromEntries(searchParams);
++          window.requests.push([options.method, route, body, options.credentials]);
++          const answer = window.routes[route];
++          const respond = () => {
++            if (route === "screen" && answer === 200)
++              resolve(new Response(new Blob(["image"], { type: "image/jpeg" })));
++            // A cloud that has no such route answers with a page, not with its JSON error.
++            else if (answer === "no route")
++              resolve(new Response("<pre>Cannot GET</pre>", { status: 404 }));
++            else if (typeof answer === "number")
++              resolve(new Response("{}", { status: answer, headers: json }));
++            else resolve(new Response(JSON.stringify(answer), { headers: json }));
++          };
++          options.signal?.addEventListener("abort", () => reject(options.signal.reason));
++          if (window.held.includes(route)) window.waiting.push(respond);
++          else respond();
++        });
++      window.mount("cloud");
++    }, routes);
++  }
++  const requests = () => page.evaluate(() => window.requests);
++  const found = {
++    deviceId: "a1b2c3d4e5f60718",
++    createdAt: "2026-01-01T14:02:00Z",
++    expiresAt: "2026-01-01T14:17:00Z",
++    hasScreen: true,
++  };
++  const codeField = page.getByRole("textbox", { name: "cloud_enroll_code_label" });
++  const nameField = page.getByRole("textbox", { name: "cloud_enroll_name_label" });
++  const alert = page.getByRole("alert");
++
++  await mountCloud({ lookup: 404 });
++  assert.equal(await codeField.evaluate(field => field === document.activeElement), true);
++  await codeField.fill("zzzz1234");
++  await codeField.press("Enter");
++  await alert.getByText("cloud_enroll_invalid").waitFor();
++  assert.equal(await codeField.getAttribute("aria-invalid"), "true");
++  assert.equal(await codeField.getAttribute("aria-describedby"), await alert.getAttribute("id"));
++  await codeField.fill("zzzz123");
++  assert.equal(await alert.textContent(), "", "cloud: typing clears the message");
++  await unmount();
++
++  await mountCloud({
++    lookup: found,
++    screen: 200,
++    claim: { deviceId: found.deviceId, name: "Rack 2" },
++  });
++  await codeField.fill(" bkrtmqxz");
++  await page.getByRole("button", { name: "cloud_enroll_find" }).click();
++  await nameField.waitFor();
++  assert.equal(await nameField.evaluate(field => field === document.activeElement), true);
++  await page.getByRole("img", { name: "cloud_enroll_screen_alt" }).waitFor();
++  await page.getByText("a1b2c3d4e5f60718").waitFor();
++  assert.equal(
++    await page.evaluate(() => window.added),
++    0,
++    "cloud: finding a device claims nothing",
++  );
++  await nameField.fill(" Rack 2 ");
++  await nameField.press("Enter");
++  await page.getByRole("status").getByText("cloud_enroll_added Rack 2").waitFor();
++  assert.deepEqual(await page.evaluate(() => [window.added, window.dismissed]), [1, 1]);
++  assert.deepEqual(await requests(), [
++    ["GET", "lookup", { userCode: "BKRT-MQXZ" }, "include"],
++    ["GET", "screen", { userCode: "BKRT-MQXZ" }, "include"],
++    ["POST", "claim", { userCode: "BKRT-MQXZ", name: "Rack 2" }, "include"],
++  ]);
++  await unmount();
++
++  await mountCloud({ lookup: { ...found, hasScreen: false }, claim: 404 });
++  await codeField.fill("BKRT-MQXZ");
++  await codeField.press("Enter");
++  await nameField.waitFor();
++  assert.equal(await page.getByRole("img").count(), 0, "cloud: no image when none was sent");
++  await nameField.press("Enter");
++  await alert.getByText("cloud_enroll_invalid").waitFor();
++  assert.equal(await codeField.inputValue(), "BKRT-MQXZ", "cloud: an expired code is asked again");
++  assert.deepEqual((await requests()).at(-1)[2], { userCode: "BKRT-MQXZ" }, "cloud: no empty name");
++  await unmount();
++
++  for (const [status, message] of [
++    [409, "cloud_enroll_already_adopted"],
++    [429, "cloud_enroll_rate_limited"],
++    [500, "cloud_enroll_failed"],
++  ]) {
++    await mountCloud({ lookup: found, screen: 404, claim: status });
++    await codeField.fill("BKRT-MQXZ");
++    await codeField.press("Enter");
++    await nameField.press("Enter");
++    await alert.getByText(message).waitFor();
++    assert.equal(await nameField.count(), 1, `cloud: ${status} keeps the device on the page`);
++    await unmount();
++  }
++
++  // A cloud that has no lookup is not a wrong code.
++  await mountCloud({ lookup: "no route" });
++  await codeField.fill("BKRT-MQXZ");
++  await codeField.press("Enter");
++  await alert.getByText("cloud_enroll_no_lookup").waitFor();
++  await unmount();
++
++  // An answer that comes after the form was closed and opened again is dropped.
++  const find = page.getByRole("button", { name: "cloud_enroll_find" });
++  const formCancel = page.getByRole("button", { name: "cancel" });
++  await mountCloud({ lookup: found, screen: 404, claim: { deviceId: found.deviceId, name: null } });
++  await page.evaluate(() => (window.held = ["lookup"]));
++  await codeField.fill("BKRT-MQXZ");
++  await find.click();
++  await page.waitForFunction(() => window.waiting.length === 1);
++  assert.equal(
++    await codeField.getAttribute("readonly"),
++    "",
++    "cloud: no other code during a lookup",
++  );
++  await formCancel.click();
++  await page.evaluate(() => window.reopen());
++  await codeField.fill("HTNW-CZPD");
++  await page.evaluate(() => window.release());
++  await page.clock.runFor(100);
++  assert.equal(await nameField.count(), 0, "cloud: the device of an abandoned lookup is not shown");
++  assert.equal(await codeField.inputValue(), "HTNW-CZPD");
++  assert.equal(await find.isEnabled(), true);
++
++  // The same for a claim.
++  await page.evaluate(() => (window.held = ["claim"]));
++  await find.click();
++  await nameField.press("Enter");
++  await page.waitForFunction(() => window.waiting.length === 1);
++  await formCancel.click();
++  await page.evaluate(() => window.reopen());
++  await codeField.fill("QVSL-RGHN");
++  await page.evaluate(() => window.release());
++  await page.clock.runFor(100);
++  assert.equal(
++    await codeField.inputValue(),
++    "QVSL-RGHN",
++    "cloud: an abandoned claim closes nothing",
++  );
++  assert.deepEqual(await page.evaluate(() => [window.added, window.dismissed]), [0, 2]);
++  assert.equal(await page.getByRole("status").textContent(), "");
++  await unmount();
++
++  // No answer from the cloud: the wait ends, and the same button asks again.
++  await mountCloud({ lookup: found, screen: 404 });
++  await page.evaluate(() => (window.held = ["lookup"]));
++  await codeField.fill("BKRT-MQXZ");
++  await find.click();
++  await page.clock.runFor(16_000);
++  await alert.getByText("cloud_enroll_no_answer").waitFor();
++  await page.evaluate(() => (window.held = []));
++  await find.click();
++  await nameField.waitFor();
++  await unmount();
++
++  // The image that was asked for cannot be had: a placeholder, and no time of a picture.
++  await mountCloud({ lookup: found, screen: 404 });
++  await codeField.fill("BKRT-MQXZ");
++  await find.click();
++  await page.getByText("cloud_enroll_screen_unavailable").waitFor();
++  assert.equal(await page.getByRole("img").count(), 0);
++  assert.equal(await page.getByText("cloud_enroll_screen_at").count(), 0);
++  await unmount();
++
++  // The same code found a second time never shows the picture of the first time.
++  await mountCloud({ lookup: found, screen: 200 });
++  await codeField.fill("BKRT-MQXZ");
++  await find.click();
++  await page.getByRole("img", { name: "cloud_enroll_screen_alt" }).waitFor();
++  await formCancel.click();
++  await page.evaluate(
++    () => ((window.routes.screen = 404), (window.held = ["screen"]), window.reopen()),
++  );
++  await codeField.fill("BKRT-MQXZ");
++  await find.click();
++  await nameField.waitFor();
++  assert.equal(
++    await page.getByRole("img").count(),
++    0,
++    "cloud: no picture left from the last lookup",
++  );
++  await page.evaluate(() => window.release());
++  await page.getByText("cloud_enroll_screen_unavailable").waitFor();
++  await unmount();
++
++  console.log("Cloud enrollment: device request and outcomes, add device by code: OK");
++} finally {
++  await browser.close();
++}
+diff --git a/ui/tests/cloud-enrollment.mjs b/ui/tests/cloud-enrollment.mjs
+new file mode 100644
+index 00000000..37412119
+--- /dev/null
++++ b/ui/tests/cloud-enrollment.mjs
+@@ -0,0 +1,57 @@
++import assert from "node:assert/strict";
++import { readFileSync } from "node:fs";
++import { stripTypeScriptTypes } from "node:module";
++import { test } from "node:test";
++
++const source = readFileSync(new URL("../src/utils/cloudEnrollment.ts", import.meta.url), "utf8");
++const outputText = stripTypeScriptTypes(source);
++const { cloudHost, cloudWasReached, countdown, normalizeUserCode, secondsLeft } = await import(
++  `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
++);
++
++test("a code is sent the way the device shows it, however it was typed", () => {
++  assert.equal(normalizeUserCode("BKRT-MQXZ"), "BKRT-MQXZ");
++  assert.equal(normalizeUserCode(" bkrtmqxz "), "BKRT-MQXZ");
++  assert.equal(normalizeUserCode("bkrt mqxz"), "BKRT-MQXZ");
++  assert.equal(normalizeUserCode("bkrt\u2013mqxz"), "BKRT-MQXZ");
++});
++
++test("a code of another length is sent without a dash, and an empty one stays empty", () => {
++  assert.equal(normalizeUserCode("bkrt-mq"), "BKRTMQ");
++  assert.equal(normalizeUserCode(" - "), "");
++});
++
++test("the time left rounds up, stops at zero and is zero without an expiry", () => {
++  const now = Date.parse("2026-01-01T00:00:00Z");
++  assert.equal(secondsLeft("2026-01-01T00:14:31.200Z", now), 872);
++  assert.equal(secondsLeft("2025-12-31T23:59:00Z", now), 0);
++  assert.equal(secondsLeft(undefined, now), 0);
++  assert.equal(secondsLeft("not a date", now), 0);
++});
++
++test("the countdown shows minutes and seconds, and hours for a long lifetime", () => {
++  assert.equal(countdown(872), "14:32");
++  assert.equal(countdown(59), "00:59");
++  assert.equal(countdown(0), "00:00");
++  assert.equal(countdown(86400), "24:00:00");
++  assert.equal(countdown(3723), "1:02:03");
++});
++
++test("the cloud is named by the host of its app, then of its API", () => {
++  assert.equal(
++    cloudHost("https://cloud.example.com", "https://api.cloud.example.com"),
++    "cloud.example.com",
++  );
++  assert.equal(
++    cloudHost("", "https://api.cloud.example.com:8443/v1"),
++    "api.cloud.example.com:8443",
++  );
++  assert.equal(cloudHost("", "not a url"), "not a url");
++});
++
++test("only a request that never got to the cloud is a network failure", () => {
++  assert.equal(cloudWasReached("failed to reach the cloud: dial tcp: no route to host"), false);
++  assert.equal(cloudWasReached(undefined), false);
++  assert.equal(cloudWasReached("the cloud already has this device"), true);
++  assert.equal(cloudWasReached("the cloud refused the enrollment: status 429"), true);
++});
+-- 
+2.53.0
+
