@@ -201,6 +201,9 @@ const devicePages = [
   cloud("Devices: none", "/devices", "cloud-no-devices"),
   cloud("Devices: cloud without code lookup", "/devices", "cloud-no-lookup"),
   cloud("Devices: enrollment image gone", "/devices", "cloud-no-screen-image"),
+  cloud("Devices: pending devices", "/devices", "cloud-pending-devices"),
+  cloud("Devices: no pending devices", "/devices", "cloud-pending-none"),
+  cloud("Devices: pending device image gone", "/devices", "cloud-pending-no-screen-image"),
   cloud("Rename device", `/devices/${deviceId}/rename`),
   cloud("Deregister device", `/devices/${deviceId}/deregister`),
 ];
