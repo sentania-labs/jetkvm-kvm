@@ -131,6 +131,12 @@ func (m *cloudEnrollmentManager) snapshot() CloudEnrollmentState {
 	return state
 }
 
+// setState records the state and lets the built-in display follow it. The caller holds mu.
+func (m *cloudEnrollmentManager) setState(state CloudEnrollmentState) {
+	m.state = state
+	requestDisplayUpdate(false, "cloud_enrollment")
+}
+
 func (m *cloudEnrollmentManager) start() (CloudEnrollmentStart, error) {
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
@@ -170,7 +176,7 @@ func (m *cloudEnrollmentManager) start() (CloudEnrollmentStart, error) {
 	session := &cloudEnrollmentSession{cloudURL: cloudURL, secret: secret, cancel: cancel}
 	// Cancel can stop the start while the cloud request is in flight.
 	m.current = session
-	m.state = CloudEnrollmentState{Status: CloudEnrollmentIdle}
+	m.setState(CloudEnrollmentState{Status: CloudEnrollmentIdle})
 	m.mu.Unlock()
 	localAccessMu.Unlock()
 
@@ -223,11 +229,11 @@ func (m *cloudEnrollmentManager) start() (CloudEnrollmentStart, error) {
 		ExpiresAt: expiresAt,
 		Interval:  seconds,
 	}
-	m.state = CloudEnrollmentState{
+	m.setState(CloudEnrollmentState{
 		Status:    CloudEnrollmentPending,
 		UserCode:  created.UserCode,
 		ExpiresAt: &expiresAt,
-	}
+	})
 
 	m.wg.Add(1)
 	go func() {
@@ -254,7 +260,7 @@ func (m *cloudEnrollmentManager) cancel() {
 		m.current.cancel()
 		m.current = nil
 	}
-	m.state = CloudEnrollmentState{Status: CloudEnrollmentIdle}
+	m.setState(CloudEnrollmentState{Status: CloudEnrollmentIdle})
 }
 
 // finish records how the enrollment ended, unless it was cancelled or replaced.
@@ -267,7 +273,7 @@ func (m *cloudEnrollmentManager) finish(session *cloudEnrollmentSession, state C
 	}
 	session.cancel()
 	m.current = nil
-	m.state = state
+	m.setState(state)
 }
 
 func (m *cloudEnrollmentManager) fail(session *cloudEnrollmentSession, err error) {
@@ -384,7 +390,7 @@ func (m *cloudEnrollmentManager) approve(session *cloudEnrollmentSession, secret
 
 	session.cancel()
 	m.current = nil
-	m.state = CloudEnrollmentState{Status: CloudEnrollmentApproved}
+	m.setState(CloudEnrollmentState{Status: CloudEnrollmentApproved})
 	cloudLogger.Info().Msg("cloud enrollment approved")
 	return nil
 }

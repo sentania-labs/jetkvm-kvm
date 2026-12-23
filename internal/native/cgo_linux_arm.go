@@ -291,13 +291,19 @@ func uiGetVar(name string) string {
 	return C.GoString(C.jetkvm_ui_get_var(nameCStr))
 }
 
-func uiSwitchToScreen(screen string) {
-	cgoLock.Lock()
-	defer cgoLock.Unlock()
-
-	screenCStr := C.CString(screen)
-	defer C.free(unsafe.Pointer(screenCStr))
-	C.jetkvm_ui_load_screen(screenCStr)
+// uiSwitchToScreenIf checks the current screen and loads the new one under one hold of
+// cgoLock, which uiTick takes to handle a touch.
+func uiSwitchToScreenIf(screen string, shouldSwitch []string) (from string, switched bool) {
+	return switchScreenIf(&cgoLock,
+		func() string {
+			return C.GoString(C.jetkvm_ui_get_current_screen())
+		},
+		func(name string) {
+			nameCStr := C.CString(name)
+			defer C.free(unsafe.Pointer(nameCStr))
+			C.jetkvm_ui_load_screen(nameCStr)
+		},
+		screen, shouldSwitch)
 }
 
 func uiGetCurrentScreen() string {

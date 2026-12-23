@@ -48,6 +48,7 @@ func initNative(systemVersion *semver.Version, appVersion *semver.Version) {
 		OnIndevEvent: func(event string) {
 			nativeLogger.Trace().Str("event", event).Msg("indev event received")
 			wakeDisplay("indev_event")
+			cloudEnrollmentDisplayTouched()
 		},
 		OnRpcEvent: func(event string) {
 			nativeCmdLock.Lock()
