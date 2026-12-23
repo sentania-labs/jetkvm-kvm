@@ -1,0 +1,1584 @@
+From e6ba209c14bc609e83279506dedbdd7d589f01f4 Mon Sep 17 00:00:00 2001
+From: overlay-build <overlay-build@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:15:32 -0600
+Subject: [PATCH] feat(cloud): send a still image of the screen with a cloud
+ enrollment
+
+startCloudEnrollment takes an optional sendScreen parameter, true by default. With it the device captures one frame of the connected computer's screen, scales it to at most 640 pixels wide and sends it as a JPEG in the same request as the hash of the enrollment secret, so the person who claims the code in the cloud can see which computer the device is plugged into.
+
+The image is at most 64 KiB: the JPEG quality goes down until it fits, and an image that still does not fit is not sent. Every image is decoded in full before it is sent. Without a video signal no capture is tried. A capture that fails never fails the enrollment. getCloudEnrollmentState reports screenSent. The image is not logged.
+
+The start waits for the image for at most 5 seconds, and a cancel or a change of the cloud URL ends the wait at once. The capture itself cannot be interrupted, so it runs on its own: an image that comes too late is dropped, and no second capture starts while one still runs.
+
+The capture uses captureScreenshotOnce, not the screenshot helper of the API. It does not start video that a session has paused, it does not lengthen the 30 second hold of an API screenshot, and video that it starts stops when the capture ends. The video state is read under its lock through hardwareVideoState.
+
+Known cost: the first capture makes the native process allocate its snapshot buffer of about 6 MiB, which it keeps until it exits.
+
+The RPC dispatcher now fills a pointer parameter, so a handler can tell a value that was not sent from a zero value.
+---
+ API.md                          |   2 +-
+ cloud_enrollment.go             |  39 +-
+ cloud_enrollment_screen.go      | 152 ++++++++
+ cloud_enrollment_screen_test.go | 636 ++++++++++++++++++++++++++++++++
+ cloud_enrollment_test.go        | 113 +++---
+ jsonrpc.go                      |   7 +-
+ screenshot.go                   |  69 +++-
+ video.go                        |   8 +
+ webrtc.go                       |   2 +-
+ 9 files changed, 961 insertions(+), 67 deletions(-)
+ create mode 100644 cloud_enrollment_screen.go
+ create mode 100644 cloud_enrollment_screen_test.go
+
+diff --git a/API.md b/API.md
+index b0529141..43781146 100644
+--- a/API.md
++++ b/API.md
+@@ -434,7 +434,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
+ | `setVideoSleepMode` | `duration`: number |  |
+ | `setWakeOnLanDevices` | `params`: object |  |
+ | `setWireguardSettings` | `settings`: object |  |
+-| `startCloudEnrollment` |  | object |
++| `startCloudEnrollment` | `sendScreen?`: boolean | object |
+ | `startStorageFileUpload` | `filename`: string, `size`: number | object |
+ | `switchTailscaleToBuiltin` |  |  |
+ | `testMqttConnection` | `settings`: object | object |
+diff --git a/cloud_enrollment.go b/cloud_enrollment.go
+index fecc711b..4e59ae66 100644
+--- a/cloud_enrollment.go
++++ b/cloud_enrollment.go
+@@ -49,6 +49,8 @@ type CloudEnrollmentState struct {
+ 	UserCode  string                `json:"userCode,omitempty"`
+ 	ExpiresAt *time.Time            `json:"expiresAt,omitempty"`
+ 	Error     string                `json:"error,omitempty"`
++	// ScreenSent tells that the cloud got an image of the connected computer's screen with this enrollment.
++	ScreenSent bool `json:"screenSent"`
+ }
+ 
+ type CloudEnrollmentStart struct {
+@@ -63,6 +65,8 @@ type cloudEnrollmentSession struct {
+ 	cancel   context.CancelFunc
+ 	// expiresAt is set when the cloud has answered the start.
+ 	expiresAt time.Time
++	// screenSent is set when the cloud took the start that carried an image.
++	screenSent bool
+ }
+ 
+ type cloudEnrollmentManager struct {
+@@ -131,7 +135,9 @@ func (m *cloudEnrollmentManager) snapshot() CloudEnrollmentState {
+ 	return state
+ }
+ 
+-func (m *cloudEnrollmentManager) start() (CloudEnrollmentStart, error) {
++// start asks the cloud for an enrollment. With sendScreen it adds an image of the connected
++// computer's screen, when there is one.
++func (m *cloudEnrollmentManager) start(sendScreen bool) (CloudEnrollmentStart, error) {
+ 	m.startMu.Lock()
+ 	defer m.startMu.Unlock()
+ 
+@@ -179,10 +185,19 @@ func (m *cloudEnrollmentManager) start() (CloudEnrollmentStart, error) {
+ 		ExpiresAt time.Time `json:"expiresAt"`
+ 		Interval  int       `json:"interval"`
+ 	}
+-	status, err := cloudEnrollmentPost(ctx, cloudURL, "/devices/enrollments", map[string]string{
++	request := map[string]string{
+ 		"deviceId":   GetDeviceID(),
+ 		"secretHash": hex.EncodeToString(secretHash[:]),
+-	}, &created)
++	}
++	if sendScreen {
++		// The image is taken now, so the user sees what the computer shows at this request.
++		// Without an image the enrollment goes on.
++		if screen := cloudEnrollmentScreen(ctx); screen != "" {
++			request["screen"] = screen
++		}
++	}
++	_, screenSent := request["screen"]
++	status, err := cloudEnrollmentPost(ctx, cloudURL, "/devices/enrollments", request, &created)
+ 
+ 	if err == nil {
+ 		switch {
+@@ -218,15 +233,17 @@ func (m *cloudEnrollmentManager) start() (CloudEnrollmentStart, error) {
+ 
+ 	expiresAt := created.ExpiresAt
+ 	session.expiresAt = expiresAt
++	session.screenSent = screenSent
+ 	m.started = CloudEnrollmentStart{
+ 		UserCode:  created.UserCode,
+ 		ExpiresAt: expiresAt,
+ 		Interval:  seconds,
+ 	}
+ 	m.state = CloudEnrollmentState{
+-		Status:    CloudEnrollmentPending,
+-		UserCode:  created.UserCode,
+-		ExpiresAt: &expiresAt,
++		Status:     CloudEnrollmentPending,
++		UserCode:   created.UserCode,
++		ExpiresAt:  &expiresAt,
++		ScreenSent: screenSent,
+ 	}
+ 
+ 	m.wg.Add(1)
+@@ -235,7 +252,7 @@ func (m *cloudEnrollmentManager) start() (CloudEnrollmentStart, error) {
+ 		m.poll(ctx, session, interval, expiresAt)
+ 	}()
+ 
+-	cloudLogger.Info().Time("expiresAt", expiresAt).Msg("cloud enrollment started")
++	cloudLogger.Info().Time("expiresAt", expiresAt).Bool("screenSent", screenSent).Msg("cloud enrollment started")
+ 	return m.started, nil
+ }
+ 
+@@ -267,6 +284,7 @@ func (m *cloudEnrollmentManager) finish(session *cloudEnrollmentSession, state C
+ 	}
+ 	session.cancel()
+ 	m.current = nil
++	state.ScreenSent = session.screenSent
+ 	m.state = state
+ }
+ 
+@@ -390,13 +408,14 @@ func (m *cloudEnrollmentManager) approve(session *cloudEnrollmentSession, secret
+ 
+ 	session.cancel()
+ 	m.current = nil
+-	m.state = CloudEnrollmentState{Status: CloudEnrollmentApproved}
++	m.state = CloudEnrollmentState{Status: CloudEnrollmentApproved, ScreenSent: session.screenSent}
+ 	cloudLogger.Info().Msg("cloud enrollment approved")
+ 	return nil
+ }
+ 
+-func rpcStartCloudEnrollment() (CloudEnrollmentStart, error) {
+-	return cloudEnrollment.start()
++// rpcStartCloudEnrollment sends an image of the connected computer's screen unless sendScreen is false.
++func rpcStartCloudEnrollment(sendScreen *bool) (CloudEnrollmentStart, error) {
++	return cloudEnrollment.start(sendScreen == nil || *sendScreen)
+ }
+ 
+ func rpcGetCloudEnrollmentState() CloudEnrollmentState {
+diff --git a/cloud_enrollment_screen.go b/cloud_enrollment_screen.go
+new file mode 100644
+index 00000000..cf453612
+--- /dev/null
++++ b/cloud_enrollment_screen.go
+@@ -0,0 +1,152 @@
++package kvm
++
++import (
++	"bytes"
++	"context"
++	"encoding/base64"
++	"errors"
++	"image"
++	"image/draw"
++	"image/jpeg"
++	"sync/atomic"
++	"time"
++)
++
++// The cloud shows the image beside the user code, so a small one is enough.
++const cloudEnrollmentScreenMaxWidth = 640
++
++// cloudEnrollmentScreenMaxBytes is the largest image the cloud accepts. Tests make it smaller.
++var cloudEnrollmentScreenMaxBytes = 64 << 10
++
++// cloudEnrollmentScreenQualities are the JPEG qualities tried in turn until the image fits.
++var cloudEnrollmentScreenQualities = []int{80, 65, 50, 35, 20}
++
++// cloudEnrollmentCaptureTimeout is the longest a start waits for the image. Tests make it shorter.
++var cloudEnrollmentCaptureTimeout = 5 * time.Second
++
++// cloudEnrollmentCapture takes a picture of the connected computer's screen. It waits for a
++// frame for at most wait. Tests replace it.
++var cloudEnrollmentCapture = captureScreenshotOnce
++
++// cloudEnrollmentCapturing is set while a capture runs, also one that a start has left behind.
++var cloudEnrollmentCapturing atomic.Bool
++
++// cloudEnrollmentNoSignal reports that the capture has said the computer sends no usable
++// picture. A capture would then only wait for a frame that does not come.
++func cloudEnrollmentNoSignal() bool {
++	return !osServicesOwnsVideo() && hardwareVideoState().Error != ""
++}
++
++// cloudEnrollmentScreen is the image for the start request, as base64, or "" when there is
++// none to send. It gives up when ctx ends or the image takes longer than
++// cloudEnrollmentCaptureTimeout. The image is never logged.
++func cloudEnrollmentScreen(ctx context.Context) string {
++	if !cloudEnrollmentCapturing.CompareAndSwap(false, true) {
++		cloudLogger.Warn().Msg("cloud enrollment has no screen image: an earlier capture has not ended")
++		return ""
++	}
++	// The capture cannot be interrupted, so it runs on its own. An image that comes after
++	// this function has given up stays in the channel and is never sent.
++	result := make(chan string, 1)
++	go func() {
++		defer cloudEnrollmentCapturing.Store(false)
++		result <- captureCloudEnrollmentScreen()
++	}()
++
++	timeout := time.NewTimer(cloudEnrollmentCaptureTimeout)
++	defer timeout.Stop()
++	select {
++	case screen := <-result:
++		return screen
++	case <-ctx.Done():
++		return ""
++	case <-timeout.C:
++		cloudLogger.Warn().Msg("cloud enrollment has no screen image: the capture took too long")
++		return ""
++	}
++}
++
++func captureCloudEnrollmentScreen() string {
++	if cloudEnrollmentNoSignal() {
++		return ""
++	}
++	snapshot, err := cloudEnrollmentCapture(cloudEnrollmentCaptureTimeout)
++	if err == nil && snapshot == nil {
++		err = errors.New("the capture gave no image")
++	}
++	if err != nil {
++		cloudLogger.Warn().Err(err).Msg("cloud enrollment has no screen image: capture failed")
++		return ""
++	}
++	fitted, err := fitCloudEnrollmentScreen(snapshot.JPEG)
++	if err != nil {
++		cloudLogger.Warn().Err(err).Msg("cloud enrollment has no screen image")
++		return ""
++	}
++	return base64.StdEncoding.EncodeToString(fitted)
++}
++
++// fitCloudEnrollmentScreen makes a JPEG at most cloudEnrollmentScreenMaxWidth wide and
++// cloudEnrollmentScreenMaxBytes long. It lowers the quality until the image fits.
++func fitCloudEnrollmentScreen(data []byte) ([]byte, error) {
++	size, err := jpeg.DecodeConfig(bytes.NewReader(data))
++	if err != nil {
++		return nil, errors.New("the capture gave an image that cannot be read")
++	}
++	if size.Width <= 0 || size.Height <= 0 || int64(size.Width)*int64(size.Height) > screenshotMaxWidth*screenshotMaxHeight {
++		return nil, errors.New("the capture gave an image of an unusable size")
++	}
++	// The whole image is decoded, also one that is sent as it is: the header of an image
++	// that was cut off still reads.
++	decoded, err := jpeg.Decode(bytes.NewReader(data))
++	if err != nil {
++		return nil, errors.New("the capture gave an image that cannot be read")
++	}
++	if size.Width <= cloudEnrollmentScreenMaxWidth && len(data) <= cloudEnrollmentScreenMaxBytes {
++		return data, nil
++	}
++	bounds := decoded.Bounds()
++	picture := image.NewRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
++	draw.Draw(picture, picture.Bounds(), decoded, bounds.Min, draw.Src)
++	if width := bounds.Dx(); width > cloudEnrollmentScreenMaxWidth {
++		height := max(bounds.Dy()*cloudEnrollmentScreenMaxWidth/width, 1)
++		picture = shrinkRGBA(picture, cloudEnrollmentScreenMaxWidth, height)
++	}
++
++	for _, quality := range cloudEnrollmentScreenQualities {
++		var out bytes.Buffer
++		if err := jpeg.Encode(&out, picture, &jpeg.Options{Quality: quality}); err != nil {
++			return nil, errors.New("the image could not be encoded")
++		}
++		if out.Len() <= cloudEnrollmentScreenMaxBytes {
++			return out.Bytes(), nil
++		}
++	}
++	return nil, errors.New("the image does not fit the size the cloud accepts")
++}
++
++// shrinkRGBA scales src down to width x height. Each pixel is the average of the source
++// pixels it covers. Neither side may be larger than the side of src.
++func shrinkRGBA(src *image.RGBA, width int, height int) *image.RGBA {
++	srcWidth, srcHeight := src.Bounds().Dx(), src.Bounds().Dy()
++	dst := image.NewRGBA(image.Rect(0, 0, width, height))
++	for y := range height {
++		top, bottom := y*srcHeight/height, (y+1)*srcHeight/height
++		for x := range width {
++			left, right := x*srcWidth/width, (x+1)*srcWidth/width
++			var r, g, b uint32
++			for row := top; row < bottom; row++ {
++				pixels := src.Pix[row*src.Stride+left*4 : row*src.Stride+right*4]
++				for i := 0; i < len(pixels); i += 4 {
++					r += uint32(pixels[i])
++					g += uint32(pixels[i+1])
++					b += uint32(pixels[i+2])
++				}
++			}
++			count := uint32((bottom - top) * (right - left))
++			at := dst.Pix[y*dst.Stride+x*4:]
++			at[0], at[1], at[2], at[3] = uint8(r/count), uint8(g/count), uint8(b/count), 0xff
++		}
++	}
++	return dst
++}
+diff --git a/cloud_enrollment_screen_test.go b/cloud_enrollment_screen_test.go
+new file mode 100644
+index 00000000..9f8c2968
+--- /dev/null
++++ b/cloud_enrollment_screen_test.go
+@@ -0,0 +1,636 @@
++package kvm
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"errors"
++	"image"
++	"image/jpeg"
++	"math/rand"
++	"net/http/httptest"
++	"reflect"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/jetkvm/kvm/internal/native"
++)
++
++// enrollmentTestJPEG is a JPEG of noise, which compresses badly, or of one color.
++func enrollmentTestJPEG(t *testing.T, width int, height int, noise bool) []byte {
++	t.Helper()
++	picture := image.NewRGBA(image.Rect(0, 0, width, height))
++	for i := range picture.Pix {
++		picture.Pix[i] = 0x80
++	}
++	if noise {
++		_, _ = rand.New(rand.NewSource(1)).Read(picture.Pix)
++	}
++	var out bytes.Buffer
++	if err := jpeg.Encode(&out, picture, &jpeg.Options{Quality: 95}); err != nil {
++		t.Fatal(err)
++	}
++	return out.Bytes()
++}
++
++// fakeEnrollmentCapture makes the capture answer with image or err. It returns the number of captures.
++func fakeEnrollmentCapture(t *testing.T, image []byte, err error) *atomic.Int32 {
++	t.Helper()
++	var captures atomic.Int32
++	// setupCloudEnrollmentTest puts the capture back.
++	cloudEnrollmentCapture = func(time.Duration) (*native.Snapshot, error) {
++		captures.Add(1)
++		if err != nil {
++			return nil, err
++		}
++		return &native.Snapshot{JPEG: image}, nil
++	}
++	return &captures
++}
++
++func setEnrollmentVideoState(t *testing.T, state native.VideoState) {
++	t.Helper()
++	vncScreenMu.Lock()
++	previous := lastVideoState
++	lastVideoState = state
++	vncScreenMu.Unlock()
++	t.Cleanup(func() {
++		vncScreenMu.Lock()
++		lastVideoState = previous
++		vncScreenMu.Unlock()
++	})
++}
++
++// sentEnrollmentScreen is the image in the one start request the cloud got, or nil.
++func sentEnrollmentScreen(t *testing.T, f *fakeEnrollmentCloud) []byte {
++	t.Helper()
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	if len(f.starts) != 1 {
++		t.Fatalf("cloud got %d starts, want 1", len(f.starts))
++	}
++	screen, found := f.starts[0]["screen"]
++	if !found {
++		return nil
++	}
++	decoded, err := base64.StdEncoding.DecodeString(screen)
++	if err != nil || len(decoded) == 0 {
++		t.Fatalf("the screen is not base64 of an image: %v", err)
++	}
++	return decoded
++}
++
++func expectEnrollmentWithoutScreen(t *testing.T, f *fakeEnrollmentCloud) {
++	t.Helper()
++	if screen := sentEnrollmentScreen(t, f); screen != nil {
++		t.Fatalf("start sent a screen of %d bytes", len(screen))
++	}
++	if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentPending || state.ScreenSent {
++		t.Fatalf("state is %+v, want pending without a screen", state)
++	}
++}
++
++func TestCloudEnrollmentSendsTheScreen(t *testing.T) {
++	f := setupCloudEnrollmentTest(t)
++	setEnrollmentVideoState(t, native.VideoState{Ready: true, Width: 1920, Height: 1080})
++	captures := fakeEnrollmentCapture(t, enrollmentTestJPEG(t, 1280, 720, true), nil)
++
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
++		t.Fatal(err)
++	}
++	screen := sentEnrollmentScreen(t, f)
++	if screen == nil {
++		t.Fatal("start sent no screen")
++	}
++	if len(screen) > 64<<10 {
++		t.Fatalf("the screen is %d bytes, want at most 64 KiB", len(screen))
++	}
++	size, err := jpeg.DecodeConfig(bytes.NewReader(screen))
++	if err != nil {
++		t.Fatalf("the screen is not a JPEG: %v", err)
++	}
++	if size.Width != 640 || size.Height != 360 {
++		t.Fatalf("the screen is %dx%d, want 640x360", size.Width, size.Height)
++	}
++	if captures.Load() != 1 {
++		t.Fatalf("start took %d captures, want 1", captures.Load())
++	}
++	if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentPending || !state.ScreenSent {
++		t.Fatalf("state is %+v, want pending with a screen", state)
++	}
++}
++
++func TestCloudEnrollmentSendsASmallScreenAsItIs(t *testing.T) {
++	f := setupCloudEnrollmentTest(t)
++	small := enrollmentTestJPEG(t, 320, 200, false)
++	fakeEnrollmentCapture(t, small, nil)
++
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
++		t.Fatal(err)
++	}
++	if screen := sentEnrollmentScreen(t, f); !bytes.Equal(screen, small) {
++		t.Fatalf("start sent %d bytes, want the %d bytes of the capture", len(screen), len(small))
++	}
++}
++
++func TestCloudEnrollmentScreenAndSecretHashGoInOneRequest(t *testing.T) {
++	f := setupCloudEnrollmentTest(t)
++	fakeEnrollmentCapture(t, enrollmentTestJPEG(t, 640, 360, false), nil)
++
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
++		t.Fatal(err)
++	}
++	deadline := time.Now().Add(5 * time.Second)
++	for f.pollCount() == 0 && time.Now().Before(deadline) {
++		time.Sleep(5 * time.Millisecond)
++	}
++	if sentEnrollmentScreen(t, f) == nil {
++		t.Fatal("start sent no screen")
++	}
++
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	if len(f.polls) == 0 {
++		t.Fatal("cloud got no poll")
++	}
++	sum := sha256.Sum256([]byte(f.polls[0]["secret"]))
++	if f.starts[0]["secretHash"] != hex.EncodeToString(sum[:]) {
++		t.Fatal("the request with the screen does not carry the hash of the poll secret")
++	}
++	for _, poll := range f.polls {
++		if _, found := poll["screen"]; found {
++			t.Fatal("a poll carried the screen")
++		}
++	}
++}
++
++func TestCloudEnrollmentScreenTurnedOff(t *testing.T) {
++	f := setupCloudEnrollmentTest(t)
++	captures := fakeEnrollmentCapture(t, enrollmentTestJPEG(t, 640, 360, false), nil)
++
++	sendScreen := false
++	if _, err := rpcStartCloudEnrollment(&sendScreen); err != nil {
++		t.Fatal(err)
++	}
++	expectEnrollmentWithoutScreen(t, f)
++	if captures.Load() != 0 {
++		t.Fatal("start took a capture although the screen was turned off")
++	}
++}
++
++func TestCloudEnrollmentScreenParameter(t *testing.T) {
++	for _, test := range []struct {
++		name   string
++		params map[string]any
++		want   bool
++	}{
++		{"not sent", map[string]any{}, true},
++		{"true", map[string]any{"sendScreen": true}, true},
++		{"false", map[string]any{"sendScreen": false}, false},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			f := setupCloudEnrollmentTest(t)
++			fakeEnrollmentCapture(t, enrollmentTestJPEG(t, 640, 360, false), nil)
++
++			if _, err := callRPCHandler(*logger, rpcHandlers["startCloudEnrollment"], test.params, nil, nil); err != nil {
++				t.Fatal(err)
++			}
++			if sent := sentEnrollmentScreen(t, f) != nil; sent != test.want {
++				t.Fatalf("screen sent is %t, want %t", sent, test.want)
++			}
++		})
++	}
++}
++
++func TestCloudEnrollmentNoSignalSendsNoScreen(t *testing.T) {
++	f := setupCloudEnrollmentTest(t)
++	setEnrollmentVideoState(t, native.VideoState{Error: "no_signal"})
++	captures := fakeEnrollmentCapture(t, enrollmentTestJPEG(t, 640, 360, false), nil)
++
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
++		t.Fatalf("start failed without a video signal: %v", err)
++	}
++	expectEnrollmentWithoutScreen(t, f)
++	if captures.Load() != 0 {
++		t.Fatal("start took a capture without a video signal")
++	}
++}
++
++func TestCloudEnrollmentCaptureErrorDoesNotFailTheEnrollment(t *testing.T) {
++	for name, capture := range map[string]struct {
++		image []byte
++		err   error
++	}{
++		"error":       {nil, errors.New("the capture failed")},
++		"not a JPEG":  {[]byte("not a JPEG"), nil},
++		"empty image": {nil, nil},
++	} {
++		t.Run(name, func(t *testing.T) {
++			f := setupCloudEnrollmentTest(t)
++			captures := fakeEnrollmentCapture(t, capture.image, capture.err)
++
++			if _, err := rpcStartCloudEnrollment(nil); err != nil {
++				t.Fatalf("start failed with the capture: %v", err)
++			}
++			expectEnrollmentWithoutScreen(t, f)
++			if captures.Load() != 1 {
++				t.Fatalf("start took %d captures, want 1", captures.Load())
++			}
++		})
++	}
++}
++
++func TestCloudEnrollmentScreenTooLargeToFitIsNotSent(t *testing.T) {
++	f := setupCloudEnrollmentTest(t)
++	previous := cloudEnrollmentScreenMaxBytes
++	cloudEnrollmentScreenMaxBytes = 2 << 10
++	t.Cleanup(func() { cloudEnrollmentScreenMaxBytes = previous })
++	fakeEnrollmentCapture(t, enrollmentTestJPEG(t, 1280, 720, true), nil)
++
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
++		t.Fatalf("start failed with an image that does not fit: %v", err)
++	}
++	expectEnrollmentWithoutScreen(t, f)
++}
++
++func TestFitCloudEnrollmentScreenLowersTheQualityUntilItFits(t *testing.T) {
++	noise := enrollmentTestJPEG(t, 1280, 720, true)
++	best, err := fitCloudEnrollmentScreen(noise)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	previous := cloudEnrollmentScreenMaxBytes
++	cloudEnrollmentScreenMaxBytes = len(best) - 1
++	t.Cleanup(func() { cloudEnrollmentScreenMaxBytes = previous })
++	smaller, err := fitCloudEnrollmentScreen(noise)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(smaller) >= len(best) {
++		t.Fatalf("the image is %d bytes with a limit of %d", len(smaller), len(best)-1)
++	}
++}
++
++func TestFitCloudEnrollmentScreenRefusesAnImageLargerThanAScreenshot(t *testing.T) {
++	if _, err := fitCloudEnrollmentScreen(enrollmentTestJPEG(t, 1920, 1080, false)); err == nil {
++		t.Fatal("an image larger than a screenshot was accepted")
++	}
++}
++
++func TestShrinkRGBAAveragesTheSourcePixels(t *testing.T) {
++	src := image.NewRGBA(image.Rect(0, 0, 4, 2))
++	for i := 0; i < len(src.Pix); i += 4 {
++		// The left half is black and white in turn, the right half is white.
++		if x := i / 4 % 4; x >= 2 || x == (i/16)%2 {
++			src.Pix[i], src.Pix[i+1], src.Pix[i+2] = 0xff, 0xff, 0xff
++		}
++		src.Pix[i+3] = 0xff
++	}
++	dst := shrinkRGBA(src, 2, 1)
++	if want := []uint8{0x7f, 0x7f, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff}; !bytes.Equal(dst.Pix, want) {
++		t.Fatalf("pixels are %v, want %v", dst.Pix, want)
++	}
++}
++
++func TestCloudEnrollmentDoesNotSendAnImageThatWasCutOff(t *testing.T) {
++	f := setupCloudEnrollmentTest(t)
++	whole := enrollmentTestJPEG(t, 320, 200, true)
++	cut := whole[:len(whole)/2]
++	if _, err := jpeg.DecodeConfig(bytes.NewReader(cut)); err != nil {
++		t.Fatalf("the header of the image does not read: %v", err)
++	}
++	fakeEnrollmentCapture(t, cut, nil)
++
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
++		t.Fatalf("start failed with an image that was cut off: %v", err)
++	}
++	expectEnrollmentWithoutScreen(t, f)
++}
++
++// stallEnrollmentCapture makes the capture wait. It returns a channel that gets a value when
++// a capture begins, the function that lets the captures end with image, and their number.
++func stallEnrollmentCapture(t *testing.T, image []byte) (chan struct{}, func(), *atomic.Int32) {
++	t.Helper()
++	var captures atomic.Int32
++	entered := make(chan struct{}, 8)
++	stalled := make(chan struct{})
++	// setupCloudEnrollmentTest puts the capture back.
++	cloudEnrollmentCapture = func(time.Duration) (*native.Snapshot, error) {
++		captures.Add(1)
++		entered <- struct{}{}
++		<-stalled
++		return &native.Snapshot{JPEG: image}, nil
++	}
++	release := sync.OnceFunc(func() { close(stalled) })
++	t.Cleanup(release)
++	return entered, release, &captures
++}
++
++type enrollmentStartResult struct {
++	start CloudEnrollmentStart
++	err   error
++}
++
++// startEnrollmentInBackground starts an enrollment that may not come back.
++func startEnrollmentInBackground() chan enrollmentStartResult {
++	done := make(chan enrollmentStartResult, 1)
++	go func() {
++		start, err := rpcStartCloudEnrollment(nil)
++		done <- enrollmentStartResult{start, err}
++	}()
++	return done
++}
++
++func TestCloudEnrollmentDoesNotWaitForACaptureThatStalls(t *testing.T) {
++	f := setupCloudEnrollmentTest(t)
++	previous := cloudEnrollmentCaptureTimeout
++	cloudEnrollmentCaptureTimeout = 50 * time.Millisecond
++	t.Cleanup(func() { cloudEnrollmentCaptureTimeout = previous })
++	_, release, captures := stallEnrollmentCapture(t, enrollmentTestJPEG(t, 320, 200, false))
++
++	select {
++	case result := <-startEnrollmentInBackground():
++		if result.err != nil {
++			t.Fatalf("start failed with a capture that stalls: %v", result.err)
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatal("start still waits for the capture")
++	}
++	expectEnrollmentWithoutScreen(t, f)
++
++	// A second start must not leave a second capture behind.
++	if err := rpcCancelCloudEnrollment(); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
++		t.Fatal(err)
++	}
++	if captures.Load() != 1 {
++		t.Fatalf("%d captures run, want 1", captures.Load())
++	}
++
++	// The image of the capture that was left behind goes nowhere.
++	release()
++	for cloudEnrollmentCapturing.Load() {
++		time.Sleep(time.Millisecond)
++	}
++	time.Sleep(50 * time.Millisecond)
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	for _, start := range f.starts {
++		if _, found := start["screen"]; found {
++			t.Fatal("a late image was sent")
++		}
++	}
++	if state := rpcGetCloudEnrollmentState(); state.ScreenSent {
++		t.Fatal("the state tells of an image that was not sent")
++	}
++}
++
++func TestCloudEnrollmentStopsAtOnceDuringTheCapture(t *testing.T) {
++	other := httptest.NewServer(nil)
++	t.Cleanup(other.Close)
++	for name, stop := range map[string]func() error{
++		"cancel":           rpcCancelCloudEnrollment,
++		"cloud URL change": func() error { return rpcSetCloudUrl(other.URL, "https://app.example.test") },
++	} {
++		t.Run(name, func(t *testing.T) {
++			f := setupCloudEnrollmentTest(t)
++			entered, _, _ := stallEnrollmentCapture(t, enrollmentTestJPEG(t, 320, 200, false))
++
++			done := startEnrollmentInBackground()
++			select {
++			case <-entered:
++			case <-time.After(3 * time.Second):
++				t.Fatal("start took no capture")
++			}
++			if err := stop(); err != nil {
++				t.Fatal(err)
++			}
++			// The capture is still stalled, and its time is not up for some seconds.
++			select {
++			case result := <-done:
++				if result.err == nil {
++					t.Fatal("a start that was stopped gave an enrollment")
++				}
++			case <-time.After(time.Second):
++				t.Fatal("start still waits for the capture")
++			}
++			f.mu.Lock()
++			starts := len(f.starts)
++			f.mu.Unlock()
++			if starts != 0 {
++				t.Fatalf("cloud got %d starts, want 0", starts)
++			}
++			if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
++				t.Fatalf("state is %+v, want idle", state)
++			}
++		})
++	}
++}
++
++// productionCloudEnrollmentCapture is the capture as the firmware has it, before a test replaces it.
++var productionCloudEnrollmentCapture = cloudEnrollmentCapture
++
++// enrollmentScreenNative is a video capture that has a frame while the video runs.
++type enrollmentScreenNative struct {
++	native.EmptyNativeInterface
++	mu      sync.Mutex
++	calls   []string
++	running bool
++	image   []byte
++}
++
++func (n *enrollmentScreenNative) call(name string) {
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	n.calls = append(n.calls, name)
++	switch name {
++	case "start":
++		n.running = true
++	case "stop":
++		n.running = false
++	}
++}
++
++func (n *enrollmentScreenNative) VideoStart() error { n.call("start"); return nil }
++func (n *enrollmentScreenNative) VideoStop() error  { n.call("stop"); return nil }
++
++func (n *enrollmentScreenNative) VideoSnapshot(native.SnapshotOptions) (*native.Snapshot, error) {
++	n.call("snapshot")
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	if !n.running || n.image == nil {
++		return nil, native.ErrSnapshotNoFrame
++	}
++	return &native.Snapshot{JPEG: n.image}, nil
++}
++
++func (n *enrollmentScreenNative) expectCalls(t *testing.T, want ...string) {
++	t.Helper()
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	if !reflect.DeepEqual(n.calls, want) {
++		t.Fatalf("the capture got %v, want %v", n.calls, want)
++	}
++}
++
++// useEnrollmentScreenNative makes n the video capture of a device that nobody looks at.
++func useEnrollmentScreenNative(t *testing.T, n *enrollmentScreenNative) {
++	t.Helper()
++	screenshotMu.Lock()
++	videoPauseMu.Lock()
++	activeSessionsMutex.Lock()
++	hostDisplayAdvertiseLock.Lock()
++	previousNative, previousConfig, previousSessions, previousAdvertised := nativeInstance, config, actionSessions, hostDisplayAdvertised
++	previousPausedBy, previousHiddenTab, previousUntil := videoPausedBy, videoPauseForHiddenTab, screenshotUntil
++	nativeInstance, actionSessions = n, 0
++	if config == nil {
++		config = &Config{}
++	}
++	videoPausedBy, videoPauseForHiddenTab, screenshotUntil = nil, false, time.Time{}
++	hostDisplayAdvertiseLock.Unlock()
++	activeSessionsMutex.Unlock()
++	videoPauseMu.Unlock()
++	screenshotMu.Unlock()
++	setEnrollmentVideoState(t, native.VideoState{Ready: true, Width: 1920, Height: 1080})
++	t.Cleanup(func() {
++		stopVideoSleepModeTicker()
++		screenshotMu.Lock()
++		videoPauseMu.Lock()
++		activeSessionsMutex.Lock()
++		hostDisplayAdvertiseLock.Lock()
++		nativeInstance, config, actionSessions, hostDisplayAdvertised = previousNative, previousConfig, previousSessions, previousAdvertised
++		videoPausedBy, videoPauseForHiddenTab, screenshotUntil = previousPausedBy, previousHiddenTab, previousUntil
++		hostDisplayAdvertiseLock.Unlock()
++		activeSessionsMutex.Unlock()
++		videoPauseMu.Unlock()
++		screenshotMu.Unlock()
++	})
++}
++
++func expectNoScreenshotHold(t *testing.T) {
++	t.Helper()
++	screenshotMu.Lock()
++	defer screenshotMu.Unlock()
++	if !screenshotUntil.IsZero() || screenshotOnce != 0 {
++		t.Fatalf("the video is held: until %v, %d captures", screenshotUntil, screenshotOnce)
++	}
++}
++
++// The tests of the enrollment replace the capture. This one fails when the firmware does
++// not take the image from the video capture.
++func TestCloudEnrollmentTakesTheScreenFromTheVideoCapture(t *testing.T) {
++	f := setupCloudEnrollmentTest(t)
++	cloudEnrollmentCapture = productionCloudEnrollmentCapture
++	n := &enrollmentScreenNative{running: true, image: enrollmentTestJPEG(t, 320, 200, false)}
++	useEnrollmentScreenNative(t, n)
++
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
++		t.Fatal(err)
++	}
++	if screen := sentEnrollmentScreen(t, f); !bytes.Equal(screen, n.image) {
++		t.Fatalf("start sent %d bytes, want the %d bytes of the video capture", len(screen), len(n.image))
++	}
++	n.expectCalls(t, "snapshot")
++}
++
++func TestCaptureScreenshotOnceStopsTheVideoItStarted(t *testing.T) {
++	for name, image := range map[string][]byte{
++		"with a frame":    enrollmentTestJPEG(t, 320, 200, false),
++		"without a frame": nil,
++	} {
++		t.Run(name, func(t *testing.T) {
++			n := &enrollmentScreenNative{image: image}
++			useEnrollmentScreenNative(t, n)
++
++			snapshot, err := captureScreenshotOnce(time.Second)
++			if image == nil && err == nil {
++				t.Fatal("a capture without a frame gave an image")
++			}
++			if image != nil && (err != nil || !bytes.Equal(snapshot.JPEG, image)) {
++				t.Fatalf("the capture did not give the frame: %v", err)
++			}
++			n.expectCalls(t, "snapshot", "start", "snapshot", "stop")
++			expectNoScreenshotHold(t)
++		})
++	}
++}
++
++func TestCaptureScreenshotOnceDoesNotStartVideoThatASessionPaused(t *testing.T) {
++	for name, hiddenTab := range map[string]bool{"dialog": false, "hidden tab": true} {
++		t.Run(name, func(t *testing.T) {
++			n := &enrollmentScreenNative{image: enrollmentTestJPEG(t, 320, 200, false)}
++			useEnrollmentScreenNative(t, n)
++			videoPauseMu.Lock()
++			videoPausedBy, videoPauseForHiddenTab = &Session{}, hiddenTab
++			videoPauseMu.Unlock()
++			activeSessionsMutex.Lock()
++			actionSessions = 1
++			activeSessionsMutex.Unlock()
++
++			if _, err := captureScreenshotOnce(time.Second); err == nil {
++				t.Fatal("the capture gave an image of video that is paused")
++			}
++			n.expectCalls(t, "snapshot")
++			expectNoScreenshotHold(t)
++		})
++	}
++}
++
++func TestCaptureScreenshotOnceLeavesTheVideoOfAViewerAsItIs(t *testing.T) {
++	n := &enrollmentScreenNative{running: true, image: enrollmentTestJPEG(t, 320, 200, false)}
++	useEnrollmentScreenNative(t, n)
++	activeSessionsMutex.Lock()
++	actionSessions = 1
++	activeSessionsMutex.Unlock()
++	// A person took a screenshot a while ago. Its hold must not get longer.
++	until := time.Now().Add(time.Second)
++	screenshotMu.Lock()
++	screenshotUntil = until
++	screenshotMu.Unlock()
++
++	if _, err := captureScreenshotOnce(time.Second); err != nil {
++		t.Fatal(err)
++	}
++	n.expectCalls(t, "snapshot")
++	screenshotMu.Lock()
++	defer screenshotMu.Unlock()
++	if !screenshotUntil.Equal(until) || screenshotOnce != 0 {
++		t.Fatalf("the hold changed: until %v, want %v, %d captures", screenshotUntil, until, screenshotOnce)
++	}
++}
++
++// The race detector fails this test when the capture reads the video state without its lock.
++func TestCaptureScreenshotOnceReadsTheVideoStateUnderItsLock(t *testing.T) {
++	n := &enrollmentScreenNative{}
++	useEnrollmentScreenNative(t, n)
++
++	stop := make(chan struct{})
++	var writer sync.WaitGroup
++	writer.Add(1)
++	go func() {
++		defer writer.Done()
++		for {
++			select {
++			case <-stop:
++				return
++			default:
++			}
++			vncScreenMu.Lock()
++			lastVideoState = native.VideoState{Error: "no_signal"}
++			vncScreenMu.Unlock()
++		}
++	}()
++	for range 20 {
++		if _, err := captureScreenshotOnce(time.Second); err == nil {
++			t.Fatal("a capture without a frame gave an image")
++		}
++	}
++	close(stop)
++	writer.Wait()
++}
+diff --git a/cloud_enrollment_test.go b/cloud_enrollment_test.go
+index f68f8a76..ebb38a28 100644
+--- a/cloud_enrollment_test.go
++++ b/cloud_enrollment_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"crypto/sha256"
+ 	"encoding/hex"
+ 	"encoding/json"
++	"errors"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"os"
+@@ -13,6 +14,8 @@ import (
+ 	"sync"
+ 	"testing"
+ 	"time"
++
++	"github.com/jetkvm/kvm/internal/native"
+ )
+ 
+ type fakeEnrollmentCloud struct {
+@@ -123,6 +126,11 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
+ 	}))
+ 
+ 	previousConfig, previousPath, previousUnit := config, configPath, cloudEnrollmentIntervalUnit
++	previousCapture := cloudEnrollmentCapture
++	// No test reaches the video capture. A start goes on without an image.
++	cloudEnrollmentCapture = func(time.Duration) (*native.Snapshot, error) {
++		return nil, errors.New("this test has no capture")
++	}
+ 	config = &Config{CloudURL: f.server.URL}
+ 	configPath = filepath.Join(t.TempDir(), "kvm_config.json")
+ 	cloudEnrollmentIntervalUnit = 10 * time.Millisecond
+@@ -130,8 +138,13 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
+ 		cloudEnrollment.cancel()
+ 		// A poll that is left behind makes this wait forever.
+ 		cloudEnrollment.wg.Wait()
++		// A capture that a start left behind still reads the capture function.
++		for cloudEnrollmentCapturing.Load() {
++			time.Sleep(time.Millisecond)
++		}
+ 		f.server.Close()
+ 		config, configPath, cloudEnrollmentIntervalUnit = previousConfig, previousPath, previousUnit
++		cloudEnrollmentCapture = previousCapture
+ 		cloudEnrollment.mu.Lock()
+ 		cloudEnrollment.state = CloudEnrollmentState{}
+ 		cloudEnrollment.mu.Unlock()
+@@ -179,7 +192,7 @@ func expectNoMorePolls(t *testing.T, f *fakeEnrollmentCloud) {
+ func TestCloudEnrollmentStartSendsOnlyTheHashOfTheSecret(t *testing.T) {
+ 	f := setupCloudEnrollmentTest(t)
+ 
+-	started, err := rpcStartCloudEnrollment()
++	started, err := rpcStartCloudEnrollment(nil)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -223,7 +236,7 @@ func TestCloudEnrollmentPendingThenApprovedStoresTheCredential(t *testing.T) {
+ 		{http.StatusOK, map[string]any{"status": "approved", "secretToken": "issued-token", "googleIdentity": "client:subject"}},
+ 	}
+ 
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	state := waitForEnrollmentStatus(t, CloudEnrollmentApproved)
+@@ -256,7 +269,7 @@ func TestCloudEnrollmentApprovedWithoutTokenFails(t *testing.T) {
+ 	f := setupCloudEnrollmentTest(t)
+ 	f.answers = []fakeEnrollmentAnswer{{http.StatusOK, map[string]any{"status": "approved"}}}
+ 
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	state := waitForEnrollmentStatus(t, CloudEnrollmentFailed)
+@@ -273,7 +286,7 @@ func TestCloudEnrollmentRejected(t *testing.T) {
+ 		{http.StatusOK, map[string]any{"status": "rejected"}},
+ 	}
+ 
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	waitForEnrollmentStatus(t, CloudEnrollmentRejected)
+@@ -288,7 +301,7 @@ func TestCloudEnrollmentExpiresAtTheTimeTheCloudGave(t *testing.T) {
+ 	f := setupCloudEnrollmentTest(t)
+ 	f.lifetime = 150 * time.Millisecond
+ 
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	waitForEnrollmentStatus(t, CloudEnrollmentExpired)
+@@ -300,7 +313,7 @@ func TestCloudEnrollmentCloudForgetsTheEnrollment(t *testing.T) {
+ 	f := setupCloudEnrollmentTest(t)
+ 	f.answers = []fakeEnrollmentAnswer{{http.StatusNotFound, nil}}
+ 
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	waitForEnrollmentStatus(t, CloudEnrollmentFailed)
+@@ -310,7 +323,7 @@ func TestCloudEnrollmentCloudForgetsTheEnrollment(t *testing.T) {
+ func TestCloudEnrollmentCancel(t *testing.T) {
+ 	f := setupCloudEnrollmentTest(t)
+ 
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	for f.pollCount() == 0 {
+@@ -329,7 +342,7 @@ func TestCloudEnrollmentCancel(t *testing.T) {
+ 	if err := rpcCancelCloudEnrollment(); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatalf("start after cancel: %v", err)
+ 	}
+ }
+@@ -340,7 +353,7 @@ func TestCloudEnrollmentApprovalAfterCancelIsNotStored(t *testing.T) {
+ 
+ 	// Hold the config lock before the first poll (200ms) so the poll gets its answer but cannot store it.
+ 	f.interval = 20
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	localAccessMu.Lock()
+@@ -365,7 +378,7 @@ func TestCloudEnrollmentStopsWhenTheCloudURLChanges(t *testing.T) {
+ 	other := httptest.NewServer(http.NotFoundHandler())
+ 	t.Cleanup(other.Close)
+ 
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	for f.pollCount() == 0 {
+@@ -386,7 +399,7 @@ func TestCloudEnrollmentAlreadyAdopted(t *testing.T) {
+ 	f := setupCloudEnrollmentTest(t)
+ 	config.CloudToken = "existing-token"
+ 
+-	if _, err := rpcStartCloudEnrollment(); err == nil {
++	if _, err := rpcStartCloudEnrollment(nil); err == nil {
+ 		t.Fatal("an adopted device started an enrollment")
+ 	}
+ 	f.mu.Lock()
+@@ -403,7 +416,7 @@ func TestCloudEnrollmentNoCloudURL(t *testing.T) {
+ 	f := setupCloudEnrollmentTest(t)
+ 	config.CloudURL = ""
+ 
+-	if _, err := rpcStartCloudEnrollment(); err == nil {
++	if _, err := rpcStartCloudEnrollment(nil); err == nil {
+ 		t.Fatal("an enrollment started without a cloud URL")
+ 	}
+ 	if len(f.starts) != 0 || rpcGetCloudEnrollmentState().Status != CloudEnrollmentIdle {
+@@ -422,7 +435,7 @@ func TestCloudEnrollmentCloudErrors(t *testing.T) {
+ 			f := setupCloudEnrollmentTest(t)
+ 			f.startStatus = status
+ 
+-			if _, err := rpcStartCloudEnrollment(); err == nil {
++			if _, err := rpcStartCloudEnrollment(nil); err == nil {
+ 				t.Fatal("start succeeded")
+ 			}
+ 			if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
+@@ -440,7 +453,7 @@ func TestCloudEnrollmentCloudUnreachable(t *testing.T) {
+ 	f := setupCloudEnrollmentTest(t)
+ 	f.server.Close()
+ 
+-	if _, err := rpcStartCloudEnrollment(); err == nil {
++	if _, err := rpcStartCloudEnrollment(nil); err == nil {
+ 		t.Fatal("start succeeded without a cloud")
+ 	}
+ 	if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
+@@ -452,16 +465,16 @@ func TestCloudEnrollmentUnusableAnswerToStart(t *testing.T) {
+ 	f := setupCloudEnrollmentTest(t)
+ 	f.lifetime = -time.Minute
+ 
+-	if _, err := rpcStartCloudEnrollment(); err == nil {
++	if _, err := rpcStartCloudEnrollment(nil); err == nil {
+ 		t.Fatal("start accepted an enrollment that is already over")
+ 	}
+ 	f.lifetime = 48 * time.Hour
+-	if _, err := rpcStartCloudEnrollment(); err == nil {
++	if _, err := rpcStartCloudEnrollment(nil); err == nil {
+ 		t.Fatal("start accepted an enrollment that lasts two days")
+ 	}
+ 	f.lifetime = time.Minute
+ 	f.userCode = ""
+-	if _, err := rpcStartCloudEnrollment(); err == nil {
++	if _, err := rpcStartCloudEnrollment(nil); err == nil {
+ 		t.Fatal("start accepted an enrollment without a user code")
+ 	}
+ }
+@@ -469,14 +482,14 @@ func TestCloudEnrollmentUnusableAnswerToStart(t *testing.T) {
+ func TestCloudEnrollmentSecondStartWhilePendingKeepsTheFirst(t *testing.T) {
+ 	f := setupCloudEnrollmentTest(t)
+ 
+-	first, err := rpcStartCloudEnrollment()
++	first, err := rpcStartCloudEnrollment(nil)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	f.mu.Lock()
+ 	f.userCode = "ZZZZ-ZZZZ"
+ 	f.mu.Unlock()
+-	second, err := rpcStartCloudEnrollment()
++	second, err := rpcStartCloudEnrollment(nil)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -502,7 +515,7 @@ func TestCloudEnrollmentSimultaneousStartsAskTheCloudOnce(t *testing.T) {
+ 	results := make(chan CloudEnrollmentStart, 2)
+ 	for range 2 {
+ 		go func() {
+-			started, err := rpcStartCloudEnrollment()
++			started, err := rpcStartCloudEnrollment(nil)
+ 			if err != nil {
+ 				t.Error(err)
+ 			}
+@@ -529,7 +542,7 @@ func TestCloudEnrollmentCancelDuringStart(t *testing.T) {
+ 
+ 	result := make(chan error, 1)
+ 	go func() {
+-		_, err := rpcStartCloudEnrollment()
++		_, err := rpcStartCloudEnrollment(nil)
+ 		result <- err
+ 	}()
+ 	for {
+@@ -561,7 +574,7 @@ func TestCloudEnrollmentPollsNoFasterThanTheCloudInterval(t *testing.T) {
+ 	f.interval = 5
+ 	cloudEnrollmentIntervalUnit = 20 * time.Millisecond
+ 
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	for f.pollCount() < 4 {
+@@ -585,7 +598,7 @@ func TestCloudEnrollmentKeepsPollingThroughCloudErrors(t *testing.T) {
+ 		{http.StatusOK, map[string]any{"status": "approved", "secretToken": "issued-token", "googleIdentity": "client:subject"}},
+ 	}
+ 
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	waitForEnrollmentStatus(t, CloudEnrollmentApproved)
+@@ -635,7 +648,7 @@ func TestCloudEnrollmentApprovalStoresTheCloudsIssuer(t *testing.T) {
+ 	provider := startFakeIssuer(t)
+ 	f.answers = approvedAnswerWithIssuer("issued-token", "cloud-client:user-1", provider.url)
+ 
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	waitForEnrollmentStatus(t, CloudEnrollmentApproved)
+@@ -667,7 +680,7 @@ func TestCloudEnrollmentApprovalWithoutAnIssuerUsesGoogle(t *testing.T) {
+ 			// An issuer left from an earlier registration does not survive.
+ 			config.CloudOIDCIssuer = provider.url
+ 
+-			if _, err := rpcStartCloudEnrollment(); err != nil {
++			if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 				t.Fatal(err)
+ 			}
+ 			waitForEnrollmentStatus(t, CloudEnrollmentApproved)
+@@ -694,7 +707,7 @@ func TestCloudEnrollmentApprovalRefusesAnIssuerThatIsNotAnHTTPURL(t *testing.T)
+ 			f.answers = approvedAnswerWithIssuer("issued-token", "cloud-client:user-1", issuer)
+ 			config.CloudOIDCIssuer = "https://previous-issuer.example"
+ 
+-			if _, err := rpcStartCloudEnrollment(); err != nil {
++			if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 				t.Fatal(err)
+ 			}
+ 			state := waitForEnrollmentStatus(t, CloudEnrollmentFailed)
+@@ -725,7 +738,7 @@ func TestCloudEnrollmentIssuerIsClearedByDeregister(t *testing.T) {
+ 		cloudConnectionStateLock.Unlock()
+ 	})
+ 
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	waitForEnrollmentStatus(t, CloudEnrollmentApproved)
+@@ -754,7 +767,7 @@ func TestCloudEnrollmentDoesNotFollowRedirects(t *testing.T) {
+ 	t.Run("start", func(t *testing.T) {
+ 		f := setupCloudEnrollmentTest(t)
+ 		f.redirectTo = target.URL + "/elsewhere"
+-		if _, err := rpcStartCloudEnrollment(); err == nil {
++		if _, err := rpcStartCloudEnrollment(nil); err == nil {
+ 			t.Fatal("start followed a redirect")
+ 		}
+ 		if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
+@@ -764,7 +777,7 @@ func TestCloudEnrollmentDoesNotFollowRedirects(t *testing.T) {
+ 
+ 	t.Run("poll", func(t *testing.T) {
+ 		f := setupCloudEnrollmentTest(t)
+-		if _, err := rpcStartCloudEnrollment(); err != nil {
++		if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 			t.Fatal(err)
+ 		}
+ 		f.mu.Lock()
+@@ -786,7 +799,7 @@ func TestCloudEnrollmentApprovalNeedsAWellFormedIdentity(t *testing.T) {
+ 			f := setupCloudEnrollmentTest(t)
+ 			f.answers = approvedAnswer("issued-token", identity)
+ 
+-			if _, err := rpcStartCloudEnrollment(); err != nil {
++			if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 				t.Fatal(err)
+ 			}
+ 			if state := waitForEnrollmentStatus(t, CloudEnrollmentFailed); state.Error == "" {
+@@ -808,7 +821,7 @@ func TestCloudEnrollmentURLChangeBeforeApprovalIsNotStored(t *testing.T) {
+ 	other := httptest.NewServer(http.NotFoundHandler())
+ 	t.Cleanup(other.Close)
+ 
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	localAccessMu.Lock()
+@@ -833,7 +846,7 @@ func TestCloudEnrollmentURLChangeBeforeApprovalIsNotStored(t *testing.T) {
+ func TestCloudEnrollmentBrowserAdoptionRetiresTheEnrollment(t *testing.T) {
+ 	f := setupCloudEnrollmentTest(t)
+ 
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if err := adoptCloudRegistration("browser-token", "client:browser", "https://issuer.example"); err != nil {
+@@ -848,7 +861,7 @@ func TestCloudEnrollmentBrowserAdoptionRetiresTheEnrollment(t *testing.T) {
+ 	f.mu.Unlock()
+ 	expectPollEnded(t)
+ 	expectNoMorePolls(t, f)
+-	if _, err := rpcStartCloudEnrollment(); err == nil {
++	if _, err := rpcStartCloudEnrollment(nil); err == nil {
+ 		t.Fatal("an adopted device started an enrollment")
+ 	}
+ 	if config.CloudToken != "browser-token" || config.GoogleIdentity != "client:browser" || config.CloudOIDCIssuer != "https://issuer.example" {
+@@ -874,7 +887,7 @@ func TestCloudEnrollmentApprovalDoesNotReplaceAToken(t *testing.T) {
+ 
+ func TestCloudEnrollmentFactoryResetStopsTheApproval(t *testing.T) {
+ 	f := setupCloudEnrollmentTest(t)
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 
+@@ -899,7 +912,7 @@ func TestCloudEnrollmentFactoryResetStopsTheApproval(t *testing.T) {
+ 
+ func TestCloudEnrollmentDeregisterRetiresItEvenWithoutAToken(t *testing.T) {
+ 	f := setupCloudEnrollmentTest(t)
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if err := rpcDeregisterDevice(); err == nil {
+@@ -918,7 +931,7 @@ func TestCloudEnrollmentStartWaitsForTheConfigLock(t *testing.T) {
+ 	localAccessMu.Lock()
+ 	result := make(chan error, 1)
+ 	go func() {
+-		_, err := rpcStartCloudEnrollment()
++		_, err := rpcStartCloudEnrollment(nil)
+ 		result <- err
+ 	}()
+ 	time.Sleep(100 * time.Millisecond)
+@@ -944,7 +957,7 @@ func TestCloudEnrollmentFailedSaveKeepsThePreviousCredential(t *testing.T) {
+ 	config.CloudOIDCIssuer = "https://previous-issuer.example"
+ 	configPath = filepath.Join(t.TempDir(), "missing", "kvm_config.json")
+ 
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	waitForEnrollmentStatus(t, CloudEnrollmentFailed)
+@@ -960,7 +973,7 @@ func TestCloudEnrollmentNeverPollsFasterThanTheCloudAsked(t *testing.T) {
+ 	f.lifetime = 10 * time.Minute
+ 	cloudEnrollmentIntervalUnit = 5 * time.Millisecond
+ 
+-	started, err := rpcStartCloudEnrollment()
++	started, err := rpcStartCloudEnrollment(nil)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -977,11 +990,11 @@ func TestCloudEnrollmentRefusesAnUnusableInterval(t *testing.T) {
+ 	f := setupCloudEnrollmentTest(t)
+ 	f.interval = 301
+ 
+-	if _, err := rpcStartCloudEnrollment(); err == nil {
++	if _, err := rpcStartCloudEnrollment(nil); err == nil {
+ 		t.Fatal("start accepted an interval above 5 minutes")
+ 	}
+ 	f.interval = 300
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatalf("start refused an interval of 5 minutes: %v", err)
+ 	}
+ }
+@@ -992,7 +1005,7 @@ func TestCloudEnrollmentPollEndsWithTheEnrollment(t *testing.T) {
+ 	f.pollBlock = make(chan struct{})
+ 	t.Cleanup(func() { close(f.pollBlock) })
+ 
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	waitForEnrollmentStatus(t, CloudEnrollmentExpired)
+@@ -1007,7 +1020,7 @@ func TestCloudEnrollmentApprovalAfterExpiryIsNotStored(t *testing.T) {
+ 	f.answers = approvedAnswer("late-token", "client:late")
+ 
+ 	// The first poll comes after 200ms. Hold the lock before then, until the enrollment is over.
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	localAccessMu.Lock()
+@@ -1030,7 +1043,7 @@ func TestCloudEnrollmentErrorsDoNotCarryTheCloudsText(t *testing.T) {
+ 	f := setupCloudEnrollmentTest(t)
+ 	f.answers = []fakeEnrollmentAnswer{{http.StatusOK, map[string]any{"status": "leak-marker"}}}
+ 
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	state := waitForEnrollmentStatus(t, CloudEnrollmentFailed)
+@@ -1040,7 +1053,7 @@ func TestCloudEnrollmentErrorsDoNotCarryTheCloudsText(t *testing.T) {
+ 
+ 	f2 := setupCloudEnrollmentTest(t)
+ 	f2.startRaw = `{"userCode": leak-marker}`
+-	_, err := rpcStartCloudEnrollment()
++	_, err := rpcStartCloudEnrollment(nil)
+ 	if err == nil || strings.Contains(err.Error(), "leak-marker") || strings.Contains(err.Error(), "invalid character") {
+ 		t.Fatalf("the error repeats the cloud's text: %v", err)
+ 	}
+@@ -1050,18 +1063,18 @@ func TestCloudEnrollmentUserCodeShapeAndLifetime(t *testing.T) {
+ 	for _, code := range []string{"ABCD-EFGH", "bcdf-ghjk", "BCDFGHJK", "BCDF-GHJ", "BCDF-GHJKL", "BCDF GHJK", "BCDF-GHJ1"} {
+ 		f := setupCloudEnrollmentTest(t)
+ 		f.userCode = code
+-		if _, err := rpcStartCloudEnrollment(); err == nil {
++		if _, err := rpcStartCloudEnrollment(nil); err == nil {
+ 			t.Fatalf("start accepted the user code %q", code)
+ 		}
+ 	}
+ 
+ 	f := setupCloudEnrollmentTest(t)
+ 	f.lifetime = 26 * time.Hour
+-	if _, err := rpcStartCloudEnrollment(); err == nil {
++	if _, err := rpcStartCloudEnrollment(nil); err == nil {
+ 		t.Fatal("start accepted a lifetime of 26 hours")
+ 	}
+ 	f.lifetime = 24 * time.Hour
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatalf("start refused a lifetime of 24 hours: %v", err)
+ 	}
+ }
+@@ -1069,13 +1082,13 @@ func TestCloudEnrollmentUserCodeShapeAndLifetime(t *testing.T) {
+ func TestCloudEnrollmentRefusesDataAfterTheAnswer(t *testing.T) {
+ 	f := setupCloudEnrollmentTest(t)
+ 	f.startRaw = `{"userCode":"BCDF-GHJK","expiresAt":"` + time.Now().Add(time.Minute).UTC().Format(time.RFC3339) + `","interval":2} trailing`
+-	if _, err := rpcStartCloudEnrollment(); err == nil {
++	if _, err := rpcStartCloudEnrollment(nil); err == nil {
+ 		t.Fatal("start accepted data after the answer")
+ 	}
+ 
+ 	f2 := setupCloudEnrollmentTest(t)
+ 	f2.pollRaw = `{"status":"approved","secretToken":"t","googleIdentity":"a:b"} {"x":1}`
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	time.Sleep(150 * time.Millisecond)
+@@ -1089,7 +1102,7 @@ func TestCloudEnrollmentCollectsAnApprovalLostOnce(t *testing.T) {
+ 	f.dropPolls = 1
+ 	f.answers = approvedAnswer("issued-token", "client:subject")
+ 
+-	if _, err := rpcStartCloudEnrollment(); err != nil {
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	waitForEnrollmentStatus(t, CloudEnrollmentApproved)
+diff --git a/jsonrpc.go b/jsonrpc.go
+index 2e9f960f..bbdd70b2 100644
+--- a/jsonrpc.go
++++ b/jsonrpc.go
+@@ -728,6 +728,11 @@ func riskyCallRPCHandler(logger zerolog.Logger, handler RPCHandler, params map[s
+ 					return nil, fmt.Errorf("failed to unmarshal JSON into struct: %v for parameter %s", err, paramName)
+ 				}
+ 				args[i] = reflect.ValueOf(newStruct).Elem()
++			} else if paramType.Kind() == reflect.Pointer && convertedValue.Type().ConvertibleTo(paramType.Elem()) {
++				// A pointer parameter tells a value that was not sent from a zero value.
++				pointer := reflect.New(paramType.Elem())
++				pointer.Elem().Set(convertedValue.Convert(paramType.Elem()))
++				args[i] = pointer
+ 			} else {
+ 				return nil, fmt.Errorf("invalid parameter type for: %s, type: %s", paramName, paramType.Kind())
+ 			}
+@@ -1660,7 +1665,7 @@ var rpcHandlers = map[string]RPCHandler{
+ 	"getDeviceID":                {Func: rpcGetDeviceID, Role: APIRoleView},
+ 	"getDeviceCapabilities":      {Func: rpcGetDeviceCapabilities, Role: APIRoleView},
+ 	"deregisterDevice":           {Func: rpcDeregisterDevice},
+-	"startCloudEnrollment":       {Func: rpcStartCloudEnrollment},
++	"startCloudEnrollment":       {Func: rpcStartCloudEnrollment, OptionalParams: []string{"sendScreen"}},
+ 	"getCloudEnrollmentState":    {Func: rpcGetCloudEnrollmentState},
+ 	"cancelCloudEnrollment":      {Func: rpcCancelCloudEnrollment},
+ 	"getCloudState":              {Func: rpcGetCloudState},
+diff --git a/screenshot.go b/screenshot.go
+index 5632a7c4..6ff760af 100644
+--- a/screenshot.go
++++ b/screenshot.go
+@@ -28,6 +28,8 @@ const (
+ var (
+ 	screenshotMu    sync.Mutex
+ 	screenshotUntil time.Time
++	// screenshotOnce counts the captures of captureScreenshotOnce that hold the video.
++	screenshotOnce int
+ )
+ 
+ func startScreenshotVideo() bool {
+@@ -89,14 +91,73 @@ func captureScreenshot(opts native.SnapshotOptions) (*native.Snapshot, error) {
+ 	opts.Timeout = screenshotStartTimeout
+ 	snapshot, err = nativeInstance.VideoSnapshot(opts)
+ 	if errors.Is(err, native.ErrSnapshotNoFrame) {
+-		if state := lastVideoState; state.Error != "" {
+-			return nil, fmt.Errorf("the connected computer sends no picture: %s", state.Error)
+-		}
+-		return nil, errors.New("the connected computer sends no picture")
++		return nil, screenshotNoPictureError()
+ 	}
+ 	return snapshot, err
+ }
+ 
++func screenshotNoPictureError() error {
++	if state := hardwareVideoState(); state.Error != "" {
++		return fmt.Errorf("the connected computer sends no picture: %s", state.Error)
++	}
++	return errors.New("the connected computer sends no picture")
++}
++
++// captureScreenshotOnce takes one screenshot for a caller that takes no second one soon.
++// Unlike captureScreenshot it does not start video that a session has paused, it does not
++// lengthen the hold of captureScreenshot, and video that it starts stops when the capture
++// ends. It waits for a frame for at most wait.
++func captureScreenshotOnce(wait time.Duration) (*native.Snapshot, error) {
++	if osServicesOwnsVideo() {
++		return osServicesScreenshot(native.SnapshotOptions{}, 0)
++	}
++
++	deadline := time.Now().Add(wait)
++	snapshot, err := nativeInstance.VideoSnapshot(native.SnapshotOptions{Timeout: min(wait, screenshotFrameTimeout)})
++	if !errors.Is(err, native.ErrSnapshotNoFrame) {
++		return snapshot, err
++	}
++
++	wait = time.Until(deadline)
++	if wait <= 0 {
++		return nil, screenshotNoPictureError()
++	}
++	if !startScreenshotVideoOnce() {
++		return nil, errors.New("a screenshot is not available while a session has paused the video")
++	}
++	defer releaseScreenshotVideoOnce()
++	snapshot, err = nativeInstance.VideoSnapshot(native.SnapshotOptions{Timeout: wait})
++	if errors.Is(err, native.ErrSnapshotNoFrame) {
++		return nil, screenshotNoPictureError()
++	}
++	return snapshot, err
++}
++
++func startScreenshotVideoOnce() bool {
++	screenshotMu.Lock()
++	defer screenshotMu.Unlock()
++	videoPauseMu.Lock()
++	defer videoPauseMu.Unlock()
++	if videoPausedBy != nil {
++		return false
++	}
++
++	screenshotOnce++
++	stopVideoSleepModeTicker()
++	_ = setHostDisplayAdvertised(true, "screenshot", false)
++	_ = nativeInstance.VideoStart()
++	return true
++}
++
++func releaseScreenshotVideoOnce() {
++	screenshotMu.Lock()
++	defer screenshotMu.Unlock()
++	videoPauseMu.Lock()
++	defer videoPauseMu.Unlock()
++	screenshotOnce--
++	releaseVideoLocked("screenshot_done")
++}
++
+ type screenView struct {
+ 	sourceW, sourceH int
+ 	viewW, viewH     int
+diff --git a/video.go b/video.go
+index 731bed4b..63bfbc3f 100644
+--- a/video.go
++++ b/video.go
+@@ -20,6 +20,14 @@ const (
+ 	defaultVideoSleepModeDuration = 1 * time.Minute
+ )
+ 
++// hardwareVideoState is the last state the video capture reported. The capture writes it
++// under vncScreenMu.
++func hardwareVideoState() native.VideoState {
++	vncScreenMu.Lock()
++	defer vncScreenMu.Unlock()
++	return lastVideoState
++}
++
+ func triggerVideoStateUpdate() {
+ 	go func() {
+ 		writeJSONRPCEvent("videoInputState", currentVideoState(), currentSession)
+diff --git a/webrtc.go b/webrtc.go
+index b0f7f3a2..1536623a 100644
+--- a/webrtc.go
++++ b/webrtc.go
+@@ -1107,7 +1107,7 @@ func releaseVideo(reason string) {
+ }
+ 
+ func releaseVideoLocked(reason string) {
+-	if !screenshotUntil.IsZero() || videoIdleTimer != nil || vncVideoHeld.Load() ||
++	if !screenshotUntil.IsZero() || screenshotOnce > 0 || videoIdleTimer != nil || vncVideoHeld.Load() ||
+ 		(getActiveSessions() > 0 && videoPausedBy == nil) {
+ 		return
+ 	}
+-- 
+2.53.0
+

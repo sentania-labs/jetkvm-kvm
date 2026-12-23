@@ -29,8 +29,9 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are three. `0002` needs `0001`, and `0003` needs PR 1944 from
-`overlay-prs.txt`; apart from that each is droppable on its own.
+Today there are four. `0002` needs `0001`, `0003` needs PR 1944 from
+`overlay-prs.txt`, and `0004` needs `0003`; apart from that each is droppable
+on its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -79,6 +80,17 @@ and an adoption through the browser. The three RPCs need the admin role. It
 needs a cloud that serves the two enrollment endpoints (against one that does
 not, the start fails and nothing changes) and PR 1944 in `overlay-prs.txt`,
 which brings the stored issuer. It adds no page to the device UI.
+
+`0004` sends a still image of the connected computer's screen with the
+enrollment, so whoever claims the code in the cloud can see which computer the
+device is plugged into. `startCloudEnrollment` takes an optional `sendScreen`
+(default true). The image is one frame, at most 640 pixels wide, a JPEG of at
+most 64 KiB, sent in the same request as the secret hash and never logged.
+Without a video signal nothing is captured, a capture that fails or takes
+longer than 5 seconds never fails the enrollment, and
+`getCloudEnrollmentState` reports `screenSent`. Known cost: the first capture
+makes the native process allocate a snapshot buffer of about 6 MiB that it
+keeps until it exits. It needs `0003`, and a cloud that accepts the image.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the
