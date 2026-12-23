@@ -335,16 +335,36 @@ func handleCloudRegister(c *gin.Context) {
 		return
 	}
 
-	config.CloudToken = tokenResp.SecretToken
-	config.GoogleIdentity = idToken.Audience[0] + ":" + idToken.Subject
-
-	// Save the updated configuration
-	if err := SaveConfig(); err != nil {
+	if err := adoptCloudRegistration(tokenResp.SecretToken, idToken.Audience[0]+":"+idToken.Subject); err != nil {
 		c.JSON(500, gin.H{"error": "Failed to save configuration"})
 		return
 	}
 
 	c.JSON(200, gin.H{"message": "Cloud registration successful"})
+}
+
+// adoptCloudRegistration stores a credential from the browser flow. It retires a pending
+// enrollment first, under the lock the other registration writers hold.
+func adoptCloudRegistration(secretToken string, googleIdentity string) error {
+	localAccessMu.Lock()
+	defer localAccessMu.Unlock()
+	cloudEnrollment.cancel()
+	return storeCloudCredential(secretToken, googleIdentity)
+}
+
+// storeCloudCredential keeps the token the cloud issued to this device. The
+// websocket client picks it up and connects. The caller holds localAccessMu.
+// When the config cannot be saved, the previous credential stays.
+func storeCloudCredential(secretToken string, googleIdentity string) error {
+	previousToken, previousIdentity := config.CloudToken, config.GoogleIdentity
+	config.CloudToken = secretToken
+	config.GoogleIdentity = googleIdentity
+
+	if err := SaveConfig(); err != nil {
+		config.CloudToken, config.GoogleIdentity = previousToken, previousIdentity
+		return err
+	}
+	return nil
 }
 
 func disconnectCloud(reason error) {
@@ -622,6 +642,8 @@ func removeDeviceFromCloud(cloudURL string, cloudToken string) error {
 func rpcDeregisterDevice() error {
 	localAccessMu.Lock()
 	defer localAccessMu.Unlock()
+	// Even an attempt that fails retires a pending enrollment.
+	cloudEnrollment.cancel()
 	if err := keepRemoteWayIn(remoteWayCloud); err != nil {
 		return err
 	}

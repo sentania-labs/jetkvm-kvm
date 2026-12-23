@@ -330,6 +330,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 
 | Method | Parameters | Result |
 |---|---|---|
+| `cancelCloudEnrollment` |  |  |
 | `checkUpdateComponents` | `params`: object, `includePreRelease`: boolean | object |
 | `checkUsbDevices` | `devices`: object, `keep?`: string[] | object |
 | `deleteSerialCommandHistory` |  |  |
@@ -341,6 +342,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 | `getAutoUpdateState` |  | boolean |
 | `getBacklightSettings` |  | object |
 | `getCameraState` |  | object |
+| `getCloudEnrollmentState` |  | object |
 | `getCloudState` |  | object |
 | `getDefaultLogLevel` |  | string |
 | `getDevChannelState` |  | boolean |
@@ -432,6 +434,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 | `setVideoSleepMode` | `duration`: number |  |
 | `setWakeOnLanDevices` | `params`: object |  |
 | `setWireguardSettings` | `settings`: object |  |
+| `startCloudEnrollment` |  | object |
 | `startStorageFileUpload` | `filename`: string, `size`: number | object |
 | `switchTailscaleToBuiltin` |  |  |
 | `testMqttConnection` | `settings`: object | object |

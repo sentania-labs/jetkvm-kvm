@@ -1,0 +1,403 @@
+package kvm
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/jetkvm/kvm/internal/sync"
+)
+
+const (
+	cloudEnrollmentDefaultInterval = 5
+	// An interval above this is not believed. The device never polls faster than the cloud asks.
+	cloudEnrollmentMaxInterval = 300
+	// The cloud lets an enrollment live for up to a day. A longer lifetime is not believed.
+	cloudEnrollmentMaxLifetime = 25 * time.Hour
+	cloudEnrollmentMaxResponse = 64 << 10
+)
+
+// cloudEnrollmentUserCode is the shape of a user code: 8 characters without vowels or look-alikes, with a dash.
+var cloudEnrollmentUserCode = regexp.MustCompile(`^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$`)
+
+// cloudEnrollmentIntervalUnit is the unit of the poll interval the cloud sends. Tests make it shorter.
+var cloudEnrollmentIntervalUnit = time.Second
+
+type CloudEnrollmentStatus string
+
+const (
+	CloudEnrollmentIdle     CloudEnrollmentStatus = "idle"
+	CloudEnrollmentPending  CloudEnrollmentStatus = "pending"
+	CloudEnrollmentApproved CloudEnrollmentStatus = "approved"
+	CloudEnrollmentRejected CloudEnrollmentStatus = "rejected"
+	CloudEnrollmentExpired  CloudEnrollmentStatus = "expired"
+	CloudEnrollmentFailed   CloudEnrollmentStatus = "failed"
+)
+
+type CloudEnrollmentState struct {
+	Status    CloudEnrollmentStatus `json:"status"`
+	UserCode  string                `json:"userCode,omitempty"`
+	ExpiresAt *time.Time            `json:"expiresAt,omitempty"`
+	Error     string                `json:"error,omitempty"`
+}
+
+type CloudEnrollmentStart struct {
+	UserCode  string    `json:"userCode"`
+	ExpiresAt time.Time `json:"expiresAt"`
+	Interval  int       `json:"interval"`
+}
+
+type cloudEnrollmentSession struct {
+	cloudURL string
+	secret   string
+	cancel   context.CancelFunc
+	// expiresAt is set when the cloud has answered the start.
+	expiresAt time.Time
+}
+
+type cloudEnrollmentManager struct {
+	// startMu lets one start at a time reach the cloud.
+	startMu sync.Mutex
+	mu      sync.Mutex
+	state   CloudEnrollmentState
+	current *cloudEnrollmentSession
+	// started is what the running enrollment answered at start.
+	started CloudEnrollmentStart
+	wg      sync.WaitGroup
+}
+
+var cloudEnrollment cloudEnrollmentManager
+
+// cloudEnrollmentPost sends one JSON request to the cloud and decodes a 200 answer into out.
+// It returns the status code. The body of an error answer is not read.
+func cloudEnrollmentPost(ctx context.Context, cloudURL string, path string, body any, out any) (int, error) {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return 0, fmt.Errorf("failed to encode the request: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cloudURL+path, bytes.NewReader(payload))
+	if err != nil {
+		return 0, fmt.Errorf("failed to create the request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{
+		Timeout: CloudAPIRequestTimeout,
+		// The request carries the enrollment secret. It goes to the configured cloud only.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("the cloud redirected the request")
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("failed to reach the cloud: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return resp.StatusCode, nil
+	}
+	// The text of a bad answer is not reported: it could hold anything.
+	decoder := json.NewDecoder(io.LimitReader(resp.Body, cloudEnrollmentMaxResponse))
+	if err := decoder.Decode(out); err != nil {
+		return resp.StatusCode, errors.New("the cloud sent an answer that cannot be read")
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return resp.StatusCode, errors.New("the cloud sent data after its answer")
+	}
+	return resp.StatusCode, nil
+}
+
+func (m *cloudEnrollmentManager) snapshot() CloudEnrollmentState {
+	state := m.state
+	if state.Status == "" {
+		state.Status = CloudEnrollmentIdle
+	}
+	if state.ExpiresAt != nil {
+		expiresAt := *state.ExpiresAt
+		state.ExpiresAt = &expiresAt
+	}
+	return state
+}
+
+func (m *cloudEnrollmentManager) start() (CloudEnrollmentStart, error) {
+	m.startMu.Lock()
+	defer m.startMu.Unlock()
+
+	// The registration writers hold localAccessMu, so the checks below see a settled config.
+	localAccessMu.Lock()
+	m.mu.Lock()
+	if m.state.Status == CloudEnrollmentPending {
+		// An enrollment is waiting for approval. Asking again must not replace its code.
+		started := m.started
+		m.mu.Unlock()
+		localAccessMu.Unlock()
+		return started, nil
+	}
+	cloudURL := config.CloudURL
+	if cloudURL == "" {
+		m.mu.Unlock()
+		localAccessMu.Unlock()
+		return CloudEnrollmentStart{}, errors.New("cloud URL is not set")
+	}
+	if config.CloudToken != "" {
+		m.mu.Unlock()
+		localAccessMu.Unlock()
+		return CloudEnrollmentStart{}, errors.New("device is already adopted by a cloud account")
+	}
+
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		m.mu.Unlock()
+		localAccessMu.Unlock()
+		return CloudEnrollmentStart{}, fmt.Errorf("failed to create enrollment secret: %w", err)
+	}
+	secret := hex.EncodeToString(raw)
+	secretHash := sha256.Sum256([]byte(secret))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	session := &cloudEnrollmentSession{cloudURL: cloudURL, secret: secret, cancel: cancel}
+	// Cancel can stop the start while the cloud request is in flight.
+	m.current = session
+	m.state = CloudEnrollmentState{Status: CloudEnrollmentIdle}
+	m.mu.Unlock()
+	localAccessMu.Unlock()
+
+	var created struct {
+		UserCode  string    `json:"userCode"`
+		ExpiresAt time.Time `json:"expiresAt"`
+		Interval  int       `json:"interval"`
+	}
+	status, err := cloudEnrollmentPost(ctx, cloudURL, "/devices/enrollments", map[string]string{
+		"deviceId":   GetDeviceID(),
+		"secretHash": hex.EncodeToString(secretHash[:]),
+	}, &created)
+
+	if err == nil {
+		switch {
+		case status == http.StatusConflict:
+			err = errors.New("the cloud already has this device")
+		case status != http.StatusCreated:
+			err = fmt.Errorf("the cloud refused the enrollment: status %d", status)
+		case !cloudEnrollmentUserCode.MatchString(created.UserCode) || time.Until(created.ExpiresAt) <= 0 ||
+			time.Until(created.ExpiresAt) > cloudEnrollmentMaxLifetime ||
+			created.Interval < 0 || created.Interval > cloudEnrollmentMaxInterval:
+			err = errors.New("the cloud sent an unusable enrollment")
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.current != session {
+		// Cancelled, or the cloud URL changed, while the request was in flight.
+		cancel()
+		return CloudEnrollmentStart{}, errors.New("enrollment was cancelled")
+	}
+	if err != nil {
+		cancel()
+		m.current = nil
+		return CloudEnrollmentStart{}, err
+	}
+
+	seconds := created.Interval
+	if seconds <= 0 {
+		seconds = cloudEnrollmentDefaultInterval
+	}
+	interval := time.Duration(seconds) * cloudEnrollmentIntervalUnit
+
+	expiresAt := created.ExpiresAt
+	session.expiresAt = expiresAt
+	m.started = CloudEnrollmentStart{
+		UserCode:  created.UserCode,
+		ExpiresAt: expiresAt,
+		Interval:  seconds,
+	}
+	m.state = CloudEnrollmentState{
+		Status:    CloudEnrollmentPending,
+		UserCode:  created.UserCode,
+		ExpiresAt: &expiresAt,
+	}
+
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		m.poll(ctx, session, interval, expiresAt)
+	}()
+
+	cloudLogger.Info().Time("expiresAt", expiresAt).Msg("cloud enrollment started")
+	return m.started, nil
+}
+
+func (m *cloudEnrollmentManager) getState() CloudEnrollmentState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.snapshot()
+}
+
+// cancel stops the poll and goes back to idle. It does not wait for the poll to end.
+func (m *cloudEnrollmentManager) cancel() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.current != nil {
+		m.current.cancel()
+		m.current = nil
+	}
+	m.state = CloudEnrollmentState{Status: CloudEnrollmentIdle}
+}
+
+// finish records how the enrollment ended, unless it was cancelled or replaced.
+func (m *cloudEnrollmentManager) finish(session *cloudEnrollmentSession, state CloudEnrollmentState) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.current != session {
+		return
+	}
+	session.cancel()
+	m.current = nil
+	m.state = state
+}
+
+func (m *cloudEnrollmentManager) fail(session *cloudEnrollmentSession, err error) {
+	cloudLogger.Warn().Err(err).Msg("cloud enrollment failed")
+	m.finish(session, CloudEnrollmentState{Status: CloudEnrollmentFailed, Error: err.Error()})
+}
+
+func (m *cloudEnrollmentManager) poll(ctx context.Context, session *cloudEnrollmentSession, interval time.Duration, expiresAt time.Time) {
+	expiry := time.NewTimer(time.Until(expiresAt))
+	defer expiry.Stop()
+	tick := time.NewTimer(interval)
+	defer tick.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-expiry.C:
+			m.finish(session, CloudEnrollmentState{Status: CloudEnrollmentExpired})
+			return
+		case <-tick.C:
+		}
+
+		if done := m.pollOnce(ctx, session, expiresAt); done {
+			return
+		}
+		tick.Reset(interval)
+	}
+}
+
+// pollOnce asks the cloud once. It returns true when the enrollment has ended.
+func (m *cloudEnrollmentManager) pollOnce(ctx context.Context, session *cloudEnrollmentSession, expiresAt time.Time) bool {
+	var answer struct {
+		Status         string `json:"status"`
+		SecretToken    string `json:"secretToken"`
+		GoogleIdentity string `json:"googleIdentity"`
+	}
+	// A poll cannot outlive the enrollment.
+	pollCtx, cancelPoll := context.WithDeadline(ctx, expiresAt)
+	defer cancelPoll()
+	status, err := cloudEnrollmentPost(pollCtx, session.cloudURL, "/devices/enrollments/poll", map[string]string{
+		"deviceId": GetDeviceID(),
+		"secret":   session.secret,
+	}, &answer)
+	if ctx.Err() != nil {
+		return true
+	}
+	if !time.Now().Before(expiresAt) {
+		m.finish(session, CloudEnrollmentState{Status: CloudEnrollmentExpired})
+		return true
+	}
+	if err != nil {
+		// The cloud may be unreachable for a while. Try again at the next interval.
+		cloudLogger.Warn().Err(err).Msg("cloud enrollment poll failed")
+		return false
+	}
+
+	switch {
+	case status == http.StatusNotFound:
+		// Unknown, expired and wrong secret look the same to the cloud.
+		if !time.Now().Before(expiresAt) {
+			m.finish(session, CloudEnrollmentState{Status: CloudEnrollmentExpired})
+		} else {
+			m.fail(session, errors.New("the cloud no longer knows this enrollment"))
+		}
+		return true
+	case status != http.StatusOK:
+		// Includes rate limits and cloud outages. Try again at the next interval.
+		cloudLogger.Warn().Int("status", status).Msg("cloud enrollment poll refused")
+		return false
+	}
+
+	switch answer.Status {
+	case "pending":
+		return false
+	case "rejected":
+		m.finish(session, CloudEnrollmentState{Status: CloudEnrollmentRejected})
+	case "approved":
+		if err := m.approve(session, answer.SecretToken, answer.GoogleIdentity); err != nil {
+			m.fail(session, err)
+		}
+	default:
+		m.fail(session, errors.New("the cloud sent an unknown status"))
+	}
+	return true
+}
+
+// approve stores the credential. The cloud gives it out once, so a failure here cannot be retried.
+func (m *cloudEnrollmentManager) approve(session *cloudEnrollmentSession, secretToken string, googleIdentity string) error {
+	if secretToken == "" {
+		return errors.New("received empty secret token")
+	}
+	// The identity is "<audience>:<subject>". Without it the device would refuse every cloud session.
+	audience, subject, found := strings.Cut(googleIdentity, ":")
+	if !found || audience == "" || subject == "" {
+		return errors.New("the cloud sent no usable owner identity")
+	}
+
+	localAccessMu.Lock()
+	defer localAccessMu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.current != session || config.CloudURL != session.cloudURL || config.CloudToken != "" {
+		return errors.New("enrollment was cancelled before the cloud approved it")
+	}
+	if !time.Now().Before(session.expiresAt) {
+		return errors.New("the enrollment expired before the cloud approved it")
+	}
+
+	if err := storeCloudCredential(secretToken, googleIdentity); err != nil {
+		return fmt.Errorf("failed to save configuration: %w", err)
+	}
+
+	session.cancel()
+	m.current = nil
+	m.state = CloudEnrollmentState{Status: CloudEnrollmentApproved}
+	cloudLogger.Info().Msg("cloud enrollment approved")
+	return nil
+}
+
+func rpcStartCloudEnrollment() (CloudEnrollmentStart, error) {
+	return cloudEnrollment.start()
+}
+
+func rpcGetCloudEnrollmentState() CloudEnrollmentState {
+	return cloudEnrollment.getState()
+}
+
+func rpcCancelCloudEnrollment() error {
+	cloudEnrollment.cancel()
+	return nil
+}
