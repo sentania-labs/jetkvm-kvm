@@ -71,7 +71,22 @@ export function createDeviceState() {
           version: "0.5.12",
         },
       ],
+      enrollments: [
+        {
+          deviceId: "e5f6071829304152",
+          userCode: "BKRT-MQXZ",
+          createdAt: minutes(-2),
+          expiresAt: minutes(13),
+          hasScreen: true,
+        },
+      ],
+      // A cloud from before the lookup of a code has no such route.
+      lookup: true,
+      // The image an enrollment says it has can still be gone.
+      screenAvailable: true,
     },
+    // What a cloud enrollment that starts in the lab ends as, after a moment.
+    enrollmentOutcome: null as "approved" | "rejected" | null,
     values: {
       getATXState: {
         power: false,
@@ -122,6 +137,9 @@ export function createDeviceState() {
         repeated: 0,
         dropped: 0,
         rejected: 0,
+      },
+      getCloudEnrollmentState: {
+        status: "idle",
       },
       getCloudState: {
         connected: false,

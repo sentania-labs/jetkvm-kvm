@@ -5,7 +5,7 @@ import { hidKeyBufferSize } from "@hooks/stores";
 
 import { keyboardLayout } from "./layouts";
 import { netbirdConnected, scenarios } from "./scenarios";
-import { createScreen } from "./screen";
+import { createScreen, screenImage } from "./screen";
 import { createDeviceState, deviceId } from "./state";
 import { createWireguard } from "./wireguard";
 
@@ -63,6 +63,7 @@ export function createLabDevice(scenario: string) {
   let loginTimer = 0;
   let tlsTimer = 0;
   let netbirdTimer = 0;
+  let enrollmentTimer = 0;
   let tokenCount = 0;
 
   const isDown = () => Date.now() < downUntil;
@@ -259,6 +260,30 @@ export function createLabDevice(scenario: string) {
     },
     setCloudUrl: ({ apiUrl, appUrl }) => merge("getCloudState", { url: apiUrl, appUrl }),
     startCloudAdoption: () => "lab-adoption-code",
+    startCloudEnrollment: ({ sendScreen }) => {
+      const started = {
+        userCode: "DFGH-JKLM",
+        expiresAt: new Date(Date.now() + 900_000).toISOString(),
+      };
+      values.getCloudEnrollmentState = {
+        status: "pending",
+        ...started,
+        screenSent: sendScreen !== false,
+      };
+      const outcome = state.enrollmentOutcome;
+      window.clearTimeout(enrollmentTimer);
+      if (outcome) {
+        enrollmentTimer = window.setTimeout(() => {
+          values.getCloudEnrollmentState = { status: outcome };
+          if (outcome === "approved") merge("getCloudState", { connected: true, online: true });
+        }, 5000);
+      }
+      return { ...started, interval: 5 };
+    },
+    cancelCloudEnrollment: () => {
+      window.clearTimeout(enrollmentTimer);
+      values.getCloudEnrollmentState = { status: "idle" };
+    },
     getKeyboardLayoutData: () => keyboardLayout(values.getKeyboardLayout as string),
     checkUsbDevices: () => values.checkUsbDevices ?? { fits: true, fixes: [] },
     setUsbDevices: ({ devices }) => {
@@ -408,6 +433,7 @@ export function createLabDevice(scenario: string) {
     window.clearTimeout(loginTimer);
     window.clearTimeout(tlsTimer);
     window.clearTimeout(netbirdTimer);
+    window.clearTimeout(enrollmentTimer);
     for (const send of rpcChannels) {
       for (const [method, params] of connectEvents()) {
         send(JSON.stringify({ jsonrpc: "2.0", method, params }));
@@ -562,10 +588,44 @@ export function createLabDevice(scenario: string) {
     return { channel: channel as unknown as RTCDataChannel, open: () => openRpc(deliver) };
   };
 
+  const enrollment = async (request: Request, route: string, query: URLSearchParams) => {
+    const { enrollments, devices } = state.cloud;
+    if (route === "lookup" && !state.cloud.lookup)
+      return new Response("Cannot GET /devices/enrollments/lookup", { status: 404 });
+    const body =
+      request.method === "GET" ? {} : ((await request.json().catch(() => ({}))) as Params);
+    const userCode = typeof body.userCode === "string" ? body.userCode : query.get("userCode");
+    const found = enrollments.find(candidate => candidate.userCode === userCode);
+    if (!found) return json({ error: "Not found" }, 404);
+    if (route === "lookup") return json(found);
+    if (route === "screen") {
+      const image = found.hasScreen && state.cloud.screenAvailable ? await screenImage() : null;
+      return image ? new Response(image) : json({ error: "Not found" }, 404);
+    }
+    if (route !== "claim") return json({ error: "Not found" }, 404);
+    const name = typeof body.name === "string" ? body.name : null;
+    state.cloud.enrollments = enrollments.filter(candidate => candidate !== found);
+    devices.unshift({
+      id: found.deviceId,
+      name: name ?? found.deviceId,
+      online: true,
+      lastSeen: new Date().toISOString(),
+      version: "0.5.12",
+    });
+    return json({ deviceId: found.deviceId, name });
+  };
+
   const cloud = async (request: Request, path: string) => {
     const { user, devices } = state.cloud;
     if (path === "me") return json(user);
     if (path === "devices") return json({ devices });
+    const [route, query] = path.split("?");
+    if (route.startsWith("devices/enrollments/"))
+      return enrollment(
+        request,
+        route.slice("devices/enrollments/".length),
+        new URLSearchParams(query),
+      );
     const id = /^devices\/([^/]+)$/.exec(path)?.[1];
     const device = devices.find(candidate => candidate.id === id);
     if (!device) return json({ error: "Not found" }, 404);

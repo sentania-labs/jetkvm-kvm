@@ -76,3 +76,18 @@ export function createScreen() {
   window.setInterval(() => draw(context), 500);
   return canvas.captureStream(30).getVideoTracks()[0];
 }
+
+// The still image a device sends along with a cloud enrollment.
+export function screenImage() {
+  const full = document.createElement("canvas");
+  full.width = width;
+  full.height = height;
+  const small = document.createElement("canvas");
+  small.width = 640;
+  small.height = 360;
+  const context = full.getContext("2d");
+  if (!context) throw new Error("The lab screen needs a 2D canvas");
+  draw(context);
+  small.getContext("2d")?.drawImage(full, 0, 0, small.width, small.height);
+  return new Promise<Blob | null>(resolve => small.toBlob(resolve, "image/jpeg", 0.7));
+}

@@ -29,6 +29,9 @@ export interface JsonRpcErrorResponse {
 
 export type JsonRpcResponse = JsonRpcSuccessResponse | JsonRpcErrorResponse;
 
+// The error a callback gets when its request had a deadline and no reply came in time.
+export const RPC_NO_REPLY = -32001;
+
 const callbackStore = new Map<number | string, (resp: JsonRpcResponse) => void>();
 let requestCounter = 0;
 
@@ -85,6 +88,8 @@ export function useJsonRpc(
       method: string,
       params: unknown,
       callback?: (resp: JsonRpcResponse) => void,
+      // With a deadline, the callback gets an RPC_NO_REPLY error when no reply comes in time.
+      options?: { timeoutMs?: number },
     ): Promise<boolean> => {
       if (rpcDataChannel?.readyState !== "open") return false;
 
@@ -120,12 +125,23 @@ export function useJsonRpc(
       // Drop the callback so it cannot wait forever for a reply.
       try {
         rpcDataChannel.send(JSON.stringify(payload));
-        return true;
       } catch (error) {
         callbackStore.delete(payload.id);
         console.error(`Failed to send RPC method "${method}"`, error);
         return false;
       }
+      if (callback && options?.timeoutMs) {
+        setTimeout(() => {
+          // Already answered, or the entry would wait for a reply forever.
+          if (!callbackStore.delete(payload.id)) return;
+          callback({
+            jsonrpc: "2.0",
+            error: { code: RPC_NO_REPLY, message: `No reply to "${method}" in time` },
+            id: payload.id,
+          });
+        }, options.timeoutMs);
+      }
+      return true;
     },
     [rpcDataChannel, isFailsafeMode, reason],
   );
