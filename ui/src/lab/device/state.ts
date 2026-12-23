@@ -551,6 +551,7 @@ export function createDeviceState() {
       },
       getUsbPointerType: "mouse",
       getUsbEmulationState: true,
+      getUsbEmulationSetting: true,
       getVideoCodecPreference: "auto",
       getVideoLogStatus:
         "   [ 8118.671977] m00_b_tc35874x 4-000f: =================  START STATUS  =================\n   [ 8118.672576] m00_b_tc35874x 4-000f: -----Chip status-----\n   [ 8118.672999] m00_b_tc35874x 4-000f: Sleep mode: off\n   [ 8118.673005] m00_b_tc35874x 4-000f: Cable detected (+5V power): yes\n   [ 8118.673166] m00_b_tc35874x 4-000f: DDC lines enabled: yes\n   [ 8118.673320] m00_b_tc35874x 4-000f: Hotplug enabled: yes\n   [ 8118.674101] m00_b_tc35874x 4-000f: -----Signal status-----\n   [ 8118.674377] m00_b_tc35874x 4-000f: TMDS signal detected: yes\n   [ 8118.674531] m00_b_tc35874x 4-000f: Stable sync signal: yes\n   [ 8118.674685] m00_b_tc35874x 4-000f: PHY PLL locked: yes\n   [ 8118.675930] m00_b_tc35874x 4-000f: Configured format: 1920x1080p60.0 (2200x1125)\n   [ 8118.676422] m00_b_tc35874x 4-000f: ==================  END STATUS  ==================",

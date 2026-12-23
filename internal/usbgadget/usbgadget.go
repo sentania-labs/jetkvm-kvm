@@ -68,6 +68,8 @@ type UsbGadget struct {
 	customConfig Config
 
 	configLock sync.Mutex
+	// controllerRebinds counts unbind and bind cycles of the controller; configLock.
+	controllerRebinds int
 
 	// Descriptor lock order: configLock (rebind only), keyboardMutex (keyboard
 	// reports only), hidLifecycle, then the per-device file lock. Never nest

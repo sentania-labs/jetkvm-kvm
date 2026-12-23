@@ -201,6 +201,9 @@ says what to do.
 | 403 | -32002 | The role of the token does not include the method. |
 | 403 | -32004 | API access is off. |
 | 409 | -32005 | A person is using the keyboard or mouse, or has control of them. |
+| 409 | -32006 | `reconnectUsb` was refused. `data` is `busy` (another reconnect is running), `cooldown` (less than 30 seconds after the last one), `emulation_off`, or `medium_mounted`. |
+| 503 | -32006 | `reconnectUsb` stopped because the JetKVM is shutting down. `data` is `shutting_down`. |
+| 200 | -32006 | `reconnectUsb` did not bring the USB connection back. `data` is `not_enumerated` (the target computer did not set up the device) or `rebind_limit` (the same, and the USB controller was reset too often in the last hour to reset it again). |
 | 200 | -32601 | The method does not exist. |
 | 200 | -32603 | The method failed. The cause is in `data`. |
 | 503 | -32603 | No screenshot is available. The message gives the cause. |
@@ -295,6 +298,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 | `getLocalVersion` |  | object |
 | `getStorageDownloadState` |  | object |
 | `getStorageSpace` |  | object |
+| `getUsbEmulationSetting` |  | boolean |
 | `getUsbEmulationState` |  | boolean |
 | `getVideoState` |  | object |
 | `getVirtualMediaState` |  | object |
@@ -315,6 +319,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 | `mountBuiltinInstaller` |  |  |
 | `mountWithHTTP` | `url`: string, `mode`: string |  |
 | `mountWithStorage` | `filename`: string, `mode`: string |  |
+| `reconnectUsb` |  |  |
 | `relMouseReport` | `dx`: number, `dy`: number, `buttons`: number |  |
 | `runKeyboardMacro` | `macro`: string |  |
 | `sendWOLMagicPacket` | `macAddress`: string, `broadcastIP?`: string |  |

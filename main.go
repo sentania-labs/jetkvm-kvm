@@ -201,6 +201,8 @@ func Main() {
 	<-sigs
 
 	logger.Log().Msg("JetKVM Shutting Down")
+	// Work that must not start during the shutdown watches appCtx.
+	cancel()
 
 	if mDNS != nil {
 		// Close the multicast sockets so we stop responding to

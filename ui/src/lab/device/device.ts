@@ -351,6 +351,7 @@ export function createLabDevice(scenario: string) {
       return next;
     },
     renewDHCPLease: () => null,
+    reconnectUsb: () => null,
     sendWOLMagicPacket: () => null,
     testMqttConnection: () => ({ success: true }),
     deregisterDevice: () => merge("getCloudState", { connected: false, online: false }),

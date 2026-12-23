@@ -106,6 +106,24 @@ func writeJSONRPCEvent(event string, params any, session *Session) {
 	}
 }
 
+// rpcErrorBody keeps the code of an error that has one, so the web UI can
+// tell a named refusal from a failure it can only print.
+func rpcErrorBody(err error) map[string]any {
+	var apiErr *apiError
+	if errors.As(err, &apiErr) {
+		body := map[string]any{"code": apiErr.Code, "message": apiErr.Message}
+		if apiErr.Data != "" {
+			body["data"] = apiErr.Data
+		}
+		return body
+	}
+	return map[string]any{
+		"code":    -32603,
+		"message": "Internal error",
+		"data":    err.Error(),
+	}
+}
+
 func onRPCMessage(message webrtc.DataChannelMessage, session *Session) {
 	var request JSONRPCRequest
 	err := json.Unmarshal(message.Data, &request)
@@ -178,12 +196,8 @@ func onRPCMessage(message webrtc.DataChannelMessage, session *Session) {
 		scopedLogger.Error().Err(err).Msg("Error calling RPC handler")
 		errorResponse := JSONRPCResponse{
 			JSONRPC: "2.0",
-			Error: map[string]any{
-				"code":    -32603,
-				"message": "Internal error",
-				"data":    err.Error(),
-			},
-			ID: request.ID,
+			Error:   rpcErrorBody(err),
+			ID:      request.ID,
 		}
 		writeJSONRPCResponse(errorResponse, session)
 		return
@@ -774,6 +788,14 @@ func asError(value reflect.Value) (bool, error) {
 
 func rpcGetUsbEmulationState() (bool, error) {
 	return gadget.IsUDCBound()
+}
+
+// rpcGetUsbEmulationSetting reports what was asked for. The controller can be
+// unbound while USB emulation is still turned on.
+func rpcGetUsbEmulationSetting() bool {
+	usbStateLock.Lock()
+	defer usbStateLock.Unlock()
+	return usbEmulationDesired
 }
 
 func rpcSetUsbEmulationState(enabled bool) error {
@@ -1708,7 +1730,9 @@ var rpcHandlers = map[string]RPCHandler{
 	"setTLSState":                {Func: rpcSetTLSState, Params: []string{"state"}},
 	"retryTailscaleCertificate":  {Func: rpcRetryTailscaleCertificate},
 	"getUsbEmulationState":       {Func: rpcGetUsbEmulationState, Role: APIRoleView},
+	"getUsbEmulationSetting":     {Func: rpcGetUsbEmulationSetting, Role: APIRoleView},
 	"setUsbEmulationState":       {Func: rpcSetUsbEmulationState, Params: []string{"enabled"}},
+	"reconnectUsb":               {Func: rpcReconnectUsb, Role: APIRoleControl},
 	"getUsbConfig":               {Func: rpcGetUsbConfig},
 	"setUsbConfig":               {Func: rpcSetUsbConfig, Params: []string{"usbConfig"}},
 	"getVirtualMediaState":       {Func: rpcGetVirtualMediaState, Role: APIRoleView},

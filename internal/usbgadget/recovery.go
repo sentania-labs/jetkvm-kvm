@@ -2,7 +2,9 @@ package usbgadget
 
 import (
 	"errors"
+	"io/fs"
 	"os"
+	"sync"
 	"time"
 )
 
@@ -99,8 +101,59 @@ func (u *UsbGadget) TakeHidWriteRecoveryAttempt() error {
 }
 
 func (u *UsbGadget) virtualMediumMounted() bool {
-	image, err := u.GetMassStorageImage()
-	return err == nil && image != ""
+	return mediumMounted(u.GetMassStorageImage())
+}
+
+// mediumMounted treats an image that cannot be read as mounted: a reconnect
+// takes the drive away from a host that may be using it. Without the LUN
+// there is nothing to take away.
+func mediumMounted(image string, err error) bool {
+	if err != nil {
+		return !errors.Is(err, fs.ErrNotExist)
+	}
+	return image != ""
+}
+
+// Recovery may rebind the controller USBRebindBudget times per
+// USBRebindBudgetWindow. Each rebind leaks kernel memory until the device
+// restarts, so the bound holds for every recovery path together.
+const (
+	USBRebindBudget       = 6
+	USBRebindBudgetWindow = time.Hour
+)
+
+// RebindBudget counts the controller rebinds of the last USBRebindBudgetWindow.
+type RebindBudget struct {
+	mu    sync.Mutex
+	times []time.Time
+}
+
+// Allow reports whether one more rebind fits.
+func (b *RebindBudget) Allow(now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.expire(now)
+	return len(b.times) < USBRebindBudget
+}
+
+// Record counts rebinds that happened, however many one call made.
+func (b *RebindBudget) Record(now time.Time, rebinds int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.expire(now)
+	for range rebinds {
+		b.times = append(b.times, now)
+	}
+}
+
+func (b *RebindBudget) expire(now time.Time) {
+	kept := b.times[:0]
+	for _, t := range b.times {
+		if now.Sub(t) < USBRebindBudgetWindow {
+			kept = append(kept, t)
+		}
+	}
+	b.times = kept
 }
 
 func (u *UsbGadget) mouseReportsTimeOut() bool {

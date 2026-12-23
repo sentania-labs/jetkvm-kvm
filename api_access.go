@@ -102,6 +102,9 @@ const (
 	apiErrForbidden    = -32002
 	apiErrDisabled     = -32004
 	apiErrHumanInput   = -32005
+	// apiErrUSBReconnect: reconnectUsb was refused or failed. The data field
+	// names the reason.
+	apiErrUSBReconnect = -32006
 )
 
 type apiError struct {
