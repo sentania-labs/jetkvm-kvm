@@ -235,7 +235,7 @@ jobs:
           [ -f bin/jetkvm_app ] && [ -s bin/jetkvm_app ] || { echo "::error::jetkvm_app missing or empty"; exit 1; }
           file bin/jetkvm_app | grep -q 'ELF 32-bit LSB.*ARM' || { echo "::error::jetkvm_app is not a 32-bit ARM ELF"; exit 1; }
           grep -aqF -- "$VERSION" bin/jetkvm_app || { echo "::error::jetkvm_app does not contain $VERSION"; exit 1; }
-          tar -tzf "out/jetkvm-cloud-ui-$VERSION.tar.gz" | grep -qx 'index.html' || { echo "::error::UI tarball has no index.html"; exit 1; }
+          tar -tzf "out/jetkvm-cloud-ui-$VERSION.tar.gz" index.html >/dev/null 2>&1 || { echo "::error::UI tarball has no index.html"; exit 1; }
           cp bin/jetkvm_app out/jetkvm_app
           cp "$RUNNER_TEMP/release-notes.md" out/release-notes.md
           cd out
