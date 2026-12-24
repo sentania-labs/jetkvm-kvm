@@ -373,10 +373,9 @@ func (h *consoleTest) expectPicture() {
 	}
 }
 
-func (h *consoleTest) expectMessage(title, text string) {
+func (h *consoleTest) expectMessage(title string) {
 	h.t.Helper()
 	h.expectLabel("console_message_title", title)
-	h.expectLabel("console_message_text", text)
 	h.expectLabel("console_resolution", "")
 	h.expectLabel("console_age", "")
 	h.native.mu.Lock()
@@ -686,7 +685,7 @@ func TestConsolePageSaysNoSignal(t *testing.T) {
 
 	h.swipeRight()
 	h.expectScreen(consoleScreen)
-	h.expectMessage("No signal", "The computer is sending no picture")
+	h.expectMessage("No signal")
 	// The video was started for the try and is released.
 	h.expectCounts(0, 1, 1)
 
@@ -695,7 +694,7 @@ func TestConsolePageSaysNoSignal(t *testing.T) {
 	h.advance(10 * time.Second)
 	h.swipeRight()
 	h.expectCounts(0, 1, 1)
-	h.expectMessage("No signal", "The computer is sending no picture")
+	h.expectMessage("No signal")
 
 	// The picture is back.
 	h.native.signal = true
@@ -719,7 +718,7 @@ func TestConsolePageIsNotAvailableWhileOSServicesOwnsTheVideo(t *testing.T) {
 	osServices.video.owned.Store(true)
 	h.swipeRight()
 	h.expectScreen(consoleScreen)
-	h.expectMessage("Not available", "OS Services is using the video")
+	h.expectMessage("Not available")
 	// It asks the capture for nothing meanwhile.
 	h.expectCounts(1, 0, 0)
 	if len(h.native.asks) != 1 {
@@ -832,7 +831,7 @@ func TestConsolePageForgetsItsStillWhenTheNativeProcessRestarts(t *testing.T) {
 	h.advance(time.Second)
 	h.swipeRight()
 	h.expectCounts(1, 2, 2)
-	h.expectMessage("No signal", "The computer is sending no picture")
+	h.expectMessage("No signal")
 }
 
 func TestConsolePageSetting(t *testing.T) {
@@ -1153,9 +1152,9 @@ func TestConsolePageFollowsTheOwnerOfTheVideoWhileItIsUp(t *testing.T) {
 
 	// OS Services takes the video while the picture is up.
 	h.ownVideo(true)
-	h.expectMessage("Not available", "OS Services is using the video")
+	h.expectMessage("Not available")
 	h.advance(time.Minute)
-	h.expectMessage("Not available", "OS Services is using the video")
+	h.expectMessage("Not available")
 	h.expectCounts(1, 0, 0)
 
 	// It gives the video back: the last still is up with its age, and a
@@ -1176,7 +1175,7 @@ func TestConsolePageThatCameUpWithoutTheVideoGetsItsStillLater(t *testing.T) {
 	h.native.running = true
 	h.ownVideo(true)
 	h.swipeRight()
-	h.expectMessage("Not available", "OS Services is using the video")
+	h.expectMessage("Not available")
 
 	h.ownVideo(false)
 	h.advance(hardwareCaptureRestartDelay)
@@ -1189,7 +1188,7 @@ func TestConsolePageThatCameUpWithoutTheVideoGetsItsStillLater(t *testing.T) {
 	h.ownVideo(true)
 	h.advance(time.Minute)
 	h.expectCounts(1, 0, 0)
-	h.expectMessage("Not available", "OS Services is using the video")
+	h.expectMessage("Not available")
 }
 
 func TestConsolePageADeniedVideoStartUsesNoWakeInterval(t *testing.T) {

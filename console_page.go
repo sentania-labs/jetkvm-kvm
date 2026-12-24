@@ -643,18 +643,17 @@ func (c *consolePageState) ageTextLocked(now time.Time) string {
 
 func (c *consolePageState) renderLocked(now time.Time) {
 	n := nativeInstance
-	message := func(title, text string) {
+	message := func(title string) {
 		n.UpdateLabelIfChanged("console_message_title", title)
-		n.UpdateLabelIfChanged("console_message_text", text)
 		_, _ = n.UIObjHide("console_image")
 		_, _ = n.UIObjShow("console_message")
 		n.UpdateLabelIfChanged("console_resolution", "")
 	}
 	switch c.view {
 	case consoleViewNoSignal:
-		message("No signal", "The computer is sending no picture")
+		message("No signal")
 	case consoleViewUnavailable:
-		message("Not available", "OS Services is using the video")
+		message("Not available")
 	case consoleViewStill:
 		_, _ = n.UIObjHide("console_message")
 		_, _ = n.UIObjShow("console_image")

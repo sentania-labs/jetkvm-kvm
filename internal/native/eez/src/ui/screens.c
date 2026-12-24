@@ -2728,7 +2728,7 @@ void create_screen_console_screen() {
                     lv_obj_set_size(obj, LV_PCT(100), LV_SIZE_CONTENT);
                     add_style_label_font16(obj);
                     lv_obj_set_style_text_color(obj, lv_color_hex(0xff94a3b8), LV_PART_MAIN | LV_STATE_DEFAULT);
-                    lv_label_set_text(obj, "The computer is sending no picture");
+                    lv_label_set_text(obj, "");
                 }
             }
         }

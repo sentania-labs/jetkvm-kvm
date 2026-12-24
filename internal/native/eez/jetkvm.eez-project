@@ -10045,7 +10045,7 @@
                     }
                   },
                   "groupIndex": 0,
-                  "text": "The computer is sending no picture",
+                  "text": "",
                   "textType": "literal",
                   "longMode": "WRAP",
                   "recolor": false
