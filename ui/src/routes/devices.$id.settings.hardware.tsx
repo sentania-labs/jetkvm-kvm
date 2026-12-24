@@ -1,7 +1,12 @@
 import { useEffect, useState } from "react";
 
 import notifications from "@/notifications";
-import { CONSOLE_PAGE_MODES, ConsolePageMode, consolePageMode } from "@/utils/consolePage";
+import {
+  CONSOLE_PAGE_MODES,
+  ConsolePageMode,
+  consolePageMode,
+  writeConsolePage,
+} from "@/utils/consolePage";
 import {
   DisplayScheduleTimezone,
   DisplayWindowSetting,
@@ -34,17 +39,19 @@ export default function SettingsHardwareRoute() {
   const [consolePage, setConsolePage] = useState<ConsolePageMode | null>(null);
 
   const handleConsolePageChange = (mode: ConsolePageMode) => {
-    const previous = consolePage;
-    setConsolePage(mode);
-    send("setConsolePage", { params: { mode } }, (resp: JsonRpcResponse) => {
-      if ("error" in resp) {
-        setConsolePage(previous);
-        notifications.error(
-          m.hardware_console_page_error({ error: resp.error.data || m.unknown_error() }),
-        );
-        return;
-      }
-      notifications.success(m.hardware_console_page_success());
+    void writeConsolePage(mode, {
+      send: next =>
+        new Promise(resolve => {
+          void send("setConsolePage", { params: { mode: next } }, (resp: JsonRpcResponse) =>
+            resolve("error" in resp ? resp.error.data || m.unknown_error() : null),
+          ).then(sent => {
+            // Not sent: the connection to the device is closed.
+            if (!sent) resolve(m.unknown_error());
+          });
+        }),
+      show: setConsolePage,
+      succeeded: () => notifications.success(m.hardware_console_page_success()),
+      failed: error => notifications.error(m.hardware_console_page_error({ error })),
     });
   };
 
