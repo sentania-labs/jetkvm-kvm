@@ -63,6 +63,8 @@ export function createLabDevice(scenario: string) {
   let loginTimer = 0;
   let tlsTimer = 0;
   let netbirdTimer = 0;
+  let dcFirmwareTimer = 0;
+  let dcFirmwareBytes = 0;
   let tokenCount = 0;
 
   const isDown = () => Date.now() < downUntil;
@@ -132,6 +134,46 @@ export function createLabDevice(scenario: string) {
     setVideoSleepMode: ({ duration }) => merge("getVideoSleepMode", { duration }),
     setDCPowerState: ({ enabled }) => merge("getDCPowerState", { isOn: enabled }),
     setDCRestoreState: ({ state: restoreState }) => merge("getDCPowerState", { restoreState }),
+    uploadDCFirmwareChunk: ({ offset, data }) => {
+      dcFirmwareBytes = Number(offset) + atob(String(data)).length;
+      return dcFirmwareBytes;
+    },
+    startDCFirmwareUpdate: () => {
+      const { version } = values.getDCFirmwareState as Params;
+      const update = {
+        phase: "checking",
+        bytesSent: 0,
+        bytesTotal: dcFirmwareBytes,
+        oldVersion: version,
+        newVersion: undefined as string | undefined,
+      };
+      const steps = ["checking", ...Array(10).fill("sending"), "verifying", "applying", "applying"];
+      let tick = 0;
+      merge("getDCFirmwareState", { update: { ...update } });
+      window.clearInterval(dcFirmwareTimer);
+      dcFirmwareTimer = window.setInterval(() => {
+        tick++;
+        update.phase = steps[tick] ?? "done";
+        update.bytesSent = Math.round((Math.min(tick, 10) / 10) * update.bytesTotal);
+        if (update.phase === "done") {
+          window.clearInterval(dcFirmwareTimer);
+          update.newVersion = "0.4.0";
+          merge("getDCFirmwareState", { version: "0.4.0" });
+        }
+        merge("getDCFirmwareState", { update: { ...update } });
+      }, 500);
+    },
+    cancelDCFirmwareUpdate: () => {
+      window.clearInterval(dcFirmwareTimer);
+      const { update } = values.getDCFirmwareState as { update: Params };
+      merge("getDCFirmwareState", {
+        update: {
+          ...update,
+          phase: "failed",
+          error: "the update was cancelled; the extension keeps its current firmware",
+        },
+      });
+    },
     setWakeOnLanDevices: ({ params }) => {
       values.getWakeOnLanDevices = (params as Params).devices;
     },
@@ -408,6 +450,7 @@ export function createLabDevice(scenario: string) {
     window.clearTimeout(loginTimer);
     window.clearTimeout(tlsTimer);
     window.clearTimeout(netbirdTimer);
+    window.clearInterval(dcFirmwareTimer);
     for (const send of rpcChannels) {
       for (const [method, params] of connectEvents()) {
         send(JSON.stringify({ jsonrpc: "2.0", method, params }));

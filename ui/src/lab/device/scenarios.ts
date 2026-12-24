@@ -30,6 +30,14 @@ const extension = (state: DeviceState, id: string, getter?: string, patch = {}) 
   if (getter) merge(state, getter, patch);
 };
 
+const dcFirmwareUpdate = (state: DeviceState, update: object, version = "0.3.0") => {
+  extension(state, "dc-power", "getDCPowerState", { isOn: true, voltage: 12.1, current: 1.6 });
+  merge(state, "getDCFirmwareState", {
+    version,
+    update: { bytesSent: 0, bytesTotal: 262144, oldVersion: "0.3.0", ...update },
+  });
+};
+
 const wireguardKeys = [
   "7wC+wmmuhMq84y/W3caos4LeN4Fa0KxjxMerW5o4wGU=",
   "CjK/fQF8mnH7CUC/7YHHwDfAIp/ph5f6hITOYYGhfvg=",
@@ -381,6 +389,24 @@ export const scenarios: Record<string, (state: DeviceState) => void> = {
       restoreState: 2,
     }),
   "dc-no-restore": state => extension(state, "dc-power", "getDCPowerState", { restoreState: -1 }),
+  "dc-firmware-stock": state =>
+    extension(state, "dc-power", "getDCFirmwareState", {
+      version: "0.2.0",
+      support: "unsupported",
+    }),
+  "dc-firmware-unknown": state =>
+    extension(state, "dc-power", "getDCFirmwareState", { version: "", support: "unsupported" }),
+  "dc-firmware-sending": state => dcFirmwareUpdate(state, { phase: "sending", bytesSent: 96000 }),
+  "dc-firmware-applying": state =>
+    dcFirmwareUpdate(state, { phase: "applying", bytesSent: 262144 }),
+  "dc-firmware-done": state =>
+    dcFirmwareUpdate(state, { phase: "done", bytesSent: 262144, newVersion: "0.4.0" }, "0.4.0"),
+  "dc-firmware-failed": state =>
+    dcFirmwareUpdate(state, {
+      phase: "failed",
+      bytesSent: 96000,
+      error: "the extension stopped answering at byte 96000 of 262144, after 4 attempts",
+    }),
   "serial-console": state => extension(state, "serial-console"),
   "serial-buttons": state =>
     extension(state, "serial-console", "getSerialSettings", {

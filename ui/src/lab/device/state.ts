@@ -128,6 +128,12 @@ export function createDeviceState() {
         url: "https://api.jetkvm.com",
         appUrl: "https://app.jetkvm.com",
       },
+      getDCFirmwareState: {
+        version: "0.3.0",
+        support: "supported",
+        maxSize: 409600,
+        update: null,
+      },
       getDCPowerState: {
         isOn: false,
         voltage: 0,

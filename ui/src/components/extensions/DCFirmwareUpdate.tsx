@@ -1,0 +1,241 @@
+import { useEffect, useRef, useState } from "react";
+
+import { JsonRpcResponse, useJsonRpc } from "@/hooks/useJsonRpc";
+import {
+  canCancelUpdate,
+  DCFirmwareState,
+  firmwareFileProblem,
+  firmwarePieces,
+  isUpdateRunning,
+  updatePercent,
+} from "@/utils/dcFirmware";
+import { Button } from "@components/Button";
+import { ConfirmDialog } from "@components/ConfirmDialog";
+import { InlineError } from "@components/InlineError";
+import { SettingsItem } from "@components/SettingsItem";
+import { SettingsSection } from "@components/SettingsSection";
+import { m } from "@localizations/messages.js";
+
+const kilobytes = (bytes: number) => Math.round(bytes / 1024);
+
+export function DCFirmwareUpdate({
+  firmware,
+  refresh,
+}: {
+  firmware: DCFirmwareState;
+  refresh: () => void;
+}) {
+  const { send } = useJsonRpc();
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [file, setFile] = useState<File | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const { update } = firmware;
+  const running = isUpdateRunning(update);
+  const busy = uploading || running;
+
+  useEffect(() => {
+    if (!running) {
+      setCancelling(false);
+      return;
+    }
+    const interval = setInterval(refresh, 400);
+    return () => clearInterval(interval);
+  }, [running, refresh]);
+
+  const call = (method: string, params: Record<string, unknown>) =>
+    new Promise<void>((resolve, reject) => {
+      send(method, params, (resp: JsonRpcResponse) => {
+        if ("error" in resp) {
+          reject(new Error(resp.error.data || resp.error.message || m.unknown_error()));
+          return;
+        }
+        resolve();
+      });
+    });
+
+  const start = async () => {
+    setConfirming(false);
+    if (!file) return;
+    setError(null);
+    setUploading(true);
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const problem = firmwareFileProblem(bytes, firmware.maxSize);
+      if (problem) {
+        setError(
+          problem === "too-large"
+            ? m.dc_firmware_file_too_large()
+            : m.dc_firmware_not_a_firmware_file(),
+        );
+        return;
+      }
+      for (const piece of firmwarePieces(bytes)) {
+        await call("uploadDCFirmwareChunk", piece);
+      }
+      await call("startDCFirmwareUpdate", {});
+      setFile(null);
+      refresh();
+    } catch (cause) {
+      setError(m.dc_firmware_start_error({ error: (cause as Error).message }));
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const cancel = () => {
+    setCancelling(true);
+    call("cancelDCFirmwareUpdate", {})
+      .then(refresh)
+      .catch((cause: Error) => {
+        setCancelling(false);
+        // An update that ended in the meantime has nothing left to cancel.
+        refresh();
+        setError(m.dc_firmware_cancel_error({ error: cause.message }));
+      });
+  };
+
+  const phaseText = () => {
+    if (uploading || !update) return m.dc_firmware_phase_uploading();
+    switch (update.phase) {
+      case "checking":
+        return m.dc_firmware_phase_checking();
+      case "sending":
+        return m.dc_firmware_phase_sending({
+          sent: kilobytes(update.bytesSent),
+          total: kilobytes(update.bytesTotal),
+        });
+      case "verifying":
+        return m.dc_firmware_phase_verifying();
+      default:
+        return m.dc_firmware_phase_applying();
+    }
+  };
+  const percent = uploading || !update ? 0 : updatePercent(update);
+  const version = (value: string | undefined) => value || m.dc_firmware_version_unknown();
+
+  return (
+    <SettingsSection title={m.dc_firmware_title()}>
+      <SettingsItem size="SM" title={m.dc_firmware_version()}>
+        <span
+          data-testid="dc-firmware-version"
+          className="text-[13px] leading-5 font-medium text-ink tabular-nums"
+        >
+          {version(firmware.version)}
+        </span>
+      </SettingsItem>
+
+      {firmware.support === "unsupported" && !busy && (
+        <p data-testid="dc-firmware-needs-usb" className="text-[12.5px] leading-5 text-ink-subtle">
+          {m.dc_firmware_needs_usb_update()}
+        </p>
+      )}
+
+      {firmware.support === "supported" && !busy && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <input
+            ref={fileInput}
+            type="file"
+            accept=".upd"
+            className="hidden"
+            data-testid="dc-firmware-file"
+            onChange={event => {
+              const chosen = event.target.files?.[0] ?? null;
+              event.target.value = "";
+              setFile(chosen);
+              setError(null);
+            }}
+          />
+          <div className="flex min-w-0 items-center gap-2">
+            <Button
+              size="SM"
+              theme="light"
+              text={m.dc_firmware_choose_file()}
+              onClick={() => fileInput.current?.click()}
+            />
+            <span className="min-w-0 truncate text-[12.5px] leading-5 text-ink-subtle">
+              {file ? file.name : m.dc_firmware_no_file()}
+            </span>
+          </div>
+          <Button
+            size="SM"
+            theme="primary"
+            text={m.dc_firmware_update_button()}
+            disabled={!file}
+            data-testid="dc-firmware-update"
+            onClick={() => setConfirming(true)}
+          />
+        </div>
+      )}
+
+      {busy && (
+        <div className="space-y-2" data-testid="dc-firmware-progress">
+          <div className="flex items-center justify-between gap-x-3">
+            <p className="min-w-0 text-[13px] leading-5 text-ink">{phaseText()}</p>
+            {!uploading && canCancelUpdate(update) && (
+              <div className="shrink-0">
+                <Button
+                  size="XS"
+                  theme="light"
+                  text={m.cancel()}
+                  disabled={cancelling}
+                  onClick={cancel}
+                />
+              </div>
+            )}
+          </div>
+          <div
+            role="progressbar"
+            aria-label={m.dc_firmware_progress_label()}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={percent}
+            className="h-1 overflow-hidden rounded-full bg-line-strong"
+          >
+            <div
+              className="h-full rounded-full bg-accent transition-[width] duration-500 ease-linear motion-reduce:transition-none"
+              style={{ width: `${percent}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {!busy && update?.phase === "done" && (
+        <p
+          role="status"
+          data-testid="dc-firmware-result"
+          className="text-[13px] leading-5 text-ink"
+        >
+          {m.dc_firmware_done({
+            oldVersion: version(update.oldVersion),
+            newVersion: version(update.newVersion),
+          })}
+        </p>
+      )}
+      {!busy && update?.phase === "failed" && (
+        <div data-testid="dc-firmware-result">
+          <InlineError text={m.dc_firmware_failed({ error: update.error ?? m.unknown_error() })} />
+        </div>
+      )}
+      {error && <InlineError text={error} />}
+
+      <ConfirmDialog
+        open={confirming}
+        onClose={() => setConfirming(false)}
+        variant="warning"
+        title={m.dc_firmware_confirm_title()}
+        description={
+          <>
+            <p>{m.dc_firmware_confirm_power_stays()}</p>
+            <p>{m.dc_firmware_confirm_try_first()}</p>
+          </>
+        }
+        confirmText={m.dc_firmware_update_button()}
+        onConfirm={start}
+      />
+    </SettingsSection>
+  );
+}
