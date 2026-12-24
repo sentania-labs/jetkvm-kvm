@@ -3,6 +3,8 @@ package native
 import (
 	"slices"
 	"time"
+
+	"github.com/rs/zerolog"
 )
 
 func (n *Native) setUIVars() {
@@ -12,7 +14,31 @@ func (n *Native) setUIVars() {
 
 func (n *Native) initUI() {
 	uiInit(n.displayRotation)
+	logUIMemory(diagnosticsLogger, uiMemory)
 	n.setUIVars()
+}
+
+// uiMemoryLow: the display library halts in a silent loop when its memory
+// pool is empty, and drawing takes a few KiB more for a moment. Less than
+// this free after the screens are built is a warning.
+const uiMemoryLow = 16 * 1024
+
+// logUIMemory says how much of the memory pool of the display library is
+// free after the screens are built. The size of the pool is
+// CONFIG_LV_MEM_SIZE_KILOBYTES in lvgl_defconfig.
+func logUIMemory(logger *zerolog.Logger, memory func() (free uint32, total uint32)) {
+	free, total := memory()
+	if total == 0 {
+		// Not the device.
+		return
+	}
+	event := logger.Info()
+	message := "lvgl memory after the screens"
+	if free < uiMemoryLow {
+		event = logger.Warn()
+		message = "lvgl memory after the screens is low, raise CONFIG_LV_MEM_SIZE_KILOBYTES"
+	}
+	event.Uint32("free", free).Uint32("total", total).Msg(message)
 }
 
 func (n *Native) tickUI() {

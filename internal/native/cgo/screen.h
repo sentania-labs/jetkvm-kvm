@@ -17,6 +17,7 @@ uint32_t lvgl_tick(void);
  * @return true if the picture holds the still; false if a later still has replaced it
  */
 bool lvgl_console_still_show(uint32_t id);
+void lvgl_memory(uint32_t *free_bytes, uint32_t *total_bytes);
 
 void lvgl_set_rotation(lv_display_t *disp, u_int16_t rotation);
 

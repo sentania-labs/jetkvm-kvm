@@ -19,6 +19,10 @@ func crash() {
 
 func uiInit(rotation uint16) {}
 
+func uiMemory() (free uint32, total uint32) {
+	return 0, 0
+}
+
 func uiTick() uint32 {
 	return 33
 }

@@ -104,6 +104,8 @@ int jetkvm_video_console_still(int timeout_ms, uint32_t *id, uint32_t *source_wi
 // Puts the still with this number into the picture of the console page.
 // Returns 0, or -1 when a later still has replaced it.
 int jetkvm_ui_console_still_show(uint32_t id);
+// How much of the memory pool of the display library is free, in bytes.
+void jetkvm_ui_memory(uint32_t *free_bytes, uint32_t *total_bytes);
 
 #define JETKVM_VIDEO_JPEG_MAX_BYTES (1920 * 1080)
 

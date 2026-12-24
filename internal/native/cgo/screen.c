@@ -94,19 +94,13 @@ static void evdev_discovery_cb(lv_indev_t *indev, lv_evdev_type_t type, void *us
 
 // Every screen is built at the start and stays, in a pool of a fixed size
 // (CONFIG_LV_MEM_SIZE_KILOBYTES in lvgl_defconfig). Drawing takes more from it
-// for a moment. When the pool is empty LVGL halts in a silent loop, so say
-// here how much is left.
-#define LVGL_POOL_LOW_BYTES (16 * 1024)
-
-static void log_lvgl_pool(void) {
+// for a moment. When the pool is empty LVGL halts in a silent loop, so the
+// native process says at its start how much is left.
+void lvgl_memory(uint32_t *free_bytes, uint32_t *total_bytes) {
     lv_mem_monitor_t mon;
     lv_mem_monitor(&mon);
-    log_info("lvgl memory after the screens: %u of %u bytes free",
-             (unsigned)mon.free_size, (unsigned)mon.total_size);
-    if (mon.free_size < LVGL_POOL_LOW_BYTES) {
-        log_warn("lvgl memory is low: %u bytes free, raise CONFIG_LV_MEM_SIZE_KILOBYTES",
-                 (unsigned)mon.free_size);
-    }
+    *free_bytes = (uint32_t)mon.free_size;
+    *total_bytes = (uint32_t)mon.total_size;
 }
 
 void lvgl_init(u_int16_t rotation) {
@@ -134,7 +128,6 @@ void lvgl_init(u_int16_t rotation) {
 
     ui_init();
     apply_console_page_padding();
-    log_lvgl_pool();
 
     ui_set_rpc_handler((jetkvm_rpc_handler_t *)jetkvm_call_rpc_handler);
 

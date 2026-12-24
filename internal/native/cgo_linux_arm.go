@@ -150,6 +150,16 @@ func uiInit(rotation uint16) {
 	C.jetkvm_ui_init(cRotation)
 }
 
+// uiMemory is how much of the memory pool of the display library is free.
+func uiMemory() (free uint32, total uint32) {
+	cgoLock.Lock()
+	defer cgoLock.Unlock()
+
+	var freeC, totalC C.uint32_t
+	C.jetkvm_ui_memory(&freeC, &totalC)
+	return uint32(freeC), uint32(totalC)
+}
+
 func uiTick() uint32 {
 	cgoLock.Lock()
 	defer cgoLock.Unlock()
