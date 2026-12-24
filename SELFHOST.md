@@ -29,11 +29,11 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are ten. `0002` needs `0001`, `0003` needs PR 1944 from
+Today there are eleven. `0002` needs `0001`, `0003` needs PR 1944 from
 `overlay-prs.txt`, `0004` needs `0003`, `0005` needs `0003` and `0004`,
 `0006` needs `0002`, `0003` and `0004`, `0007` needs `0006`, `0009` needs
-`0008`, and `0010` needs `0008` and `0009`; apart from that each is droppable
-on its own.
+`0008`, `0010` needs `0008` and `0009`, and `0011` needs `0003`, `0004` and
+`0005`; apart from that each is droppable on its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -244,6 +244,27 @@ test and the UI builds only. How long a reconnect takes on a device (about 14
 seconds at most by the code) and whether a computer always passes through
 another state slowly enough to be seen after a pull-up cycle are not known;
 if it does not, the reconnect makes one rebind it did not need.
+
+`0011` tells the cloud when the device gives up an enrollment that waits for
+approval, so nobody can approve a device that has stopped polling. The device
+posts its ID and the enrollment secret to `POST /devices/enrollments/cancel`
+when it retires a pending enrollment: on `cancelCloudEnrollment`, a change of
+the cloud URL, an adoption through the browser, deregistration, factory reset,
+a configuration reset (from the touchscreen or with an update) and any
+reboot. The configuration reset and the reboot did not retire a pending
+enrollment before; now they do, the reset under the lock the registration
+writers hold, the reboot because the secret is only in memory. The request
+goes to the cloud the enrollment was made with, once, with a 5 second
+deadline, after the enrollment is already gone on the device: nothing waits
+for it or fails because of it, and a reboot may cut it short. Nothing is sent
+for an enrollment that was approved, rejected, expired or failed. The secret
+is not logged; the outcome is one info line (`cloud` scope): `cloud
+enrollment withdrawn`, or `cloud enrollment was not withdrawn` with the
+status code. It needs a cloud with the cancel route to have an effect. A
+cloud without it answers 404, which is logged like any other refusal and
+changes nothing: the enrollment then stays pending there until it expires, as
+before the patch. It is covered by Go tests only. It needs `0003`, `0004` and
+`0005`.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the

@@ -1,0 +1,774 @@
+From d962e7513a0c6edd8cc688895a5471348b739bda Mon Sep 17 00:00:00 2001
+From: overlay-build <overlay-build@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:20:42 -0600
+Subject: [PATCH] feat(cloud): tell the cloud when the device gives up a
+ pending enrollment
+
+A pending enrollment that the device retired stayed pending in the cloud until it expired, so a user could still approve a device that had stopped polling. The device now posts its id and the enrollment secret to /devices/enrollments/cancel when it retires a pending enrollment: on cancelCloudEnrollment, a change of the cloud URL, browser adoption, deregistration, factory reset, a configuration reset (from the touchscreen or with an update) and any reboot.
+
+A configuration reset and a reboot did not retire a pending enrollment before. The reset now does it under the lock the registration writers hold, like the factory reset, so the enrollment cannot store a credential into the new config. The reboot does it because the enrollment secret is only in memory and is lost with it.
+
+The request goes to the cloud the enrollment was made with, not to a newly set one. It uses the enrollment HTTP client, so it follows no redirect and reads no answer body. It is sent once, with a 5 second deadline, on its own goroutine after the enrollment is already retired on the device: the caller does not wait for it, cannot fail because of it, and no enrollment or config lock is held while it runs. A reboot does not wait for it either, so it may cut the request short.
+
+Nothing is sent for an enrollment that was approved, rejected, expired or failed, for one that expires before the request is made, or for a start that was cancelled before the cloud returned a code. The secret is not logged. The outcome is one info line with at most the status code: the transport error is left out because after a redirect it holds the address the cloud sent. A cloud without this request answers 404, which is logged like any other refusal.
+---
+ cloud_enrollment.go               |  57 +++-
+ cloud_enrollment_test.go          |  51 +++-
+ cloud_enrollment_withdraw_test.go | 470 ++++++++++++++++++++++++++++++
+ hw.go                             |  11 +-
+ jsonrpc.go                        |  12 +-
+ 5 files changed, 581 insertions(+), 20 deletions(-)
+ create mode 100644 cloud_enrollment_withdraw_test.go
+
+diff --git a/cloud_enrollment.go b/cloud_enrollment.go
+index 0a4915f8..afff4a7f 100644
+--- a/cloud_enrollment.go
++++ b/cloud_enrollment.go
+@@ -30,6 +30,10 @@ const (
+ // cloudEnrollmentUserCode is the shape of a user code: 8 characters without vowels or look-alikes, with a dash.
+ var cloudEnrollmentUserCode = regexp.MustCompile(`^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$`)
+ 
++// cloudEnrollmentWithdrawTimeout is the longest the device waits for the cloud to take a
++// withdrawal. Tests make it shorter.
++var cloudEnrollmentWithdrawTimeout = 5 * time.Second
++
+ // cloudEnrollmentIntervalUnit is the unit of the poll interval the cloud sends. Tests make it shorter.
+ var cloudEnrollmentIntervalUnit = time.Second
+ 
+@@ -78,12 +82,15 @@ type cloudEnrollmentManager struct {
+ 	// started is what the running enrollment answered at start.
+ 	started CloudEnrollmentStart
+ 	wg      sync.WaitGroup
++	// withdrawals counts the requests that tell the cloud about a cancelled enrollment.
++	withdrawals sync.WaitGroup
+ }
+ 
+ var cloudEnrollment cloudEnrollmentManager
+ 
+-// cloudEnrollmentPost sends one JSON request to the cloud and decodes a 200 answer into out.
+-// It returns the status code. The body of an error answer is not read.
++// cloudEnrollmentPost sends one JSON request to the cloud and decodes a 2xx answer into out.
++// It returns the status code. The body of an error answer is not read, and with a nil out no
++// body is read at all.
+ func cloudEnrollmentPost(ctx context.Context, cloudURL string, path string, body any, out any) (int, error) {
+ 	payload, err := json.Marshal(body)
+ 	if err != nil {
+@@ -109,7 +116,7 @@ func cloudEnrollmentPost(ctx context.Context, cloudURL string, path string, body
+ 	}
+ 	defer resp.Body.Close()
+ 
+-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
++	if out == nil || resp.StatusCode < 200 || resp.StatusCode > 299 {
+ 		return resp.StatusCode, nil
+ 	}
+ 	// The text of a bad answer is not reported: it could hold anything.
+@@ -268,18 +275,56 @@ func (m *cloudEnrollmentManager) getState() CloudEnrollmentState {
+ 	return m.snapshot()
+ }
+ 
+-// cancel stops the poll and goes back to idle. It does not wait for the poll to end.
++// cancel stops the poll and goes back to idle. It does not wait for the poll to end. When the
++// enrollment was waiting for approval it also tells the cloud, without waiting for that either.
+ func (m *cloudEnrollmentManager) cancel() {
+ 	m.mu.Lock()
+ 	defer m.mu.Unlock()
+ 
+-	if m.current != nil {
+-		m.current.cancel()
++	if session := m.current; session != nil {
++		session.cancel()
+ 		m.current = nil
++		// Only an enrollment that has a code and has not ended is known to the cloud as pending.
++		if m.state.Status == CloudEnrollmentPending && time.Now().Before(session.expiresAt) {
++			m.withdrawals.Add(1)
++			go func() {
++				defer m.withdrawals.Done()
++				withdrawCloudEnrollment(session.cloudURL, session.secret, session.expiresAt)
++			}()
++		}
+ 	}
+ 	m.setState(CloudEnrollmentState{Status: CloudEnrollmentIdle})
+ }
+ 
++// withdrawCloudEnrollment tells the cloud that the device has given up a pending enrollment, so
++// nobody can approve a device that no longer polls. It asks once, at the cloud the enrollment
++// was made with. The enrollment is gone on the device whatever the cloud answers, so a failure
++// is only logged, without the cloud's text. An enrollment that has expired by now is gone at
++// the cloud too, so nothing is sent for it.
++func withdrawCloudEnrollment(cloudURL string, secret string, expiresAt time.Time) {
++	if !time.Now().Before(expiresAt) {
++		return
++	}
++
++	ctx, cancel := context.WithTimeout(context.Background(), cloudEnrollmentWithdrawTimeout)
++	defer cancel()
++
++	status, err := cloudEnrollmentPost(ctx, cloudURL, "/devices/enrollments/cancel", map[string]string{
++		"deviceId": GetDeviceID(),
++		"secret":   secret,
++	}, nil)
++	switch {
++	case err != nil:
++		// The error is not logged: after a redirect it holds the address the cloud sent.
++		cloudLogger.Info().Bool("timedOut", ctx.Err() != nil).Msg("cloud enrollment was not withdrawn: the cloud could not be reached")
++	case status == http.StatusNoContent:
++		cloudLogger.Info().Msg("cloud enrollment withdrawn")
++	default:
++		// 409: already approved. 404: expired, unknown, or a cloud without this request.
++		cloudLogger.Info().Int("status", status).Msg("cloud enrollment was not withdrawn")
++	}
++}
++
+ // finish records how the enrollment ended, unless it was cancelled or replaced.
+ func (m *cloudEnrollmentManager) finish(session *cloudEnrollmentSession, state CloudEnrollmentState) {
+ 	m.mu.Lock()
+diff --git a/cloud_enrollment_test.go b/cloud_enrollment_test.go
+index ebb38a28..eee89bee 100644
+--- a/cloud_enrollment_test.go
++++ b/cloud_enrollment_test.go
+@@ -41,6 +41,19 @@ type fakeEnrollmentCloud struct {
+ 	redirectTo string
+ 	// dropPolls closes the connection of this many polls without an answer.
+ 	dropPolls int
++	// cancels are the withdrawals the cloud got. cancelStatus is its answer to them.
++	cancels      []fakeEnrollmentCancel
++	cancelStatus int
++	// cancelBlock holds every withdrawal until it is closed or the request ends.
++	cancelBlock chan struct{}
++	// dropCancels closes the connection of every withdrawal without an answer.
++	dropCancels bool
++}
++
++type fakeEnrollmentCancel struct {
++	method      string
++	contentType string
++	body        map[string]string
+ }
+ 
+ type fakeEnrollmentAnswer struct {
+@@ -58,11 +71,12 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
+ 	t.Helper()
+ 
+ 	f := &fakeEnrollmentCloud{
+-		startStatus: http.StatusCreated,
+-		userCode:    "BCDF-GHJK",
+-		interval:    2,
+-		lifetime:    time.Minute,
+-		answers:     []fakeEnrollmentAnswer{{http.StatusOK, map[string]any{"status": "pending"}}},
++		startStatus:  http.StatusCreated,
++		userCode:     "BCDF-GHJK",
++		interval:     2,
++		lifetime:     time.Minute,
++		cancelStatus: http.StatusNoContent,
++		answers:      []fakeEnrollmentAnswer{{http.StatusOK, map[string]any{"status": "pending"}}},
+ 	}
+ 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		var body map[string]string
+@@ -120,13 +134,32 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
+ 			} else if answer.body != nil {
+ 				_ = json.NewEncoder(w).Encode(answer.body)
+ 			}
++		case "/devices/enrollments/cancel":
++			f.cancels = append(f.cancels, fakeEnrollmentCancel{r.Method, r.Header.Get("Content-Type"), body})
++			if f.cancelBlock != nil {
++				block := f.cancelBlock
++				f.mu.Unlock()
++				select {
++				case <-block:
++				case <-r.Context().Done():
++				}
++				f.mu.Lock()
++			}
++			if f.dropCancels {
++				conn, _, err := w.(http.Hijacker).Hijack()
++				if err == nil {
++					_ = conn.Close()
++				}
++				return
++			}
++			w.WriteHeader(f.cancelStatus)
+ 		default:
+ 			w.WriteHeader(http.StatusNotFound)
+ 		}
+ 	}))
+ 
+ 	previousConfig, previousPath, previousUnit := config, configPath, cloudEnrollmentIntervalUnit
+-	previousCapture := cloudEnrollmentCapture
++	previousCapture, previousWithdrawTimeout := cloudEnrollmentCapture, cloudEnrollmentWithdrawTimeout
+ 	// No test reaches the video capture. A start goes on without an image.
+ 	cloudEnrollmentCapture = func(time.Duration) (*native.Snapshot, error) {
+ 		return nil, errors.New("this test has no capture")
+@@ -138,13 +171,15 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
+ 		cloudEnrollment.cancel()
+ 		// A poll that is left behind makes this wait forever.
+ 		cloudEnrollment.wg.Wait()
++		// A withdrawal still reaches the fake cloud and reads the timeout.
++		cloudEnrollment.withdrawals.Wait()
+ 		// A capture that a start left behind still reads the capture function.
+ 		for cloudEnrollmentCapturing.Load() {
+ 			time.Sleep(time.Millisecond)
+ 		}
+ 		f.server.Close()
+ 		config, configPath, cloudEnrollmentIntervalUnit = previousConfig, previousPath, previousUnit
+-		cloudEnrollmentCapture = previousCapture
++		cloudEnrollmentCapture, cloudEnrollmentWithdrawTimeout = previousCapture, previousWithdrawTimeout
+ 		cloudEnrollment.mu.Lock()
+ 		cloudEnrollment.state = CloudEnrollmentState{}
+ 		cloudEnrollment.mu.Unlock()
+@@ -891,7 +926,7 @@ func TestCloudEnrollmentFactoryResetStopsTheApproval(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 
+-	unlock := beginFactoryReset()
++	unlock := beginConfigDiscard()
+ 	f.mu.Lock()
+ 	f.answers = approvedAnswer("late-token", "client:late")
+ 	f.mu.Unlock()
+diff --git a/cloud_enrollment_withdraw_test.go b/cloud_enrollment_withdraw_test.go
+new file mode 100644
+index 00000000..bf420a23
+--- /dev/null
++++ b/cloud_enrollment_withdraw_test.go
+@@ -0,0 +1,470 @@
++package kvm
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/hex"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/jetkvm/kvm/internal/native"
++	"github.com/rs/zerolog"
++)
++
++func (f *fakeEnrollmentCloud) cancelRequests() []fakeEnrollmentCancel {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return append([]fakeEnrollmentCancel(nil), f.cancels...)
++}
++
++// expectWithdrawalsEnded fails when a withdrawal is still on its way.
++func expectWithdrawalsEnded(t *testing.T) {
++	t.Helper()
++	ended := make(chan struct{})
++	go func() {
++		cloudEnrollment.withdrawals.Wait()
++		close(ended)
++	}()
++	select {
++	case <-ended:
++	case <-time.After(5 * time.Second):
++		t.Fatal("the withdrawal did not end")
++	}
++}
++
++// waitForWithdrawal waits until the cloud has got a withdrawal. The request may still be open.
++func waitForWithdrawal(t *testing.T, f *fakeEnrollmentCloud) {
++	t.Helper()
++	deadline := time.Now().Add(5 * time.Second)
++	for len(f.cancelRequests()) == 0 {
++		if time.Now().After(deadline) {
++			t.Fatal("the cloud got no withdrawal")
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++}
++
++// expectOneWithdrawal fails unless the cloud got exactly one withdrawal, for the enrollment
++// that the device started.
++func expectOneWithdrawal(t *testing.T, f *fakeEnrollmentCloud) {
++	t.Helper()
++	expectWithdrawalsEnded(t)
++	cancels := f.cancelRequests()
++	if len(cancels) != 1 {
++		t.Fatalf("the cloud got %d withdrawals, want 1", len(cancels))
++	}
++	got := cancels[0]
++	if got.method != http.MethodPost || got.contentType != "application/json" {
++		t.Fatalf("the withdrawal was a %s of %q", got.method, got.contentType)
++	}
++	if len(got.body) != 2 || got.body["deviceId"] != GetDeviceID() {
++		t.Fatalf("the withdrawal has fields %d and device %q", len(got.body), got.body["deviceId"])
++	}
++	f.mu.Lock()
++	wantHash := f.starts[0]["secretHash"]
++	f.mu.Unlock()
++	hash := sha256.Sum256([]byte(got.body["secret"]))
++	if hex.EncodeToString(hash[:]) != wantHash {
++		t.Fatal("the withdrawal does not carry the secret of the enrollment")
++	}
++}
++
++func expectNoWithdrawal(t *testing.T, f *fakeEnrollmentCloud) {
++	t.Helper()
++	expectWithdrawalsEnded(t)
++	if got := len(f.cancelRequests()); got != 0 {
++		t.Fatalf("the cloud got %d withdrawals, want none", got)
++	}
++}
++
++func TestCloudEnrollmentWithdrawnOnEveryRetirePath(t *testing.T) {
++	var otherRequests atomic.Int32
++	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		otherRequests.Add(1)
++		w.WriteHeader(http.StatusNotFound)
++	}))
++	t.Cleanup(other.Close)
++
++	paths := map[string]func(t *testing.T){
++		"cancel": func(t *testing.T) {
++			if err := rpcCancelCloudEnrollment(); err != nil {
++				t.Fatal(err)
++			}
++		},
++		"cloud URL change": func(t *testing.T) {
++			if err := rpcSetCloudUrl(other.URL, "https://app.example.test"); err != nil {
++				t.Fatal(err)
++			}
++		},
++		"browser adoption": func(t *testing.T) {
++			if err := adoptCloudRegistration("browser-token", "client:browser", "https://issuer.example"); err != nil {
++				t.Fatal(err)
++			}
++		},
++		"deregistration": func(t *testing.T) {
++			if err := rpcDeregisterDevice(); err == nil {
++				t.Fatal("deregistering without a token succeeded")
++			}
++		},
++		"factory reset": func(t *testing.T) {
++			beginConfigDiscard()()
++		},
++		"configuration reset": func(t *testing.T) {
++			if err := resetConfig(); err != nil {
++				t.Fatal(err)
++			}
++		},
++		"reboot": func(t *testing.T) {
++			previousNative, previousCommand := nativeInstance, rebootCommand
++			t.Cleanup(func() { nativeInstance, rebootCommand = previousNative, previousCommand })
++			nativeInstance = &native.EmptyNativeInterface{}
++			rebootCommand = func(...string) error { return errors.New("this test does not reboot") }
++			if err := hwReboot(true, nil, 0); err == nil {
++				t.Fatal("the test rebooted the machine")
++			}
++		},
++	}
++	for name, retire := range paths {
++		t.Run(name, func(t *testing.T) {
++			f := setupCloudEnrollmentTest(t)
++			if _, err := rpcStartCloudEnrollment(nil); err != nil {
++				t.Fatal(err)
++			}
++			retire(t)
++			if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
++				t.Fatalf("state is %+v, want idle", state)
++			}
++			expectOneWithdrawal(t, f)
++
++			// Retiring again has nothing left to withdraw.
++			cloudEnrollment.cancel()
++			expectOneWithdrawal(t, f)
++		})
++	}
++	// The withdrawal goes to the cloud the enrollment was made with, not to the new one.
++	if got := otherRequests.Load(); got != 0 {
++		t.Fatalf("the newly set cloud got %d requests", got)
++	}
++}
++
++func TestCloudEnrollmentNotWithdrawnAfterItEnded(t *testing.T) {
++	ends := map[string]struct {
++		prepare func(f *fakeEnrollmentCloud)
++		want    CloudEnrollmentStatus
++	}{
++		"approved": {func(f *fakeEnrollmentCloud) { f.answers = approvedAnswer("token", "client:subject") }, CloudEnrollmentApproved},
++		"rejected": {func(f *fakeEnrollmentCloud) {
++			f.answers = []fakeEnrollmentAnswer{{http.StatusOK, map[string]any{"status": "rejected"}}}
++		}, CloudEnrollmentRejected},
++		"expired": {func(f *fakeEnrollmentCloud) { f.lifetime = 150 * time.Millisecond }, CloudEnrollmentExpired},
++		"forgotten by the cloud": {func(f *fakeEnrollmentCloud) {
++			f.answers = []fakeEnrollmentAnswer{{http.StatusNotFound, nil}}
++		}, CloudEnrollmentFailed},
++		"unusable approval": {func(f *fakeEnrollmentCloud) { f.answers = approvedAnswer("", "client:subject") }, CloudEnrollmentFailed},
++	}
++	for name, end := range ends {
++		t.Run(name, func(t *testing.T) {
++			f := setupCloudEnrollmentTest(t)
++			end.prepare(f)
++			if _, err := rpcStartCloudEnrollment(nil); err != nil {
++				t.Fatal(err)
++			}
++			waitForEnrollmentStatus(t, end.want)
++			expectPollEnded(t)
++
++			if err := rpcCancelCloudEnrollment(); err != nil {
++				t.Fatal(err)
++			}
++			expectNoWithdrawal(t, f)
++		})
++	}
++
++	t.Run("refused start", func(t *testing.T) {
++		f := setupCloudEnrollmentTest(t)
++		f.startStatus = http.StatusInternalServerError
++		if _, err := rpcStartCloudEnrollment(nil); err == nil {
++			t.Fatal("start succeeded")
++		}
++		cloudEnrollment.cancel()
++		expectNoWithdrawal(t, f)
++	})
++
++	t.Run("never started", func(t *testing.T) {
++		f := setupCloudEnrollmentTest(t)
++		cloudEnrollment.cancel()
++		expectNoWithdrawal(t, f)
++	})
++
++	// A start that is cancelled before the cloud answered never got a code.
++	t.Run("cancelled during start", func(t *testing.T) {
++		f := setupCloudEnrollmentTest(t)
++		f.startsBlock = make(chan struct{})
++		result := make(chan error, 1)
++		go func() {
++			_, err := rpcStartCloudEnrollment(nil)
++			result <- err
++		}()
++		deadline := time.After(5 * time.Second)
++		for asked := 0; asked == 0; {
++			select {
++			case err := <-result:
++				close(f.startsBlock)
++				t.Fatalf("start ended before it reached the cloud: %v", err)
++			case <-deadline:
++				close(f.startsBlock)
++				t.Fatal("start did not reach the cloud")
++			case <-time.After(5 * time.Millisecond):
++			}
++			f.mu.Lock()
++			asked = len(f.starts)
++			f.mu.Unlock()
++		}
++		cloudEnrollment.cancel()
++		close(f.startsBlock)
++		if err := <-result; err == nil {
++			t.Fatal("start succeeded after a cancel")
++		}
++		expectNoWithdrawal(t, f)
++	})
++}
++
++func TestCloudEnrollmentSlowCloudDoesNotDelayTheRetire(t *testing.T) {
++	paths := map[string]func() error{
++		"cancel": rpcCancelCloudEnrollment,
++		"browser adoption": func() error {
++			return adoptCloudRegistration("browser-token", "client:browser", "https://issuer.example")
++		},
++		"factory reset":       func() error { beginConfigDiscard()(); return nil },
++		"configuration reset": resetConfig,
++	}
++	for name, retire := range paths {
++		t.Run(name, func(t *testing.T) {
++			f := setupCloudEnrollmentTest(t)
++			f.cancelBlock = make(chan struct{})
++			released := false
++			release := func() {
++				if !released {
++					released = true
++					close(f.cancelBlock)
++				}
++			}
++			defer release()
++			if _, err := rpcStartCloudEnrollment(nil); err != nil {
++				t.Fatal(err)
++			}
++
++			result := make(chan error, 1)
++			go func() { result <- retire() }()
++			select {
++			case err := <-result:
++				if err != nil {
++					t.Fatal(err)
++				}
++			case <-time.After(2 * time.Second):
++				t.Fatal("the retire waited for the cloud")
++			}
++			if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
++				t.Fatalf("state is %+v, want idle", state)
++			}
++
++			// The request is open at the cloud and holds neither lock.
++			waitForWithdrawal(t, f)
++			if !localAccessMu.TryLock() {
++				t.Fatal("the withdrawal holds the config lock")
++			}
++			localAccessMu.Unlock()
++			if !cloudEnrollment.mu.TryLock() {
++				t.Fatal("the withdrawal holds the enrollment lock")
++			}
++			cloudEnrollment.mu.Unlock()
++
++			release()
++			expectOneWithdrawal(t, f)
++		})
++	}
++}
++
++func TestCloudEnrollmentWithdrawalGivesUpAfterItsDeadline(t *testing.T) {
++	f := setupCloudEnrollmentTest(t)
++	f.cancelBlock = make(chan struct{})
++	defer close(f.cancelBlock)
++	const timeout = 100 * time.Millisecond
++	cloudEnrollmentWithdrawTimeout = timeout
++
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
++		t.Fatal(err)
++	}
++	cancelled := time.Now()
++	if err := rpcCancelCloudEnrollment(); err != nil {
++		t.Fatal(err)
++	}
++	// The cloud never answers. The device gives up at its deadline, not later.
++	ended := make(chan struct{})
++	go func() {
++		cloudEnrollment.withdrawals.Wait()
++		close(ended)
++	}()
++	select {
++	case <-ended:
++	case <-time.After(10 * timeout):
++		t.Fatalf("the withdrawal was still waiting %v after a deadline of %v", 10*timeout, timeout)
++	}
++	if waited := time.Since(cancelled); waited < timeout {
++		t.Fatalf("the withdrawal ended after %v, before its deadline of %v", waited, timeout)
++	}
++	// It does not ask again: the worker has ended, and it sent one request.
++	expectOneWithdrawal(t, f)
++}
++
++// A cancel can queue the withdrawal just before the enrollment expires, and the worker can
++// start just after.
++func TestCloudEnrollmentExpiredByTheTimeTheWorkerRunsIsNotWithdrawn(t *testing.T) {
++	f := setupCloudEnrollmentTest(t)
++
++	withdrawCloudEnrollment(f.server.URL, "secret", time.Now().Add(-time.Millisecond))
++	if got := len(f.cancelRequests()); got != 0 {
++		t.Fatalf("the cloud got %d withdrawals for an expired enrollment, want none", got)
++	}
++
++	// The same worker does ask while the enrollment lives.
++	withdrawCloudEnrollment(f.server.URL, "secret", time.Now().Add(time.Minute))
++	if got := len(f.cancelRequests()); got != 1 {
++		t.Fatalf("the cloud got %d withdrawals for a living enrollment, want 1", got)
++	}
++}
++
++func TestCloudEnrollmentFailingCloudDoesNotFailTheCancel(t *testing.T) {
++	var elsewhere atomic.Int32
++	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		elsewhere.Add(1)
++		w.WriteHeader(http.StatusNoContent)
++	}))
++	t.Cleanup(target.Close)
++
++	failures := map[string]func(f *fakeEnrollmentCloud){
++		"already approved":    func(f *fakeEnrollmentCloud) { f.cancelStatus = http.StatusConflict },
++		"unknown":             func(f *fakeEnrollmentCloud) { f.cancelStatus = http.StatusNotFound },
++		"rate limited":        func(f *fakeEnrollmentCloud) { f.cancelStatus = http.StatusTooManyRequests },
++		"cloud error":         func(f *fakeEnrollmentCloud) { f.cancelStatus = http.StatusInternalServerError },
++		"dropped connection":  func(f *fakeEnrollmentCloud) { f.dropCancels = true },
++		"redirect":            func(f *fakeEnrollmentCloud) { f.redirectTo = target.URL + "/elsewhere" },
++		"answer with a body":  func(f *fakeEnrollmentCloud) { f.cancelStatus = http.StatusOK },
++		"unexpected 2xx code": func(f *fakeEnrollmentCloud) { f.cancelStatus = http.StatusAccepted },
++	}
++	for name, fail := range failures {
++		t.Run(name, func(t *testing.T) {
++			f := setupCloudEnrollmentTest(t)
++			if _, err := rpcStartCloudEnrollment(nil); err != nil {
++				t.Fatal(err)
++			}
++			f.mu.Lock()
++			fail(f)
++			redirected := f.redirectTo != ""
++			f.mu.Unlock()
++
++			if err := rpcCancelCloudEnrollment(); err != nil {
++				t.Fatalf("cancel failed: %v", err)
++			}
++			if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle || state.Error != "" {
++				t.Fatalf("state is %+v, want idle", state)
++			}
++			expectWithdrawalsEnded(t)
++			// A redirecting cloud answers before it records the request.
++			if !redirected {
++				expectOneWithdrawal(t, f)
++			}
++
++			// The enrollment is gone on the device, so a new one can start.
++			f.mu.Lock()
++			f.redirectTo = ""
++			f.mu.Unlock()
++			if _, err := rpcStartCloudEnrollment(nil); err != nil {
++				t.Fatalf("start after the cancel: %v", err)
++			}
++		})
++	}
++	if got := elsewhere.Load(); got != 0 {
++		t.Fatalf("another service got %d requests", got)
++	}
++}
++
++type lockedBuffer struct {
++	mu  sync.Mutex
++	buf bytes.Buffer
++}
++
++func (b *lockedBuffer) Write(p []byte) (int, error) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.buf.Write(p)
++}
++
++func (b *lockedBuffer) String() string {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.buf.String()
++}
++
++func TestCloudEnrollmentWithdrawalLogsNoSecretAndNoCloudText(t *testing.T) {
++	target := httptest.NewServer(http.NotFoundHandler())
++	t.Cleanup(target.Close)
++
++	outcomes := map[string]func(f *fakeEnrollmentCloud){
++		"withdrawn":        func(f *fakeEnrollmentCloud) {},
++		"already approved": func(f *fakeEnrollmentCloud) { f.cancelStatus = http.StatusConflict },
++		"redirect":         func(f *fakeEnrollmentCloud) { f.redirectTo = target.URL + "/leak-marker" },
++		"no answer": func(f *fakeEnrollmentCloud) {
++			f.cancelBlock = make(chan struct{})
++			cloudEnrollmentWithdrawTimeout = 100 * time.Millisecond
++		},
++	}
++	for name, prepare := range outcomes {
++		t.Run(name, func(t *testing.T) {
++			// Registered first, so it runs after the cleanup that waits for the goroutines that log.
++			previousLogger := cloudLogger
++			t.Cleanup(func() { cloudLogger = previousLogger })
++			f := setupCloudEnrollmentTest(t)
++			var out lockedBuffer
++			captured := zerolog.New(&out).Level(zerolog.TraceLevel)
++			cloudLogger = &captured
++
++			if _, err := rpcStartCloudEnrollment(nil); err != nil {
++				t.Fatal(err)
++			}
++			f.mu.Lock()
++			secretHash := f.starts[0]["secretHash"]
++			prepare(f)
++			block := f.cancelBlock
++			f.mu.Unlock()
++			if block != nil {
++				defer close(block)
++			}
++
++			cloudEnrollment.mu.Lock()
++			secret := cloudEnrollment.current.secret
++			cloudEnrollment.mu.Unlock()
++			if err := rpcCancelCloudEnrollment(); err != nil {
++				t.Fatal(err)
++			}
++			expectWithdrawalsEnded(t)
++			expectPollEnded(t)
++
++			logged := out.String()
++			if strings.Contains(logged, secret) || strings.Contains(logged, secretHash) {
++				t.Fatalf("the log holds the secret or its hash: %s", logged)
++			}
++			if strings.Contains(logged, "leak-marker") {
++				t.Fatalf("the log repeats the cloud's text: %s", logged)
++			}
++			if lines := strings.Count(logged, "withdrawn"); lines != 1 {
++				t.Fatalf("the withdrawal wrote %d log lines, want 1: %s", lines, logged)
++			}
++		})
++	}
++}
+diff --git a/hw.go b/hw.go
+index 32a514a0..480b351b 100644
+--- a/hw.go
++++ b/hw.go
+@@ -31,9 +31,17 @@ func extractSerialNumber() (string, error) {
+ 	return matches[1], nil
+ }
+ 
++// rebootCommand starts the reboot. Tests replace it.
++var rebootCommand = func(args ...string) error {
++	return exec.Command("reboot", args...).Start()
++}
++
+ func hwReboot(force bool, postRebootAction *ota.PostRebootAction, delay time.Duration) error {
+ 	logger.Info().Dur("delayMs", delay).Msg("reboot requested")
+ 
++	// The secret of a pending enrollment does not outlive the reboot. Nobody should approve it after that.
++	cloudEnrollment.cancel()
++
+ 	writeJSONRPCEvent("willReboot", postRebootAction, currentSession)
+ 	requestedAt := time.Now()
+ 	time.Sleep(1 * time.Second) // Wait for the JSONRPCEvent to be sent
+@@ -57,8 +65,7 @@ func hwReboot(force bool, postRebootAction *ota.PostRebootAction, delay time.Dur
+ 		args = append(args, "-f")
+ 	}
+ 
+-	cmd := exec.Command("reboot", args...)
+-	err := cmd.Start()
++	err := rebootCommand(args...)
+ 	if err != nil {
+ 		logger.Error().Err(err).Msg("failed to reboot")
+ 		switchToMainScreen()
+diff --git a/jsonrpc.go b/jsonrpc.go
+index 5473448d..8d2b1882 100644
+--- a/jsonrpc.go
++++ b/jsonrpc.go
+@@ -839,6 +839,9 @@ func rpcSetWakeOnLanDevices(params SetWakeOnLanDevicesParams) error {
+ 
+ // resetConfig resets the config file to defaults. Used internally by OTA updates and native events.
+ func resetConfig() error {
++	// A pending enrollment must not store a credential into the new config.
++	defer beginConfigDiscard()()
++
+ 	defaultConfig := getDefaultConfig()
+ 	config = &defaultConfig
+ 	if err := SaveConfig(); err != nil {
+@@ -863,9 +866,10 @@ var factoryResetPaths = []string{
+ 	osServicesKeyPath,
+ }
+ 
+-// beginFactoryReset takes the lock the registration writers hold and retires a pending
+-// enrollment, so it cannot store a credential into the config being deleted. It returns the unlock.
+-func beginFactoryReset() func() {
++// beginConfigDiscard takes the lock the registration writers hold and retires a pending
++// enrollment, so it cannot store a credential into a config that is being deleted or replaced.
++// It returns the unlock.
++func beginConfigDiscard() func() {
+ 	localAccessMu.Lock()
+ 	cloudEnrollment.cancel()
+ 	return localAccessMu.Unlock
+@@ -874,7 +878,7 @@ func beginFactoryReset() func() {
+ func rpcFactoryReset() error {
+ 	logger.Info().Msg("Factory reset initiated, removing all user data")
+ 
+-	defer beginFactoryReset()()
++	defer beginConfigDiscard()()
+ 
+ 	if config.CloudToken != "" && config.CloudURL != "" {
+ 		if err := deregisterDevice(); err != nil {
+-- 
+2.53.0
+
