@@ -40,6 +40,19 @@ type fakeEnrollmentCloud struct {
 	redirectTo string
 	// dropPolls closes the connection of this many polls without an answer.
 	dropPolls int
+	// cancels are the withdrawals the cloud got. cancelStatus is its answer to them.
+	cancels      []fakeEnrollmentCancel
+	cancelStatus int
+	// cancelBlock holds every withdrawal until it is closed or the request ends.
+	cancelBlock chan struct{}
+	// dropCancels closes the connection of every withdrawal without an answer.
+	dropCancels bool
+}
+
+type fakeEnrollmentCancel struct {
+	method      string
+	contentType string
+	body        map[string]string
 }
 
 type fakeEnrollmentAnswer struct {
@@ -57,11 +70,12 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
 	t.Helper()
 
 	f := &fakeEnrollmentCloud{
-		startStatus: http.StatusCreated,
-		userCode:    "BCDF-GHJK",
-		interval:    2,
-		lifetime:    time.Minute,
-		answers:     []fakeEnrollmentAnswer{{http.StatusOK, map[string]any{"status": "pending"}}},
+		startStatus:  http.StatusCreated,
+		userCode:     "BCDF-GHJK",
+		interval:     2,
+		lifetime:     time.Minute,
+		cancelStatus: http.StatusNoContent,
+		answers:      []fakeEnrollmentAnswer{{http.StatusOK, map[string]any{"status": "pending"}}},
 	}
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]string
@@ -119,13 +133,32 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
 			} else if answer.body != nil {
 				_ = json.NewEncoder(w).Encode(answer.body)
 			}
+		case "/devices/enrollments/cancel":
+			f.cancels = append(f.cancels, fakeEnrollmentCancel{r.Method, r.Header.Get("Content-Type"), body})
+			if f.cancelBlock != nil {
+				block := f.cancelBlock
+				f.mu.Unlock()
+				select {
+				case <-block:
+				case <-r.Context().Done():
+				}
+				f.mu.Lock()
+			}
+			if f.dropCancels {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+				return
+			}
+			w.WriteHeader(f.cancelStatus)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 
 	previousConfig, previousPath, previousUnit := config, configPath, cloudEnrollmentIntervalUnit
-	previousCapture := cloudEnrollmentCapture
+	previousCapture, previousWithdrawTimeout := cloudEnrollmentCapture, cloudEnrollmentWithdrawTimeout
 	// No test reaches the video capture. A start goes on without an image.
 	cloudEnrollmentCapture = func(time.Duration) (*native.Snapshot, error) {
 		return nil, errors.New("this test has no capture")
@@ -137,13 +170,15 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
 		cloudEnrollment.cancel()
 		// A poll that is left behind makes this wait forever.
 		cloudEnrollment.wg.Wait()
+		// A withdrawal still reaches the fake cloud and reads the timeout.
+		cloudEnrollment.withdrawals.Wait()
 		// A capture that a start left behind still reads the capture function.
 		for cloudEnrollmentCapturing.Load() {
 			time.Sleep(time.Millisecond)
 		}
 		f.server.Close()
 		config, configPath, cloudEnrollmentIntervalUnit = previousConfig, previousPath, previousUnit
-		cloudEnrollmentCapture = previousCapture
+		cloudEnrollmentCapture, cloudEnrollmentWithdrawTimeout = previousCapture, previousWithdrawTimeout
 		cloudEnrollment.mu.Lock()
 		cloudEnrollment.state = CloudEnrollmentState{}
 		cloudEnrollment.mu.Unlock()
@@ -747,7 +782,7 @@ func TestCloudEnrollmentFactoryResetStopsTheApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	unlock := beginFactoryReset()
+	unlock := beginConfigDiscard()
 	f.mu.Lock()
 	f.answers = approvedAnswer("late-token", "client:late")
 	f.mu.Unlock()

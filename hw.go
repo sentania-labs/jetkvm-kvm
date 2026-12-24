@@ -31,8 +31,16 @@ func extractSerialNumber() (string, error) {
 	return matches[1], nil
 }
 
+// rebootCommand starts the reboot. Tests replace it.
+var rebootCommand = func(args ...string) error {
+	return exec.Command("reboot", args...).Start()
+}
+
 func hwReboot(force bool, postRebootAction *ota.PostRebootAction, delay time.Duration) error {
 	logger.Info().Dur("delayMs", delay).Msg("reboot requested")
+
+	// The secret of a pending enrollment does not outlive the reboot. Nobody should approve it after that.
+	cloudEnrollment.cancel()
 
 	writeJSONRPCEvent("willReboot", postRebootAction, currentSession)
 	requestedAt := time.Now()
@@ -57,8 +65,7 @@ func hwReboot(force bool, postRebootAction *ota.PostRebootAction, delay time.Dur
 		args = append(args, "-f")
 	}
 
-	cmd := exec.Command("reboot", args...)
-	err := cmd.Start()
+	err := rebootCommand(args...)
 	if err != nil {
 		logger.Error().Err(err).Msg("failed to reboot")
 		switchToMainScreen()

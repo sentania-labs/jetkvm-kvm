@@ -817,6 +817,9 @@ func rpcSetWakeOnLanDevices(params SetWakeOnLanDevicesParams) error {
 
 // resetConfig resets the config file to defaults. Used internally by OTA updates and native events.
 func resetConfig() error {
+	// A pending enrollment must not store a credential into the new config.
+	defer beginConfigDiscard()()
+
 	defaultConfig := getDefaultConfig()
 	config = &defaultConfig
 	if err := SaveConfig(); err != nil {
@@ -841,9 +844,10 @@ var factoryResetPaths = []string{
 	osServicesKeyPath,
 }
 
-// beginFactoryReset takes the lock the registration writers hold and retires a pending
-// enrollment, so it cannot store a credential into the config being deleted. It returns the unlock.
-func beginFactoryReset() func() {
+// beginConfigDiscard takes the lock the registration writers hold and retires a pending
+// enrollment, so it cannot store a credential into a config that is being deleted or replaced.
+// It returns the unlock.
+func beginConfigDiscard() func() {
 	localAccessMu.Lock()
 	cloudEnrollment.cancel()
 	return localAccessMu.Unlock
@@ -852,7 +856,7 @@ func beginFactoryReset() func() {
 func rpcFactoryReset() error {
 	logger.Info().Msg("Factory reset initiated, removing all user data")
 
-	defer beginFactoryReset()()
+	defer beginConfigDiscard()()
 
 	if config.CloudToken != "" && config.CloudURL != "" {
 		if err := deregisterDevice(); err != nil {
