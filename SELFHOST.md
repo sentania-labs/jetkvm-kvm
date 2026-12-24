@@ -29,10 +29,11 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are nine. `0002` needs `0001`, `0003` needs PR 1944 from
+Today there are ten. `0002` needs `0001`, `0003` needs PR 1944 from
 `overlay-prs.txt`, `0004` needs `0003`, `0005` needs `0003` and `0004`,
-`0006` needs `0002`, `0003` and `0004`, `0007` needs `0006`, and `0009` needs
-`0008`; apart from that each is droppable on its own.
+`0006` needs `0002`, `0003` and `0004`, `0007` needs `0006`, `0009` needs
+`0008`, and `0010` needs `0008` and `0009`; apart from that each is droppable
+on its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -207,6 +208,42 @@ cable detection is now read on every 500 ms poll, and every soft reconnect
 takes 100 ms longer. This patch is untested on hardware. In particular nobody
 has confirmed on a device that the pull-up bit reads off after an `ep0out`
 failure, or that a rebind then brings the computer back.
+
+`0010` adds a manual reconnect: a "Reconnect" button under the USB emulation
+switch in the USB settings, and the RPC `reconnectUsb` (control role). It
+cycles the pull-up, and rebinds the USB controller only if the target
+computer has not enumerated the gadget 5 seconds later, or at once when the
+pull-up stayed off (`0009`). It reports success only for an enumeration it
+saw after the reconnect. The button follows the new `getUsbEmulationSetting`
+(view role), which is what was asked for, not whether the controller is
+bound. The limits:
+
+- It refuses with USB emulation off and while a virtual medium is mounted or
+  cannot be read, and checks both again, with the USB state, under the locks
+  that cover the rebind. A computer that enumerated during the wait keeps its
+  session.
+- One at a time. It takes the gate of the automatic recovery (`0008`), so it
+  is refused as busy while a recovery runs, and no recovery runs during it.
+- A cooldown of 30 seconds after a reconnect, shared by all callers. A
+  refusal starts none.
+- Its rebind counts against the six per hour of `0008` and is refused when
+  they are used up. The limit of `0009` for automatic rebinds without a
+  confirmed host does not apply to it and is not charged by it.
+- After it the stuck recovery (`0008`) waits its full 60 seconds.
+
+A refusal or failure comes back as error -32006 with the reason in `data`:
+`busy`, `cooldown`, `emulation_off`, `medium_mounted`, `shutting_down`,
+`rebind_limit` or `not_enumerated`. The page shows them translated (18
+locales, written without review by native speakers) and stops waiting after
+30 seconds without an answer. In the log: `reconnecting USB on request` at
+info with the USB state, `USB soft reconnect failed; rebinding USB device
+controller` at warn, and the `rebinding USB gadget to UDC` line of every
+rebind. A rebind blocks keyboard and mouse reports for its length. This patch
+is untested on hardware: Go tests against a fake gadget and clock, a UI unit
+test and the UI builds only. How long a reconnect takes on a device (about 14
+seconds at most by the code) and whether a computer always passes through
+another state slowly enough to be seen after a pull-up cycle are not known;
+if it does not, the reconnect makes one rebind it did not need.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the
