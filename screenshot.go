@@ -28,11 +28,44 @@ const (
 var (
 	screenshotMu    sync.Mutex
 	screenshotUntil time.Time
+	screenshotTimer *time.Timer
 )
 
 func startScreenshotVideo() bool {
 	screenshotMu.Lock()
 	defer screenshotMu.Unlock()
+	return startScreenshotVideoLocked()
+}
+
+// startVideoForStill starts the video as a screenshot does, for one frame.
+// The caller runs release when it has the frame. The video then stops at
+// once and not after screenshotVideoHold, unless a screenshot held the
+// video before or has used it since: that hold ends as it always does.
+func startVideoForStill() (release func(), ok bool) {
+	screenshotMu.Lock()
+	defer screenshotMu.Unlock()
+	began := screenshotUntil.IsZero()
+	if !startScreenshotVideoLocked() {
+		return nil, false
+	}
+	until := screenshotUntil
+	return func() {
+		screenshotMu.Lock()
+		defer screenshotMu.Unlock()
+		if !began || !screenshotUntil.Equal(until) {
+			return
+		}
+		if screenshotTimer != nil {
+			screenshotTimer.Stop()
+		}
+		screenshotUntil = time.Time{}
+		videoPauseMu.Lock()
+		defer videoPauseMu.Unlock()
+		releaseVideoLocked("still_done")
+	}, true
+}
+
+func startScreenshotVideoLocked() bool {
 	videoPauseMu.Lock()
 	defer videoPauseMu.Unlock()
 	if videoPausedBy != nil && !videoPauseForHiddenTab {
@@ -43,7 +76,7 @@ func startScreenshotVideo() bool {
 	_ = setHostDisplayAdvertised(true, "screenshot", false)
 	_ = nativeInstance.VideoStart()
 	if screenshotUntil.IsZero() {
-		time.AfterFunc(screenshotVideoHold, releaseScreenshotVideo)
+		screenshotTimer = time.AfterFunc(screenshotVideoHold, releaseScreenshotVideo)
 	}
 	screenshotUntil = time.Now().Add(screenshotVideoHold)
 	return true
@@ -62,7 +95,7 @@ func releaseScreenshotVideo() {
 	defer screenshotMu.Unlock()
 
 	if rest := time.Until(screenshotUntil); rest > 0 {
-		time.AfterFunc(rest, releaseScreenshotVideo)
+		screenshotTimer = time.AfterFunc(rest, releaseScreenshotVideo)
 		return
 	}
 	screenshotUntil = time.Time{}

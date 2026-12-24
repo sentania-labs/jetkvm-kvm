@@ -342,6 +342,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 | `getBacklightSettings` |  | object |
 | `getCameraState` |  | object |
 | `getCloudState` |  | object |
+| `getConsolePage` |  | object |
 | `getDefaultLogLevel` |  | string |
 | `getDevChannelState` |  | boolean |
 | `getDevModeState` |  | object |
@@ -396,6 +397,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 | `setAutoUpdateState` | `enabled`: boolean | boolean |
 | `setBacklightSettings` | `params`: object |  |
 | `setCloudUrl` | `apiUrl`: string, `appUrl`: string |  |
+| `setConsolePage` | `params`: object |  |
 | `setDCRestoreState` | `state`: number |  |
 | `setDefaultLogLevel` | `level`: string |  |
 | `setDevChannelState` | `enabled`: boolean |  |
