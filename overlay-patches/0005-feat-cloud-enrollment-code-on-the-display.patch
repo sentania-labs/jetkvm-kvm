@@ -1,0 +1,2107 @@
+From 4d7b6ee81866d6fa807657c2c940f40d6ac301e5 Mon Sep 17 00:00:00 2001
+From: overlay-build <overlay-build@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:31:45 -0600
+Subject: [PATCH] feat(cloud): show the enrollment code on the built-in display
+
+While a cloud enrollment waits for approval, the display wakes and shows a new page, "Cloud enrollment": "Enter this code at", the host of the cloud app (of the cloud API when no app URL is set) and the user code. When the enrollment is approved, rejected, expired, failed or cancelled, the display returns to the main screen and the code is removed from the page.
+
+The back caret or a swipe leaves the page for the main screen and does not cancel the enrollment. The page is shown once for each code, so later display updates do not bring the user back to it. A page that waits for a press and hold, and the reboot notice, are not replaced: the code is shown when the user leaves that page. The backlight follows the rule for every other state change: inside a dim or off window only a touch lights the display.
+
+The display update asks the native process which screen it shows, through a read-only variable, current_screen. A code counts as shown only when its page was seen on the display, and as dismissed when the page was seen to be left. A touch makes the display look at the page at once. A restarted native process has an empty code label, and that is how the update knows the page is to be shown again: a pending code the user did not dismiss comes back after a restart, a dismissed one does not, and the restart handling keeps no state of its own. Without a pending code every display update clears the label and leaves the page, so a call that failed is repeated by the next update. The host label follows the configured URL while the code is pending.
+
+SwitchToScreenIf now checks the current screen and loads the new one under one hold of the lock that the UI tick takes, so a touch cannot open a page between the two.
+
+The code is set on its label directly, because UpdateLabelIfChanged logs the text. It is never written to a log.
+
+The page uses the existing fonts, styles and actions. The host is one line that ends in dots when it is too long, and the labels have the width for the widest code. The screen project and its C code are edited by hand in the form of the committed files, as for the Local Access page.
+
+Tested: Go tests with a recording display for each way an enrollment ends, leaving the page, a hold page, a new code, a changed URL, a native restart with and without a dismissed code, a refused label, a failed screen switch and the log; tests that go through the enrollment state hook, the native restart handler and the touch hook; a test of the screen switch against a touch; a test that reads the page from screens.c and the committed fonts and checks that the widest code and the labels fit 300x240. Not tested: the page on a device, a build of the native library with these changes, and a build of the project in EEZ Studio.
+---
+ cloud_enrollment.go                           |  18 +-
+ cloud_enrollment_display.go                   | 164 +++++
+ cloud_enrollment_display_test.go              | 564 ++++++++++++++++++
+ display.go                                    |  23 +-
+ internal/native/cgo.go                        |   1 -
+ internal/native/cgo_linux_arm.go              |  20 +-
+ internal/native/cgo_other.go                  |   4 +-
+ .../native/cloud_enrollment_screen_test.go    | 231 +++++++
+ internal/native/display.go                    |  39 +-
+ internal/native/display_test.go               |  80 +++
+ internal/native/eez/jetkvm.eez-project        | 520 ++++++++++++++++
+ internal/native/eez/src/ui/screens.c          | 143 +++++
+ internal/native/eez/src/ui/screens.h          |   9 +
+ native.go                                     |   1 +
+ 14 files changed, 1790 insertions(+), 27 deletions(-)
+ create mode 100644 cloud_enrollment_display.go
+ create mode 100644 cloud_enrollment_display_test.go
+ create mode 100644 internal/native/cloud_enrollment_screen_test.go
+ create mode 100644 internal/native/display_test.go
+
+diff --git a/cloud_enrollment.go b/cloud_enrollment.go
+index 4e59ae66..0a4915f8 100644
+--- a/cloud_enrollment.go
++++ b/cloud_enrollment.go
+@@ -135,6 +135,12 @@ func (m *cloudEnrollmentManager) snapshot() CloudEnrollmentState {
+ 	return state
+ }
+ 
++// setState records the state and lets the built-in display follow it. The caller holds mu.
++func (m *cloudEnrollmentManager) setState(state CloudEnrollmentState) {
++	m.state = state
++	requestDisplayUpdate(false, "cloud_enrollment")
++}
++
+ // start asks the cloud for an enrollment. With sendScreen it adds an image of the connected
+ // computer's screen, when there is one.
+ func (m *cloudEnrollmentManager) start(sendScreen bool) (CloudEnrollmentStart, error) {
+@@ -176,7 +182,7 @@ func (m *cloudEnrollmentManager) start(sendScreen bool) (CloudEnrollmentStart, e
+ 	session := &cloudEnrollmentSession{cloudURL: cloudURL, secret: secret, cancel: cancel}
+ 	// Cancel can stop the start while the cloud request is in flight.
+ 	m.current = session
+-	m.state = CloudEnrollmentState{Status: CloudEnrollmentIdle}
++	m.setState(CloudEnrollmentState{Status: CloudEnrollmentIdle})
+ 	m.mu.Unlock()
+ 	localAccessMu.Unlock()
+ 
+@@ -239,12 +245,12 @@ func (m *cloudEnrollmentManager) start(sendScreen bool) (CloudEnrollmentStart, e
+ 		ExpiresAt: expiresAt,
+ 		Interval:  seconds,
+ 	}
+-	m.state = CloudEnrollmentState{
++	m.setState(CloudEnrollmentState{
+ 		Status:     CloudEnrollmentPending,
+ 		UserCode:   created.UserCode,
+ 		ExpiresAt:  &expiresAt,
+ 		ScreenSent: screenSent,
+-	}
++	})
+ 
+ 	m.wg.Add(1)
+ 	go func() {
+@@ -271,7 +277,7 @@ func (m *cloudEnrollmentManager) cancel() {
+ 		m.current.cancel()
+ 		m.current = nil
+ 	}
+-	m.state = CloudEnrollmentState{Status: CloudEnrollmentIdle}
++	m.setState(CloudEnrollmentState{Status: CloudEnrollmentIdle})
+ }
+ 
+ // finish records how the enrollment ended, unless it was cancelled or replaced.
+@@ -285,7 +291,7 @@ func (m *cloudEnrollmentManager) finish(session *cloudEnrollmentSession, state C
+ 	session.cancel()
+ 	m.current = nil
+ 	state.ScreenSent = session.screenSent
+-	m.state = state
++	m.setState(state)
+ }
+ 
+ func (m *cloudEnrollmentManager) fail(session *cloudEnrollmentSession, err error) {
+@@ -408,7 +414,7 @@ func (m *cloudEnrollmentManager) approve(session *cloudEnrollmentSession, secret
+ 
+ 	session.cancel()
+ 	m.current = nil
+-	m.state = CloudEnrollmentState{Status: CloudEnrollmentApproved, ScreenSent: session.screenSent}
++	m.setState(CloudEnrollmentState{Status: CloudEnrollmentApproved, ScreenSent: session.screenSent})
+ 	cloudLogger.Info().Msg("cloud enrollment approved")
+ 	return nil
+ }
+diff --git a/cloud_enrollment_display.go b/cloud_enrollment_display.go
+new file mode 100644
+index 00000000..a154eea2
+--- /dev/null
++++ b/cloud_enrollment_display.go
+@@ -0,0 +1,164 @@
++package kvm
++
++import (
++	"net/url"
++	"sync/atomic"
++
++	"github.com/jetkvm/kvm/internal/native"
++	"github.com/jetkvm/kvm/internal/sync"
++)
++
++const (
++	cloudEnrollmentPage      = "cloud_enrollment_screen"
++	cloudEnrollmentCodeLabel = "cloud_enrollment_code"
++	cloudEnrollmentHostLabel = "cloud_enrollment_host"
++)
++
++// cloudEnrollmentScreenFrom are the screens the enrollment page may replace. A page that
++// waits for a press and hold, and the reboot notice, are left alone.
++var cloudEnrollmentScreenFrom = []string{
++	"home_screen",
++	"no_network_screen",
++	"menu_screen",
++	"menu_advanced_screen",
++	"menu_network_screen",
++	"about_screen",
++	"status_screen",
++}
++
++var (
++	cloudEnrollmentDisplayMu sync.Mutex
++	// cloudEnrollmentShown is the user code whose page the running native process was
++	// seen to show, until the user leaves the page. Empty means none.
++	cloudEnrollmentShown string
++	// cloudEnrollmentDismissed is the user code whose page the user left. It is kept when
++	// the native process restarts.
++	cloudEnrollmentDismissed string
++	// cloudEnrollmentPageUp says, without the lock, that cloudEnrollmentShown is set.
++	cloudEnrollmentPageUp atomic.Bool
++	// cloudEnrollmentTouchQueued says that a touch waits for a look at the page.
++	cloudEnrollmentTouchQueued atomic.Bool
++)
++
++// cloudEnrollmentDisplayHost is where the user enters the code: the host of the cloud app,
++// or of the cloud API when no app URL is set.
++func cloudEnrollmentDisplayHost() string {
++	for _, raw := range []string{config.CloudAppURL, config.CloudURL} {
++		if parsed, err := url.Parse(raw); err == nil && parsed.Host != "" {
++			return parsed.Host
++		}
++	}
++	return ""
++}
++
++// updateCloudEnrollmentDisplay shows the user code while an enrollment waits for approval
++// and returns to the main screen when it ends. It shows the page once for each code, so a
++// user who leaves the page is not brought back to it.
++//
++// The native process is asked what it shows, and nothing is done when it restarts: its code
++// label is empty then, which is how a page that has to be shown again is told from a page
++// the user left.
++func updateCloudEnrollmentDisplay() {
++	cloudEnrollmentDisplayMu.Lock()
++	defer cloudEnrollmentDisplayMu.Unlock()
++
++	// A touch after this point gets its own look at the page.
++	cloudEnrollmentTouchQueued.Store(false)
++
++	userCode := ""
++	if state := cloudEnrollment.getState(); state.Status == CloudEnrollmentPending {
++		userCode = state.UserCode
++	}
++	if userCode == "" {
++		endCloudEnrollmentDisplay()
++		return
++	}
++
++	// The host is read again on every update: the URL can change while the code is pending.
++	nativeInstance.UpdateLabelIfChanged(cloudEnrollmentHostLabel, cloudEnrollmentDisplayHost())
++
++	// The screen is read before the label is set. When the label then turns out to be
++	// unchanged, both answers came from the process that showed the page.
++	screen := nativeInstance.UIGetVar(native.UIVarCurrentScreen)
++
++	// UpdateLabelIfChanged logs the text. The code must not reach a log.
++	changed, err := nativeInstance.UIObjSetLabelText(cloudEnrollmentCodeLabel, userCode)
++	if err != nil {
++		// What the process holds is not known: the next display update finds out.
++		setCloudEnrollmentShown("")
++		displayLogger.Warn().Err(err).Msg("failed to update the cloud enrollment code")
++		return
++	}
++	if changed {
++		// The process did not hold this code: the code is new, or the process restarted
++		// with an empty page. It has not shown this code.
++		setCloudEnrollmentShown("")
++	}
++
++	if userCode == cloudEnrollmentDismissed {
++		return
++	}
++	cloudEnrollmentDismissed = ""
++
++	if cloudEnrollmentShown == userCode {
++		if screen != "" && screen != cloudEnrollmentPage {
++			// The user left the page.
++			cloudEnrollmentDismissed = userCode
++			setCloudEnrollmentShown("")
++		}
++		return
++	}
++
++	nativeInstance.SwitchToScreenIf(cloudEnrollmentPage, cloudEnrollmentScreenFrom)
++	if nativeInstance.UIGetVar(native.UIVarCurrentScreen) != cloudEnrollmentPage {
++		// A page that must not be replaced is open, or the switch failed. The code is not
++		// recorded as shown: the next display update tries again.
++		return
++	}
++	setCloudEnrollmentShown(userCode)
++	noticeDisplay("cloud_enrollment")
++}
++
++// endCloudEnrollmentDisplay removes the code and leaves the page. It keeps no record of
++// what it did: every display update without a pending code repeats both steps, so a step
++// that failed is tried again, and the code is not left on a page whatever happened to the
++// native process. The caller holds cloudEnrollmentDisplayMu.
++func endCloudEnrollmentDisplay() {
++	// Without a code on record this is the repeat that most updates are: not a warning.
++	failed := displayLogger.Debug()
++	if cloudEnrollmentShown != "" || cloudEnrollmentDismissed != "" {
++		failed = displayLogger.Warn()
++	}
++	setCloudEnrollmentShown("")
++	cloudEnrollmentDismissed = ""
++
++	if _, err := nativeInstance.UIObjSetLabelText(cloudEnrollmentCodeLabel, ""); err != nil {
++		failed.Err(err).Msg("failed to remove the cloud enrollment code")
++	}
++
++	// The page is left even when the label was not cleared.
++	mainScreen := "no_network_screen"
++	if networkManager != nil && networkManager.IsUp() {
++		mainScreen = "home_screen"
++	}
++	nativeInstance.SwitchToScreenIf(mainScreen, []string{cloudEnrollmentPage})
++}
++
++// setCloudEnrollmentShown records the code on the display. The caller holds
++// cloudEnrollmentDisplayMu.
++func setCloudEnrollmentShown(userCode string) {
++	cloudEnrollmentShown = userCode
++	cloudEnrollmentPageUp.Store(userCode != "")
++}
++
++// cloudEnrollmentDisplayTouched is called for every touch event. A touch is how the user
++// leaves the page, so the page is looked at right away: a native restart long after the
++// touch must not bring the user back to a page they left.
++func cloudEnrollmentDisplayTouched() {
++	if !cloudEnrollmentPageUp.Load() || !cloudEnrollmentTouchQueued.CompareAndSwap(false, true) {
++		return
++	}
++	if !startDisplayUpdate(updateCloudEnrollmentDisplay) {
++		cloudEnrollmentTouchQueued.Store(false)
++	}
++}
+diff --git a/cloud_enrollment_display_test.go b/cloud_enrollment_display_test.go
+new file mode 100644
+index 00000000..f0e40a3e
+--- /dev/null
++++ b/cloud_enrollment_display_test.go
+@@ -0,0 +1,564 @@
++package kvm
++
++import (
++	"bytes"
++	"errors"
++	"net/http"
++	"slices"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/jetkvm/kvm/internal/native"
++	"github.com/rs/zerolog"
++)
++
++// enrollmentDisplayNative is a display that keeps its labels and its screen.
++type enrollmentDisplayNative struct {
++	native.EmptyNativeInterface
++	mu     sync.Mutex
++	screen string
++	labels map[string]string
++	// logged are the texts that went through a call that logs them.
++	logged   []string
++	labelErr error
++	// switchFails makes the display ignore a screen switch, as when the call does not
++	// reach the native process.
++	switchFails bool
++}
++
++func (n *enrollmentDisplayNative) UIObjSetLabelText(objName string, text string) (bool, error) {
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	if n.labelErr != nil {
++		return false, n.labelErr
++	}
++	changed := n.labels[objName] != text
++	n.labels[objName] = text
++	return changed, nil
++}
++
++func (n *enrollmentDisplayNative) UpdateLabelIfChanged(objName string, newText string) {
++	n.mu.Lock()
++	n.logged = append(n.logged, newText)
++	n.mu.Unlock()
++	_, _ = n.UIObjSetLabelText(objName, newText)
++}
++
++func (n *enrollmentDisplayNative) UIGetVar(name string) string {
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	if name == native.UIVarCurrentScreen {
++		return n.screen
++	}
++	return ""
++}
++
++func (n *enrollmentDisplayNative) SwitchToScreenIf(screenName string, shouldSwitch []string) {
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	if n.switchFails {
++		return
++	}
++	if n.screen == screenName || (len(shouldSwitch) > 0 && !slices.Contains(shouldSwitch, n.screen)) {
++		return
++	}
++	n.screen = screenName
++}
++
++func (n *enrollmentDisplayNative) set(change func(n *enrollmentDisplayNative)) {
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	change(n)
++}
++
++func (n *enrollmentDisplayNative) setScreen(screen string) {
++	n.set(func(n *enrollmentDisplayNative) { n.screen = screen })
++}
++
++// restart is what a restarted native process looks like: an empty page behind the home
++// screen.
++func (n *enrollmentDisplayNative) restart() {
++	n.set(func(n *enrollmentDisplayNative) { n.screen, n.labels = "home_screen", map[string]string{} })
++}
++
++func (n *enrollmentDisplayNative) label(objName string) string {
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	return n.labels[objName]
++}
++
++func (n *enrollmentDisplayNative) shows(screen, code string) bool {
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	return n.screen == screen && n.labels["cloud_enrollment_code"] == code
++}
++
++func (n *enrollmentDisplayNative) expect(t *testing.T, screen, code string) {
++	t.Helper()
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	if n.screen != screen {
++		t.Fatalf("the display shows %q, want %q", n.screen, screen)
++	}
++	if got := n.labels["cloud_enrollment_code"]; got != code {
++		t.Fatalf("the code label is %q, want %q", got, code)
++	}
++}
++
++// expectSoon waits for a display that is updated by the hooks.
++func (n *enrollmentDisplayNative) expectSoon(t *testing.T, screen, code string) {
++	t.Helper()
++	deadline := time.Now().Add(5 * time.Second)
++	for time.Now().Before(deadline) && !n.shows(screen, code) {
++		time.Sleep(5 * time.Millisecond)
++	}
++	n.expect(t, screen, code)
++}
++
++func resetCloudEnrollmentDisplay() {
++	cloudEnrollmentDisplayMu.Lock()
++	defer cloudEnrollmentDisplayMu.Unlock()
++	setCloudEnrollmentShown("")
++	cloudEnrollmentDismissed = ""
++}
++
++// setupCloudEnrollmentDisplayTest gives the enrollment a fake cloud and a fake display on
++// its main screen. The display is not inited, so only the test updates it.
++func setupCloudEnrollmentDisplayTest(t *testing.T) (*fakeEnrollmentCloud, *enrollmentDisplayNative) {
++	t.Helper()
++	useBacklightTestState(t, false, windowsAroundNow(false, false))
++	f := setupCloudEnrollmentTest(t)
++	config.DisplayMaxBrightness = 64
++
++	display := &enrollmentDisplayNative{screen: "no_network_screen", labels: map[string]string{}}
++	previousNative := nativeInstance
++	nativeInstance = display
++	resetCloudEnrollmentDisplay()
++	t.Cleanup(func() {
++		nativeInstance = previousNative
++		resetCloudEnrollmentDisplay()
++	})
++	return f, display
++}
++
++// setupLiveCloudEnrollmentDisplayTest also inits the display, so it is updated by the
++// hooks and not by the test.
++func setupLiveCloudEnrollmentDisplayTest(t *testing.T) (*fakeEnrollmentCloud, *enrollmentDisplayNative) {
++	t.Helper()
++	f, display := setupCloudEnrollmentDisplayTest(t)
++	setDisplayInited(true)
++	t.Cleanup(func() {
++		// No update is started after this, and the running ones end before the display
++		// and the config of the test are taken away.
++		setDisplayInited(false)
++		displayUpdates.Wait()
++	})
++	return f, display
++}
++
++func setDisplayInited(inited bool) {
++	displayUpdateLock.Lock()
++	defer displayUpdateLock.Unlock()
++	displayInited = inited
++}
++
++func startEnrollmentOnDisplay(t *testing.T) {
++	t.Helper()
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
++		t.Fatal(err)
++	}
++	updateCloudEnrollmentDisplay()
++}
++
++// nativeRestartedOnDisplay is a native restart as the display sees it, with the display
++// update that follows it.
++func nativeRestartedOnDisplay(display *enrollmentDisplayNative) {
++	display.restart()
++	configureDisplayOnNativeRestart()
++	updateCloudEnrollmentDisplay()
++}
++
++func TestCloudEnrollmentDisplayShowsThePendingCode(t *testing.T) {
++	_, display := setupCloudEnrollmentDisplayTest(t)
++	config.CloudAppURL = "https://app.example.com/devices"
++
++	updateCloudEnrollmentDisplay()
++	display.expect(t, "no_network_screen", "")
++
++	startEnrollmentOnDisplay(t)
++	display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++	if host := display.label("cloud_enrollment_host"); host != "app.example.com" {
++		t.Fatalf("the host label is %q, want the host of the cloud app", host)
++	}
++}
++
++func TestCloudEnrollmentDisplayHost(t *testing.T) {
++	previousConfig := config
++	t.Cleanup(func() { config = previousConfig })
++
++	for _, c := range []struct{ appURL, cloudURL, want string }{
++		{"https://app.example.com", "https://api.example.com", "app.example.com"},
++		{"https://app.example.com:8443/path", "https://api.example.com", "app.example.com:8443"},
++		{"", "https://api.example.com/v1", "api.example.com"},
++		{"not a url", "https://api.example.com", "api.example.com"},
++		{"", "", ""},
++	} {
++		config = &Config{CloudAppURL: c.appURL, CloudURL: c.cloudURL}
++		if got := cloudEnrollmentDisplayHost(); got != c.want {
++			t.Errorf("app %q, cloud %q: host %q, want %q", c.appURL, c.cloudURL, got, c.want)
++		}
++	}
++}
++
++func TestCloudEnrollmentDisplayWakesTheBacklight(t *testing.T) {
++	setupCloudEnrollmentDisplayTest(t)
++	config.DisplayDimAfterSec = 120
++	config.DisplayOffAfterSec = 1800
++
++	backlightLock.Lock()
++	backlightWokeAt = time.Now().Add(-time.Hour)
++	backlightLock.Unlock()
++	if level := backlightLevelAfterTimer(); level != 0 {
++		t.Fatalf("the idle display has brightness %d, want 0", level)
++	}
++
++	startEnrollmentOnDisplay(t)
++	if level := backlightLevelAfterTimer(); level != 64 {
++		t.Fatalf("a pending enrollment gave brightness %d, want 64", level)
++	}
++}
++
++func TestCloudEnrollmentDisplayReturnsWhenTheEnrollmentEnds(t *testing.T) {
++	approved := approvedAnswer("device-token", "audience:subject")
++	for name, c := range map[string]struct {
++		answers []fakeEnrollmentAnswer
++		end     func()
++		want    CloudEnrollmentStatus
++	}{
++		"approved":  {answers: approved, want: CloudEnrollmentApproved},
++		"rejected":  {answers: []fakeEnrollmentAnswer{{http.StatusOK, map[string]any{"status": "rejected"}}}, want: CloudEnrollmentRejected},
++		"failed":    {answers: []fakeEnrollmentAnswer{{http.StatusNotFound, nil}}, want: CloudEnrollmentFailed},
++		"cancelled": {end: func() { _ = rpcCancelCloudEnrollment() }, want: CloudEnrollmentIdle},
++	} {
++		t.Run(name, func(t *testing.T) {
++			f, display := setupCloudEnrollmentDisplayTest(t)
++			// The poll waits until the code is on the display.
++			f.pollBlock = make(chan struct{})
++			if c.answers != nil {
++				f.answers = c.answers
++			}
++
++			startEnrollmentOnDisplay(t)
++			display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++
++			close(f.pollBlock)
++			if c.end != nil {
++				c.end()
++			}
++			waitForEnrollmentStatus(t, c.want)
++			updateCloudEnrollmentDisplay()
++			display.expect(t, "no_network_screen", "")
++		})
++	}
++}
++
++func TestCloudEnrollmentDisplayReturnsWhenTheEnrollmentExpires(t *testing.T) {
++	f, display := setupCloudEnrollmentDisplayTest(t)
++	f.lifetime = 300 * time.Millisecond
++
++	startEnrollmentOnDisplay(t)
++	display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++
++	waitForEnrollmentStatus(t, CloudEnrollmentExpired)
++	updateCloudEnrollmentDisplay()
++	display.expect(t, "no_network_screen", "")
++}
++
++func TestCloudEnrollmentDisplayLetsTheUserLeaveThePage(t *testing.T) {
++	_, display := setupCloudEnrollmentDisplayTest(t)
++
++	startEnrollmentOnDisplay(t)
++	display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++
++	// A display update for another reason keeps the page.
++	updateDisplay()
++	display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++
++	// The back caret and the swipe load the main screen. Later updates leave the user there.
++	display.setScreen("no_network_screen")
++	updateDisplay()
++	display.expect(t, "no_network_screen", "BCDF-GHJK")
++	if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentPending {
++		t.Fatalf("leaving the page made the enrollment %q", state.Status)
++	}
++
++	// When it ends, a user who is on another page stays there.
++	display.setScreen("menu_screen")
++	_ = rpcCancelCloudEnrollment()
++	updateCloudEnrollmentDisplay()
++	display.expect(t, "menu_screen", "")
++}
++
++func TestCloudEnrollmentDisplayLeavesAHoldPageAlone(t *testing.T) {
++	_, display := setupCloudEnrollmentDisplayTest(t)
++	display.setScreen("reset_config_screen")
++
++	startEnrollmentOnDisplay(t)
++	display.expect(t, "reset_config_screen", "BCDF-GHJK")
++	updateCloudEnrollmentDisplay()
++	display.expect(t, "reset_config_screen", "BCDF-GHJK")
++
++	// The page was not shown, so the code is still to be shown when the user leaves the
++	// hold page.
++	display.setScreen("menu_screen")
++	updateCloudEnrollmentDisplay()
++	display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++}
++
++func TestCloudEnrollmentDisplayHostFollowsTheConfiguredURL(t *testing.T) {
++	_, display := setupCloudEnrollmentDisplayTest(t)
++	config.CloudAppURL = "https://app.example.com"
++
++	startEnrollmentOnDisplay(t)
++	display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++
++	config.CloudAppURL = "https://console.example.net:8443"
++	updateCloudEnrollmentDisplay()
++	display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++	if host := display.label("cloud_enrollment_host"); host != "console.example.net:8443" {
++		t.Fatalf("the host label is %q, want the host of the new cloud app URL", host)
++	}
++
++	// It also follows the URL for a user who left the page.
++	display.setScreen("no_network_screen")
++	updateCloudEnrollmentDisplay()
++	config.CloudAppURL = "https://app.example.org"
++	updateCloudEnrollmentDisplay()
++	display.expect(t, "no_network_screen", "BCDF-GHJK")
++	if host := display.label("cloud_enrollment_host"); host != "app.example.org" {
++		t.Fatalf("the host label is %q, want the host of the new cloud app URL", host)
++	}
++}
++
++func TestCloudEnrollmentDisplayShowsTheCodeOfANewEnrollment(t *testing.T) {
++	f, display := setupCloudEnrollmentDisplayTest(t)
++
++	startEnrollmentOnDisplay(t)
++	display.setScreen("home_screen")
++
++	// The display did not see the first enrollment end before the second one started.
++	_ = rpcCancelCloudEnrollment()
++	f.mu.Lock()
++	f.userCode = "LMNP-QRST"
++	f.mu.Unlock()
++	startEnrollmentOnDisplay(t)
++	display.expect(t, cloudEnrollmentPage, "LMNP-QRST")
++}
++
++func TestCloudEnrollmentDisplayTriesAgainAfterAFailedUpdate(t *testing.T) {
++	_, display := setupCloudEnrollmentDisplayTest(t)
++	display.labelErr = errors.New("native process is not running")
++
++	startEnrollmentOnDisplay(t)
++	display.expect(t, "no_network_screen", "")
++
++	display.set(func(n *enrollmentDisplayNative) { n.labelErr = nil })
++	updateCloudEnrollmentDisplay()
++	display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++}
++
++func TestCloudEnrollmentDisplayLeavesThePageWhenTheLabelIsNotCleared(t *testing.T) {
++	_, display := setupCloudEnrollmentDisplayTest(t)
++
++	startEnrollmentOnDisplay(t)
++	display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++
++	// The code cannot be removed, so at least the page that shows it is left.
++	display.set(func(n *enrollmentDisplayNative) { n.labelErr = errors.New("native process is not running") })
++	_ = rpcCancelCloudEnrollment()
++	updateCloudEnrollmentDisplay()
++	display.expect(t, "no_network_screen", "BCDF-GHJK")
++
++	display.set(func(n *enrollmentDisplayNative) { n.labelErr = nil })
++	updateCloudEnrollmentDisplay()
++	display.expect(t, "no_network_screen", "")
++}
++
++func TestCloudEnrollmentDisplayTriesAgainToLeaveThePage(t *testing.T) {
++	_, display := setupCloudEnrollmentDisplayTest(t)
++
++	startEnrollmentOnDisplay(t)
++	display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++
++	display.set(func(n *enrollmentDisplayNative) { n.switchFails = true })
++	_ = rpcCancelCloudEnrollment()
++	updateCloudEnrollmentDisplay()
++	display.expect(t, cloudEnrollmentPage, "")
++
++	display.set(func(n *enrollmentDisplayNative) { n.switchFails = false })
++	updateCloudEnrollmentDisplay()
++	display.expect(t, "no_network_screen", "")
++}
++
++func TestCloudEnrollmentDisplayTriesAgainToShowThePage(t *testing.T) {
++	_, display := setupCloudEnrollmentDisplayTest(t)
++
++	display.set(func(n *enrollmentDisplayNative) { n.switchFails = true })
++	startEnrollmentOnDisplay(t)
++	display.expect(t, "no_network_screen", "BCDF-GHJK")
++
++	display.set(func(n *enrollmentDisplayNative) { n.switchFails = false })
++	updateCloudEnrollmentDisplay()
++	display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++}
++
++func TestCloudEnrollmentDisplayShowsTheCodeAgainAfterANativeRestart(t *testing.T) {
++	_, display := setupCloudEnrollmentDisplayTest(t)
++
++	startEnrollmentOnDisplay(t)
++	display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++
++	nativeRestartedOnDisplay(display)
++	display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++
++	// The page is the user's to leave again.
++	display.setScreen("home_screen")
++	updateCloudEnrollmentDisplay()
++	updateCloudEnrollmentDisplay()
++	display.expect(t, "home_screen", "BCDF-GHJK")
++}
++
++func TestCloudEnrollmentDisplayKeepsADismissedCodeAwayAfterANativeRestart(t *testing.T) {
++	_, display := setupCloudEnrollmentDisplayTest(t)
++
++	startEnrollmentOnDisplay(t)
++	display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++
++	// The user leaves the page, and a display update sees it.
++	display.setScreen("no_network_screen")
++	updateCloudEnrollmentDisplay()
++
++	nativeRestartedOnDisplay(display)
++	display.expect(t, "home_screen", "BCDF-GHJK")
++	nativeRestartedOnDisplay(display)
++	display.expect(t, "home_screen", "BCDF-GHJK")
++
++	// When it ends, the code is removed from the page nobody looks at.
++	_ = rpcCancelCloudEnrollment()
++	updateCloudEnrollmentDisplay()
++	display.expect(t, "home_screen", "")
++}
++
++// The restart is handled on its own goroutine, so a display update can reach the new
++// process first. An enrollment that ended still leaves the page and takes its code along.
++func TestCloudEnrollmentDisplayEndsAfterALateNativeRestartHandling(t *testing.T) {
++	_, display := setupCloudEnrollmentDisplayTest(t)
++
++	// The process restarts, and a display update writes the code of a new enrollment
++	// into it before the restart is handled.
++	display.restart()
++	startEnrollmentOnDisplay(t)
++	display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++
++	_ = rpcCancelCloudEnrollment()
++	configureDisplayOnNativeRestart()
++	updateCloudEnrollmentDisplay()
++	display.expect(t, "no_network_screen", "")
++}
++
++// A touch is how the user leaves the page. It is noticed at once, so a native restart
++// with no display update in between does not bring the page back.
++func TestCloudEnrollmentDisplayNoticesATouchThatLeavesThePage(t *testing.T) {
++	_, display := setupLiveCloudEnrollmentDisplayTest(t)
++
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
++		t.Fatal(err)
++	}
++	display.expectSoon(t, cloudEnrollmentPage, "BCDF-GHJK")
++	displayUpdates.Wait()
++
++	// A touch that stays on the page changes nothing.
++	cloudEnrollmentDisplayTouched()
++	displayUpdates.Wait()
++	display.restart()
++	configureDisplayOnNativeRestart()
++	display.expectSoon(t, cloudEnrollmentPage, "BCDF-GHJK")
++	displayUpdates.Wait()
++
++	display.setScreen("no_network_screen")
++	cloudEnrollmentDisplayTouched()
++	displayUpdates.Wait()
++
++	display.restart()
++	configureDisplayOnNativeRestart()
++	displayUpdates.Wait()
++	display.expect(t, "no_network_screen", "BCDF-GHJK")
++}
++
++// The next two tests do not update the display themselves: they fail when the enrollment
++// state or the native restart no longer leads to a display update.
++func TestCloudEnrollmentStateChangeUpdatesTheDisplay(t *testing.T) {
++	_, display := setupLiveCloudEnrollmentDisplayTest(t)
++
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
++		t.Fatal(err)
++	}
++	display.expectSoon(t, cloudEnrollmentPage, "BCDF-GHJK")
++
++	_ = rpcCancelCloudEnrollment()
++	display.expectSoon(t, "no_network_screen", "")
++}
++
++func TestNativeRestartShowsTheCloudEnrollmentCodeAgain(t *testing.T) {
++	_, display := setupLiveCloudEnrollmentDisplayTest(t)
++
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
++		t.Fatal(err)
++	}
++	display.expectSoon(t, cloudEnrollmentPage, "BCDF-GHJK")
++	displayUpdates.Wait()
++
++	display.restart()
++	configureDisplayOnNativeRestart()
++	display.expectSoon(t, cloudEnrollmentPage, "BCDF-GHJK")
++}
++
++func TestCloudEnrollmentDisplayKeepsTheCodeOutOfTheLog(t *testing.T) {
++	f, display := setupCloudEnrollmentDisplayTest(t)
++	f.pollBlock = make(chan struct{})
++	f.answers = []fakeEnrollmentAnswer{{http.StatusNotFound, nil}}
++
++	var logged bytes.Buffer
++	previousDisplayLogger, previousCloudLogger := displayLogger, cloudLogger
++	logger := zerolog.New(&logged).Level(zerolog.TraceLevel)
++	displayLogger, cloudLogger = &logger, &logger
++	t.Cleanup(func() { displayLogger, cloudLogger = previousDisplayLogger, previousCloudLogger })
++
++	// A display that refuses the label is the one case that logs.
++	display.labelErr = errors.New("native process is not running")
++	startEnrollmentOnDisplay(t)
++	display.set(func(n *enrollmentDisplayNative) { n.labelErr = nil })
++	updateCloudEnrollmentDisplay()
++	display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++
++	close(f.pollBlock)
++	waitForEnrollmentStatus(t, CloudEnrollmentFailed)
++	updateCloudEnrollmentDisplay()
++	expectPollEnded(t)
++
++	if !strings.Contains(logged.String(), "failed to update the cloud enrollment code") {
++		t.Fatalf("the refused label was not logged: %s", logged.String())
++	}
++	if strings.Contains(logged.String(), "BCDF") {
++		t.Fatalf("the log holds the code: %s", logged.String())
++	}
++	display.mu.Lock()
++	defer display.mu.Unlock()
++	for _, text := range display.logged {
++		if strings.Contains(text, "BCDF") {
++			t.Fatalf("the code went through a call that logs its text: %q", text)
++		}
++	}
++}
+diff --git a/display.go b/display.go
+index 1977f4b9..2bc562ce 100644
+--- a/display.go
++++ b/display.go
+@@ -82,6 +82,7 @@ func updateDisplay() {
+ 		nativeInstance.UISetVar("main_screen", "no_network_screen")
+ 		nativeInstance.SwitchToScreenIf("no_network_screen", []string{"home_screen", "boot_screen"})
+ 	}
++	updateCloudEnrollmentDisplay()
+ 
+ 	if cloudConnectionState == CloudConnectionStateNotConfigured {
+ 		_, _ = nativeInstance.UIObjHide("cloud_status_icon")
+@@ -176,24 +177,38 @@ var (
+ 	displayInited     = false
+ 	displayUpdateLock = sync.Mutex{}
+ 	waitDisplayUpdate = sync.Mutex{}
++	// displayUpdates are the updates that have not ended yet.
++	displayUpdates sync.WaitGroup
+ )
+ 
+-func requestDisplayUpdate(shouldWakeDisplay bool, reason string) {
++// startDisplayUpdate runs update on its own goroutine, unless the display is not inited.
++func startDisplayUpdate(update func()) bool {
+ 	displayUpdateLock.Lock()
+ 	defer displayUpdateLock.Unlock()
+ 
+ 	if !displayInited {
+-		displayLogger.Info().Msg("display not inited, skipping updates")
+-		return
++		return false
+ 	}
++	displayUpdates.Add(1)
+ 	go func() {
++		defer displayUpdates.Done()
++		update()
++	}()
++	return true
++}
++
++func requestDisplayUpdate(shouldWakeDisplay bool, reason string) {
++	started := startDisplayUpdate(func() {
+ 		if shouldWakeDisplay {
+ 			noticeDisplay(reason)
+ 		}
+ 		displayLogger.Debug().Msg("display updating")
+ 		// TODO: only run once regardless how many pending updates
+ 		updateDisplay()
+-	}()
++	})
++	if !started {
++		displayLogger.Info().Msg("display not inited, skipping updates")
++	}
+ }
+ 
+ func waitCtrlAndRequestDisplayUpdate(shouldWakeDisplay bool, reason string) {
+diff --git a/internal/native/cgo.go b/internal/native/cgo.go
+index 29b1b1c9..d67eb1ec 100644
+--- a/internal/native/cgo.go
++++ b/internal/native/cgo.go
+@@ -7,7 +7,6 @@ var (
+ 	_ func() uint32                      = uiTick
+ 	_ func(string, string)               = uiSetVar
+ 	_ func(string) string                = uiGetVar
+-	_ func(string)                       = uiSwitchToScreen
+ 	_ func() string                      = uiGetCurrentScreen
+ 	_ func(string, string) (bool, error) = uiObjAddState
+ 	_ func(string, string) (bool, error) = uiObjClearState
+diff --git a/internal/native/cgo_linux_arm.go b/internal/native/cgo_linux_arm.go
+index e009cd95..242ac4c8 100644
+--- a/internal/native/cgo_linux_arm.go
++++ b/internal/native/cgo_linux_arm.go
+@@ -291,13 +291,19 @@ func uiGetVar(name string) string {
+ 	return C.GoString(C.jetkvm_ui_get_var(nameCStr))
+ }
+ 
+-func uiSwitchToScreen(screen string) {
+-	cgoLock.Lock()
+-	defer cgoLock.Unlock()
+-
+-	screenCStr := C.CString(screen)
+-	defer C.free(unsafe.Pointer(screenCStr))
+-	C.jetkvm_ui_load_screen(screenCStr)
++// uiSwitchToScreenIf checks the current screen and loads the new one under one hold of
++// cgoLock, which uiTick takes to handle a touch.
++func uiSwitchToScreenIf(screen string, shouldSwitch []string) (from string, switched bool) {
++	return switchScreenIf(&cgoLock,
++		func() string {
++			return C.GoString(C.jetkvm_ui_get_current_screen())
++		},
++		func(name string) {
++			nameCStr := C.CString(name)
++			defer C.free(unsafe.Pointer(nameCStr))
++			C.jetkvm_ui_load_screen(nameCStr)
++		},
++		screen, shouldSwitch)
+ }
+ 
+ func uiGetCurrentScreen() string {
+diff --git a/internal/native/cgo_other.go b/internal/native/cgo_other.go
+index 628194e6..f463e8e1 100644
+--- a/internal/native/cgo_other.go
++++ b/internal/native/cgo_other.go
+@@ -28,7 +28,9 @@ func uiGetVar(name string) string {
+ 	return ""
+ }
+ 
+-func uiSwitchToScreen(screen string) {}
++func uiSwitchToScreenIf(screen string, shouldSwitch []string) (from string, switched bool) {
++	return "", false
++}
+ 
+ func uiGetCurrentScreen() string {
+ 	return ""
+diff --git a/internal/native/cloud_enrollment_screen_test.go b/internal/native/cloud_enrollment_screen_test.go
+new file mode 100644
+index 00000000..bda8a7b9
+--- /dev/null
++++ b/internal/native/cloud_enrollment_screen_test.go
+@@ -0,0 +1,231 @@
++package native
++
++import (
++	"os"
++	"regexp"
++	"strconv"
++	"strings"
++	"testing"
++)
++
++// uiFont holds the metrics of a committed LVGL font: the advance of each glyph and the
++// kerning of each pair, in 1/16 pixel, as lv_font_fmt_txt reads them.
++type uiFont struct {
++	advance    []int
++	kerning    map[[2]int]int
++	kernScale  int
++	lineHeight int
++}
++
++func readUIFont(t *testing.T, name string) uiFont {
++	t.Helper()
++	source := readUISource(t, "fonts/"+name+".c")
++	font := uiFont{
++		kerning:    map[[2]int]int{},
++		kernScale:  cInt(t, source, `\.kern_scale = (\d+)`),
++		lineHeight: cInt(t, source, `\.line_height = (\d+)`),
++	}
++	// The glyphs start at the space, as the one character map of these fonts says.
++	if !strings.Contains(source, ".range_start = 32, .range_length = 95, .glyph_id_start = 1,") {
++		t.Fatalf("%s has another character map than the one this test reads", name)
++	}
++	for _, match := range regexp.MustCompile(`\.adv_w = (\d+)`).FindAllStringSubmatch(source, -1) {
++		advance, _ := strconv.Atoi(match[1])
++		font.advance = append(font.advance, advance)
++	}
++	pairs := cInts(t, source, "kern_pair_glyph_ids[] =")
++	values := cInts(t, source, "kern_pair_values[] =")
++	if len(pairs) != 2*len(values) {
++		t.Fatalf("%s has %d kerning pairs for %d values", name, len(pairs)/2, len(values))
++	}
++	for i, value := range values {
++		font.kerning[[2]int{pairs[2*i], pairs[2*i+1]}] = value
++	}
++	return font
++}
++
++// glyphWidth is the width LVGL gives a character that is followed by next (0 for none).
++func (f uiFont) glyphWidth(char, next byte) int {
++	glyph := int(char) - 32 + 1
++	kerning := 0
++	if next != 0 {
++		kerning = (f.kerning[[2]int{glyph, int(next) - 32 + 1}] * f.kernScale) >> 4
++	}
++	return (f.advance[glyph] + kerning + 8) >> 4
++}
++
++func readUISource(t *testing.T, name string) string {
++	t.Helper()
++	source, err := os.ReadFile("eez/src/ui/" + name)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return string(source)
++}
++
++func cInt(t *testing.T, source, pattern string) int {
++	t.Helper()
++	match := regexp.MustCompile(pattern).FindStringSubmatch(source)
++	if match == nil {
++		t.Fatalf("%q is not in the source", pattern)
++	}
++	value, _ := strconv.Atoi(match[1])
++	return value
++}
++
++// cInts reads the numbers of the array that is declared with the given text.
++func cInts(t *testing.T, source, declaration string) []int {
++	t.Helper()
++	_, rest, found := strings.Cut(source, declaration)
++	if !found {
++		t.Fatalf("%q is not in the source", declaration)
++	}
++	_, rest, _ = strings.Cut(rest, "{")
++	body, _, _ := strings.Cut(rest, "}")
++	var values []int
++	for _, number := range regexp.MustCompile(`-?\d+`).FindAllString(body, -1) {
++		value, _ := strconv.Atoi(number)
++		values = append(values, value)
++	}
++	return values
++}
++
++// uiObject is one object of a screen in screens.c, with what the screen sets on it.
++type uiObject struct {
++	parent        *uiObject
++	depth         int
++	name          string
++	width, height string
++	pad           map[string]int
++	longMode      string
++}
++
++// readUIScreen reads the objects of a screen from the function that creates it. Each
++// object is created in a block of its own inside the block of its parent.
++func readUIScreen(t *testing.T, screen string) map[string]*uiObject {
++	t.Helper()
++	_, body, found := strings.Cut(readUISource(t, "screens.c"), "void create_screen_"+screen+"() {")
++	if !found {
++		t.Fatalf("screens.c does not create %s", screen)
++	}
++	body, _, _ = strings.Cut(body, "\nvoid ")
++
++	var (
++		named   = map[string]*uiObject{}
++		current *uiObject
++		depth   = 1
++		set     = regexp.MustCompile(`^lv_obj_set_style_pad_(left|right|top|bottom)\(obj, (\d+),`)
++		size    = regexp.MustCompile(`^lv_obj_set_size\(obj, (.+), ([^,]+)\);$`)
++		name    = regexp.MustCompile(`^objects\.(\w+) = obj;$`)
++		long    = regexp.MustCompile(`^lv_label_set_long_mode\(obj, (\w+)\);$`)
++	)
++	for _, line := range strings.Split(body, "\n") {
++		line = strings.TrimSpace(line)
++		depth -= strings.Count(line, "}")
++		for current != nil && current.depth > depth {
++			current = current.parent
++		}
++		switch {
++		case strings.HasPrefix(line, "lv_obj_t *obj = "):
++			current = &uiObject{parent: current, depth: depth, pad: map[string]int{}}
++		case current == nil:
++		case set.MatchString(line):
++			match := set.FindStringSubmatch(line)
++			current.pad[match[1]], _ = strconv.Atoi(match[2])
++		case size.MatchString(line):
++			match := size.FindStringSubmatch(line)
++			current.width, current.height = match[1], match[2]
++		case name.MatchString(line):
++			current.name = name.FindStringSubmatch(line)[1]
++			named[current.name] = current
++		case long.MatchString(line):
++			current.longMode = long.FindStringSubmatch(line)[1]
++		}
++		depth += strings.Count(line, "{")
++	}
++	return named
++}
++
++// The page is 300x240 and has no room to spare: the code is set in the 30 pixel font and
++// must stay on one line, and a long host must not push it off the page.
++func TestCloudEnrollmentScreenFitsTheDisplay(t *testing.T) {
++	objects := readUIScreen(t, "cloud_enrollment_screen")
++	screen, container := objects["cloud_enrollment_screen"], objects["cloud_enrollment_container"]
++	host, code := objects["cloud_enrollment_host"], objects["cloud_enrollment_code"]
++	if screen == nil || container == nil || host == nil || code == nil {
++		t.Fatal("the screen, its container or its labels are not in screens.c")
++	}
++	if screen.width != "300" || screen.height != "240" {
++		t.Fatalf("the screen is %sx%s, want 300x240", screen.width, screen.height)
++	}
++
++	// The padding of the screen comes from its style. A rotated display swaps left and
++	// right, which leaves the same width.
++	_, style, _ := strings.Cut(readUISource(t, "styles.c"), "void init_style_flex_screen_MAIN_DEFAULT(lv_style_t *style) {")
++	style, _, _ = strings.Cut(style, "}")
++	width := 300 - cInt(t, style, `lv_style_set_pad_left\(style, (\d+)\)`) - cInt(t, style, `lv_style_set_pad_right\(style, (\d+)\)`)
++	height := 240 - cInt(t, style, `lv_style_set_pad_top\(style, (\d+)\)`) - cInt(t, style, `lv_style_set_pad_bottom\(style, (\d+)\)`)
++
++	// Every object between the screen and the code takes the whole width of its parent,
++	// less its own padding.
++	if code.width != "LV_PCT(100)" {
++		t.Fatalf("the code label is %s wide, want the whole width", code.width)
++	}
++	for object := code.parent; object != screen; object = object.parent {
++		if object == nil {
++			t.Fatal("the code label is not on the screen")
++		}
++		if object.width != "LV_PCT(100)" {
++			t.Fatalf("an object around the code label is %s wide, want the whole width", object.width)
++		}
++		width -= object.pad["left"] + object.pad["right"]
++	}
++
++	// The widest code any enrollment can show: for each place, the widest way to get
++	// there, with the kerning of each pair.
++	const alphabet = "BCDFGHJKLMNPQRSTVWXZ"
++	bold := readUIFont(t, "ui_font_font_bold30")
++	widest := map[byte]int{}
++	for i := 0; i < len(alphabet); i++ {
++		widest[alphabet[i]] = 0
++	}
++	for _, place := range "XXX-XXXX" {
++		chars := alphabet
++		if place == '-' {
++			chars = "-"
++		}
++		next := map[byte]int{}
++		for i := 0; i < len(chars); i++ {
++			for previous, before := range widest {
++				next[chars[i]] = max(next[chars[i]], before+bold.glyphWidth(previous, chars[i]))
++			}
++		}
++		widest = next
++	}
++	codeWidth := 0
++	for last, before := range widest {
++		codeWidth = max(codeWidth, before+bold.glyphWidth(last, 0))
++	}
++	if codeWidth > width {
++		t.Errorf("the widest code needs %d pixels and the label has %d", codeWidth, width)
++	}
++
++	// The host is one line that ends in dots when it is too long, so its height is known.
++	book := readUIFont(t, "ui_font_font_book18")
++	hostHeight, err := strconv.Atoi(host.height)
++	if host.longMode != "LV_LABEL_LONG_DOT" || err != nil || hostHeight < book.lineHeight || hostHeight >= 2*book.lineHeight {
++		t.Errorf("the host label has long mode %q and height %s, want one line of %d pixels that ends in dots",
++			host.longMode, host.height, book.lineHeight)
++	}
++
++	// The headline, the host and the code fit in the container without scrolling. The
++	// rows between them come from the theme and are not counted: they have the rest.
++	if container.height != "LV_PCT(80)" || code.height != "LV_SIZE_CONTENT" {
++		t.Fatalf("the container is %s high and the code label %s: this test reads another layout", container.height, code.height)
++	}
++	headline := readUIFont(t, "ui_font_font_book20")
++	labels := headline.lineHeight + hostHeight + code.pad["top"] + bold.lineHeight
++	if room := height * 80 / 100; labels > room {
++		t.Errorf("the labels need %d pixels and the container has %d", labels, room)
++	}
++}
+diff --git a/internal/native/display.go b/internal/native/display.go
+index d63ad5f9..7b540cbf 100644
+--- a/internal/native/display.go
++++ b/internal/native/display.go
+@@ -2,9 +2,14 @@ package native
+ 
+ import (
+ 	"slices"
++	"sync"
+ 	"time"
+ )
+ 
++// UIVarCurrentScreen is a read-only variable that is not in the UI project: the name of
++// the screen on the display. It is empty when the screen has no name.
++const UIVarCurrentScreen = "current_screen"
++
+ func (n *Native) setUIVars() {
+ 	uiSetVar("app_version", n.appVersion.String())
+ 	uiSetVar("system_version", n.systemVersion.String())
+@@ -57,6 +62,9 @@ func (n *Native) UISetVar(name string, value string) {
+ 
+ // UIGetVar gets the variable
+ func (n *Native) UIGetVar(name string) string {
++	if name == UIVarCurrentScreen {
++		return uiGetCurrentScreen()
++	}
+ 	return uiGetVar(name)
+ }
+ 
+@@ -141,18 +149,33 @@ func (n *Native) UpdateLabelAndChangeVisibility(objName string, newText string)
+ 	}
+ }
+ 
++// switchScreenIf loads screenName unless it is the current screen, or shouldSwitch is not
++// empty and leaves the current screen out. It holds lock from the check to the load. The
++// UI tick handles a touch under the same lock, so a touch cannot open another screen
++// between the two.
++func switchScreenIf(lock sync.Locker, current func() string, load func(string), screenName string, shouldSwitch []string) (from string, switched bool) {
++	lock.Lock()
++	defer lock.Unlock()
++
++	from = current()
++	if from == screenName {
++		return from, false
++	}
++	if len(shouldSwitch) > 0 && !slices.Contains(shouldSwitch, from) {
++		return from, false
++	}
++	load(screenName)
++	return from, true
++}
++
+ // SwitchToScreenIf switches to the screen if the screen name is different from the current screen and the screen name is in the shouldSwitch list
+ func (n *Native) SwitchToScreenIf(screenName string, shouldSwitch []string) {
+-	currentScreen := uiGetCurrentScreen()
+-	if currentScreen == screenName {
+-		return
+-	}
+-	if len(shouldSwitch) > 0 && !slices.Contains(shouldSwitch, currentScreen) {
++	currentScreen, switched := uiSwitchToScreenIf(screenName, shouldSwitch)
++	if switched {
++		n.lD.Info().Str("from", currentScreen).Str("to", screenName).Msg("switched screen")
++	} else if currentScreen != screenName {
+ 		n.lD.Trace().Str("from", currentScreen).Str("to", screenName).Msg("skipping screen switch")
+-		return
+ 	}
+-	n.lD.Info().Str("from", currentScreen).Str("to", screenName).Msg("switching screen")
+-	uiSwitchToScreen(screenName)
+ }
+ 
+ // SwitchToScreenIfDifferent switches to the screen if the screen name is different from the current screen
+diff --git a/internal/native/display_test.go b/internal/native/display_test.go
+new file mode 100644
+index 00000000..d2fa83ab
+--- /dev/null
++++ b/internal/native/display_test.go
+@@ -0,0 +1,80 @@
++package native
++
++import (
++	"sync"
++	"testing"
++	"time"
++)
++
++// yieldingLock lets a waiting goroutine in each time it is released.
++type yieldingLock struct {
++	sync.Mutex
++}
++
++func (l *yieldingLock) Unlock() {
++	l.Mutex.Unlock()
++	time.Sleep(20 * time.Millisecond)
++}
++
++func TestSwitchScreenIf(t *testing.T) {
++	for _, c := range []struct {
++		current      string
++		screen       string
++		shouldSwitch []string
++		want         bool
++	}{
++		{"home_screen", "cloud_enrollment_screen", []string{"home_screen", "menu_screen"}, true},
++		{"reset_config_screen", "cloud_enrollment_screen", []string{"home_screen", "menu_screen"}, false},
++		{"cloud_enrollment_screen", "cloud_enrollment_screen", []string{"home_screen"}, false},
++		{"cloud_enrollment_screen", "cloud_enrollment_screen", nil, false},
++		{"reset_config_screen", "rebooting_screen", nil, true},
++		{"", "home_screen", []string{"boot_screen"}, false},
++	} {
++		screen := c.current
++		from, switched := switchScreenIf(&sync.Mutex{},
++			func() string { return screen },
++			func(name string) { screen = name },
++			c.screen, c.shouldSwitch)
++		if from != c.current || switched != c.want {
++			t.Errorf("from %q to %q if %v: got from %q, switched %v, want switched %v",
++				c.current, c.screen, c.shouldSwitch, from, switched, c.want)
++		}
++		if want := map[bool]string{true: c.screen, false: c.current}[c.want]; screen != want {
++			t.Errorf("from %q to %q if %v: the screen is %q, want %q", c.current, c.screen, c.shouldSwitch, screen, want)
++		}
++	}
++}
++
++// A touch is handled under the lock of the UI. One that arrives while the switch looks at
++// the screen must wait until the switch is over, so the page it opens is not replaced.
++func TestSwitchScreenIfLeavesNoGapForATouch(t *testing.T) {
++	var lock yieldingLock
++	screen := "home_screen"
++	touched := make(chan struct{})
++
++	current := func() string {
++		go func() {
++			lock.Lock()
++			screen = "reset_config_screen"
++			lock.Unlock()
++			close(touched)
++		}()
++		return screen
++	}
++	load := func(name string) { screen = name }
++
++	if _, switched := switchScreenIf(&lock, current, load, "cloud_enrollment_screen", []string{"home_screen"}); !switched {
++		t.Fatal("the switch from the home screen did not happen")
++	}
++	select {
++	case <-touched:
++	case <-time.After(5 * time.Second):
++		t.Fatal("the touch was not handled")
++	}
++
++	lock.Lock()
++	defer lock.Unlock()
++	if screen != "reset_config_screen" {
++		t.Fatalf("the display shows %q: the switch replaced the page the touch opened", screen)
++	}
++}
+diff --git a/internal/native/eez/jetkvm.eez-project b/internal/native/eez/jetkvm.eez-project
+index 4faac055..c73e8d37 100644
+--- a/internal/native/eez/jetkvm.eez-project
++++ b/internal/native/eez/jetkvm.eez-project
+@@ -9719,6 +9719,526 @@
+       "isUsedAsUserWidget": false,
+       "createAtStart": true,
+       "deleteOnScreenUnload": false
++    },
++    {
++      "objID": "3a255302-1652-4a71-8bfb-39a00be64b18",
++      "components": [
++        {
++          "objID": "865f3fac-6701-4d6f-b3e1-1610282c229d",
++          "type": "LVGLScreenWidget",
++          "left": 0,
++          "top": 0,
++          "width": 300,
++          "height": 240,
++          "customInputs": [],
++          "customOutputs": [],
++          "style": {
++            "objID": "1f900510-379d-4ca6-bdde-e804c12f3e9b",
++            "useStyle": "default",
++            "conditionalStyles": [],
++            "childStyles": []
++          },
++          "timeline": [],
++          "eventHandlers": [
++            {
++              "objID": "4a75189d-641a-4aa1-a412-789b6691affe",
++              "eventName": "GESTURE",
++              "handlerType": "action",
++              "action": "MenuScreenGesture",
++              "userData": 0
++            }
++          ],
++          "leftUnit": "px",
++          "topUnit": "px",
++          "widthUnit": "px",
++          "heightUnit": "px",
++          "children": [
++            {
++              "objID": "57916b49-77ee-4b86-8bf4-982d4f24b882",
++              "type": "LVGLContainerWidget",
++              "left": 0,
++              "top": 0,
++              "width": 100,
++              "height": 100,
++              "customInputs": [],
++              "customOutputs": [],
++              "style": {
++                "objID": "548fc28d-670a-43e4-86e4-efae7d3af512",
++                "useStyle": "default",
++                "conditionalStyles": [],
++                "childStyles": []
++              },
++              "timeline": [],
++              "eventHandlers": [],
++              "identifier": "",
++              "leftUnit": "px",
++              "topUnit": "px",
++              "widthUnit": "%",
++              "heightUnit": "%",
++              "children": [
++                {
++                  "objID": "98c2ba49-9c9d-4458-870e-9f64891dd52f",
++                  "type": "LVGLContainerWidget",
++                  "left": 0,
++                  "top": 0,
++                  "width": 100,
++                  "height": 32,
++                  "customInputs": [],
++                  "customOutputs": [],
++                  "style": {
++                    "objID": "a833d19d-cdc5-4939-9c21-6c8a723a7164",
++                    "useStyle": "default",
++                    "conditionalStyles": [],
++                    "childStyles": []
++                  },
++                  "timeline": [],
++                  "eventHandlers": [],
++                  "identifier": "CloudEnrollmentHeader",
++                  "leftUnit": "px",
++                  "topUnit": "px",
++                  "widthUnit": "%",
++                  "heightUnit": "content",
++                  "children": [
++                    {
++                      "objID": "f1e8f1ed-13cd-46a7-918d-5f862d4fd318",
++                      "type": "LVGLButtonWidget",
++                      "left": 0,
++                      "top": 0,
++                      "width": 32,
++                      "height": 32,
++                      "customInputs": [],
++                      "customOutputs": [],
++                      "style": {
++                        "objID": "fb5c4dbe-4620-4808-af2b-8dc126e8a809",
++                        "useStyle": "default",
++                        "conditionalStyles": [],
++                        "childStyles": []
++                      },
++                      "timeline": [],
++                      "eventHandlers": [
++                        {
++                          "objID": "372a97a8-328c-428f-8811-95da3bbeecb1",
++                          "eventName": "PRESSED",
++                          "handlerType": "action",
++                          "action": "MenuScreenGesture",
++                          "userData": 0
++                        }
++                      ],
++                      "leftUnit": "px",
++                      "topUnit": "px",
++                      "widthUnit": "px",
++                      "heightUnit": "px",
++                      "children": [
++                        {
++                          "objID": "7babecc8-db34-46f5-93d0-3514c596684e",
++                          "type": "LVGLImageWidget",
++                          "left": -1,
++                          "top": 2,
++                          "width": 8,
++                          "height": 12,
++                          "customInputs": [],
++                          "customOutputs": [],
++                          "style": {
++                            "objID": "331ac144-cc11-4809-a9c5-eab1b7e4bf72",
++                            "useStyle": "default",
++                            "conditionalStyles": [],
++                            "childStyles": []
++                          },
++                          "timeline": [],
++                          "eventHandlers": [],
++                          "leftUnit": "px",
++                          "topUnit": "px",
++                          "widthUnit": "content",
++                          "heightUnit": "content",
++                          "children": [],
++                          "widgetFlags": "ADV_HITTEST|CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                          "hiddenFlagType": "literal",
++                          "clickableFlagType": "literal",
++                          "flagScrollbarMode": "",
++                          "flagScrollDirection": "",
++                          "scrollSnapX": "",
++                          "scrollSnapY": "",
++                          "checkedStateType": "literal",
++                          "disabledStateType": "literal",
++                          "states": "",
++                          "localStyles": {
++                            "objID": "afb9e124-7b69-410a-a128-47d68aa25b52"
++                          },
++                          "group": "",
++                          "groupIndex": 0,
++                          "image": "back-caret",
++                          "setPivot": false,
++                          "pivotX": 0,
++                          "pivotY": 0,
++                          "zoom": 256,
++                          "angle": 0,
++                          "innerAlign": "CENTER"
++                        }
++                      ],
++                      "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_ON_FOCUS|SCROLL_WITH_ARROW|SNAPPABLE",
++                      "hiddenFlagType": "literal",
++                      "clickableFlag": true,
++                      "clickableFlagType": "literal",
++                      "flagScrollbarMode": "",
++                      "flagScrollDirection": "",
++                      "scrollSnapX": "",
++                      "scrollSnapY": "",
++                      "checkedStateType": "literal",
++                      "disabledStateType": "literal",
++                      "states": "",
++                      "useStyle": "BackButton",
++                      "localStyles": {
++                        "objID": "697d2101-7138-44cd-9584-d1e216ba5021"
++                      },
++                      "group": "",
++                      "groupIndex": 0
++                    },
++                    {
++                      "objID": "400d9cd7-3592-4dc9-aa66-db030907450a",
++                      "type": "LVGLLabelWidget",
++                      "left": 0,
++                      "top": 0,
++                      "width": 115,
++                      "height": 20,
++                      "customInputs": [],
++                      "customOutputs": [],
++                      "style": {
++                        "objID": "6b5e5d46-0497-46c3-9961-efc0a25fa197",
++                        "useStyle": "default",
++                        "conditionalStyles": [],
++                        "childStyles": []
++                      },
++                      "timeline": [],
++                      "eventHandlers": [],
++                      "identifier": "",
++                      "leftUnit": "%",
++                      "topUnit": "%",
++                      "widthUnit": "content",
++                      "heightUnit": "content",
++                      "children": [],
++                      "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                      "hiddenFlagType": "literal",
++                      "clickableFlagType": "literal",
++                      "checkedStateType": "literal",
++                      "disabledStateType": "literal",
++                      "states": "",
++                      "useStyle": "HeaderLink",
++                      "localStyles": {
++                        "objID": "639199bb-0ea8-4100-a8db-d189d49862f3"
++                      },
++                      "groupIndex": 0,
++                      "text": "Cloud enrollment",
++                      "textType": "literal",
++                      "longMode": "WRAP",
++                      "recolor": false
++                    }
++                  ],
++                  "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                  "hiddenFlagType": "literal",
++                  "clickableFlag": true,
++                  "clickableFlagType": "literal",
++                  "flagScrollbarMode": "",
++                  "flagScrollDirection": "",
++                  "scrollSnapX": "",
++                  "scrollSnapY": "",
++                  "checkedStateType": "literal",
++                  "disabledStateType": "literal",
++                  "states": "",
++                  "useStyle": "FlowRowSpaceBetween",
++                  "localStyles": {
++                    "objID": "1eed41e7-8eb7-43a4-b511-2c00756f71ad",
++                    "definition": {
++                      "MAIN": {
++                        "DEFAULT": {
++                          "pad_right": 4
++                        }
++                      }
++                    }
++                  },
++                  "group": "",
++                  "groupIndex": 0
++                },
++                {
++                  "objID": "c56ad513-70e8-4e3a-8d37-9376fc59e6fd",
++                  "type": "LVGLContainerWidget",
++                  "left": 0,
++                  "top": 0,
++                  "width": 100,
++                  "height": 80,
++                  "customInputs": [],
++                  "customOutputs": [],
++                  "style": {
++                    "objID": "39e3df77-68a7-4978-8c99-81b2c6767168",
++                    "useStyle": "default",
++                    "conditionalStyles": [],
++                    "childStyles": []
++                  },
++                  "timeline": [],
++                  "eventHandlers": [],
++                  "identifier": "CloudEnrollmentContainer",
++                  "leftUnit": "px",
++                  "topUnit": "px",
++                  "widthUnit": "%",
++                  "heightUnit": "%",
++                  "children": [
++                    {
++                      "objID": "2903dc17-e00d-4f4c-83a5-3a932b860027",
++                      "type": "LVGLContainerWidget",
++                      "left": 0,
++                      "top": 0,
++                      "width": 100,
++                      "height": 86,
++                      "customInputs": [],
++                      "customOutputs": [],
++                      "style": {
++                        "objID": "e05296ef-6b02-4773-9404-7f0c14faba24",
++                        "useStyle": "default",
++                        "conditionalStyles": [],
++                        "childStyles": []
++                      },
++                      "timeline": [],
++                      "eventHandlers": [],
++                      "leftUnit": "px",
++                      "topUnit": "px",
++                      "widthUnit": "%",
++                      "heightUnit": "content",
++                      "children": [
++                        {
++                          "objID": "d7bc27d4-5dc1-4588-98b0-3f2a5a57fc51",
++                          "type": "LVGLLabelWidget",
++                          "left": 0,
++                          "top": 0,
++                          "width": 164,
++                          "height": 20,
++                          "customInputs": [],
++                          "customOutputs": [],
++                          "style": {
++                            "objID": "fef822ef-b63b-4fe6-9bc7-0954c5812b31",
++                            "useStyle": "default",
++                            "conditionalStyles": [],
++                            "childStyles": []
++                          },
++                          "timeline": [],
++                          "eventHandlers": [],
++                          "identifier": "",
++                          "leftUnit": "px",
++                          "topUnit": "px",
++                          "widthUnit": "content",
++                          "heightUnit": "content",
++                          "children": [],
++                          "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                          "hiddenFlagType": "literal",
++                          "clickableFlagType": "literal",
++                          "flagScrollbarMode": "",
++                          "flagScrollDirection": "",
++                          "scrollSnapX": "",
++                          "scrollSnapY": "",
++                          "checkedStateType": "literal",
++                          "disabledStateType": "literal",
++                          "states": "",
++                          "useStyle": "InfoHeadlineLabel",
++                          "localStyles": {
++                            "objID": "1656d12f-5c09-4050-a038-23aeb4190a42"
++                          },
++                          "group": "",
++                          "groupIndex": 0,
++                          "text": "Enter this code at",
++                          "textType": "literal",
++                          "longMode": "WRAP",
++                          "recolor": false
++                        },
++                        {
++                          "objID": "2ea53862-124e-4b84-b7d5-fe13e6d91b88",
++                          "type": "LVGLLabelWidget",
++                          "left": 0,
++                          "top": 0,
++                          "width": 100,
++                          "height": 19,
++                          "customInputs": [],
++                          "customOutputs": [],
++                          "style": {
++                            "objID": "1da7fe05-9974-4097-baf3-6783f7b0b843",
++                            "useStyle": "default",
++                            "conditionalStyles": [],
++                            "childStyles": []
++                          },
++                          "timeline": [],
++                          "eventHandlers": [],
++                          "identifier": "CloudEnrollmentHost",
++                          "leftUnit": "px",
++                          "topUnit": "px",
++                          "widthUnit": "%",
++                          "heightUnit": "px",
++                          "children": [],
++                          "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                          "hiddenFlagType": "literal",
++                          "clickableFlagType": "literal",
++                          "flagScrollbarMode": "",
++                          "flagScrollDirection": "",
++                          "scrollSnapX": "",
++                          "scrollSnapY": "",
++                          "checkedStateType": "literal",
++                          "disabledStateType": "literal",
++                          "states": "",
++                          "useStyle": "InfoContentLabel",
++                          "localStyles": {
++                            "objID": "3bcd6e11-0208-42d5-91a3-a151af5f281b"
++                          },
++                          "group": "",
++                          "groupIndex": 0,
++                          "text": "",
++                          "textType": "literal",
++                          "longMode": "DOT",
++                          "recolor": false
++                        },
++                        {
++                          "objID": "c2774047-c4c6-4d39-b7df-219831059221",
++                          "type": "LVGLLabelWidget",
++                          "left": 0,
++                          "top": 0,
++                          "width": 100,
++                          "height": 47,
++                          "customInputs": [],
++                          "customOutputs": [],
++                          "style": {
++                            "objID": "7c377bee-d0d5-4b5c-9416-a07f36dc77c5",
++                            "useStyle": "default",
++                            "conditionalStyles": [],
++                            "childStyles": []
++                          },
++                          "timeline": [],
++                          "eventHandlers": [],
++                          "identifier": "CloudEnrollmentCode",
++                          "leftUnit": "px",
++                          "topUnit": "px",
++                          "widthUnit": "%",
++                          "heightUnit": "content",
++                          "children": [],
++                          "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                          "hiddenFlagType": "literal",
++                          "clickableFlagType": "literal",
++                          "flagScrollbarMode": "",
++                          "flagScrollDirection": "",
++                          "scrollSnapX": "",
++                          "scrollSnapY": "",
++                          "checkedStateType": "literal",
++                          "disabledStateType": "literal",
++                          "states": "",
++                          "useStyle": "LabelFontBold30",
++                          "localStyles": {
++                            "objID": "334c52f5-2144-4b11-8a45-cfcbfe48685e",
++                            "definition": {
++                              "MAIN": {
++                                "DEFAULT": {
++                                  "pad_top": 16
++                                }
++                              }
++                            }
++                          },
++                          "group": "",
++                          "groupIndex": 0,
++                          "text": "",
++                          "textType": "literal",
++                          "longMode": "WRAP",
++                          "recolor": false
++                        }
++                      ],
++                      "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                      "hiddenFlagType": "literal",
++                      "clickableFlag": true,
++                      "clickableFlagType": "literal",
++                      "flagScrollbarMode": "",
++                      "flagScrollDirection": "",
++                      "scrollSnapX": "",
++                      "scrollSnapY": "",
++                      "checkedStateType": "literal",
++                      "disabledStateType": "literal",
++                      "states": "",
++                      "useStyle": "FlexColumnStart",
++                      "localStyles": {
++                        "objID": "6ef079cc-76ac-46f0-a501-51b07a582fd2",
++                        "definition": {
++                          "MAIN": {
++                            "DEFAULT": {
++                              "pad_right": 0
++                            }
++                          }
++                        }
++                      },
++                      "group": "",
++                      "groupIndex": 0
++                    }
++                  ],
++                  "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLL_CHAIN_VER|SNAPPABLE|SCROLL_ELASTIC|SCROLL_WITH_ARROW|SCROLL_MOMENTUM|SCROLL_CHAIN_HOR|SCROLLABLE",
++                  "hiddenFlagType": "literal",
++                  "clickableFlag": true,
++                  "clickableFlagType": "literal",
++                  "flagScrollbarMode": "auto",
++                  "flagScrollDirection": "ver",
++                  "scrollSnapX": "start",
++                  "scrollSnapY": "",
++                  "checkedStateType": "literal",
++                  "disabledStateType": "literal",
++                  "states": "",
++                  "useStyle": "FlexColumnStart",
++                  "localStyles": {
++                    "objID": "841a37b3-3910-485f-821b-8fb271d72917",
++                    "definition": {
++                      "MAIN": {
++                        "DEFAULT": {
++                          "pad_right": 4
++                        }
++                      }
++                    }
++                  },
++                  "group": "",
++                  "groupIndex": 0
++                }
++              ],
++              "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE|SCROLL_ELASTIC",
++              "hiddenFlagType": "literal",
++              "clickableFlag": true,
++              "clickableFlagType": "literal",
++              "flagScrollbarMode": "",
++              "flagScrollDirection": "",
++              "scrollSnapX": "",
++              "scrollSnapY": "",
++              "checkedStateType": "literal",
++              "disabledStateType": "literal",
++              "states": "",
++              "useStyle": "FlexStart",
++              "localStyles": {
++                "objID": "fe7ca551-ddfd-43c7-b09a-9c837cdb3df4"
++              },
++              "group": "",
++              "groupIndex": 0
++            }
++          ],
++          "widgetFlags": "CLICKABLE|PRESS_LOCK|CLICK_FOCUSABLE|GESTURE_BUBBLE|SNAPPABLE|SCROLLABLE|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER",
++          "hiddenFlagType": "literal",
++          "clickableFlag": true,
++          "clickableFlagType": "literal",
++          "checkedStateType": "literal",
++          "disabledStateType": "literal",
++          "states": "",
++          "useStyle": "FlexScreenMenu",
++          "localStyles": {
++            "objID": "df7bcabc-f079-49bb-855b-b743bc0d802f"
++          },
++          "groupIndex": 0
++        }
++      ],
++      "connectionLines": [],
++      "localVariables": [],
++      "userProperties": [],
++      "name": "CloudEnrollmentScreen",
++      "left": 0,
++      "top": 0,
++      "width": 300,
++      "height": 240,
++      "isUsedAsUserWidget": false,
++      "createAtStart": true,
++      "deleteOnScreenUnload": false
+     }
+   ],
+   "userWidgets": [],
+diff --git a/internal/native/eez/src/ui/screens.c b/internal/native/eez/src/ui/screens.c
+index dcfbf98a..6d8a310f 100644
+--- a/internal/native/eez/src/ui/screens.c
++++ b/internal/native/eez/src/ui/screens.c
+@@ -2639,6 +2639,147 @@ void tick_screen_local_access_screen() {
+ }
+ 
+ 
++void create_screen_cloud_enrollment_screen() {
++    lv_obj_t *obj = lv_obj_create(0);
++    objects.cloud_enrollment_screen = obj;
++    lv_obj_set_pos(obj, 0, 0);
++    lv_obj_set_size(obj, 300, 240);
++    lv_obj_add_event_cb(obj, action_menu_screen_gesture, LV_EVENT_GESTURE, (void *)0);
++    add_style_flex_screen_menu(obj);
++    {
++        lv_obj_t *parent_obj = obj;
++        {
++            lv_obj_t *obj = lv_obj_create(parent_obj);
++            lv_obj_set_pos(obj, 0, 0);
++            lv_obj_set_size(obj, LV_PCT(100), LV_PCT(100));
++            lv_obj_set_style_pad_left(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_pad_top(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_pad_right(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_pad_bottom(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_bg_opa(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_radius(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
++            add_style_flex_start(obj);
++            {
++                lv_obj_t *parent_obj = obj;
++                {
++                    // CloudEnrollmentHeader
++                    lv_obj_t *obj = lv_obj_create(parent_obj);
++                    objects.cloud_enrollment_header = obj;
++                    lv_obj_set_pos(obj, 0, 0);
++                    lv_obj_set_size(obj, LV_PCT(100), LV_SIZE_CONTENT);
++                    lv_obj_set_style_pad_left(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_pad_top(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_pad_bottom(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_bg_opa(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_radius(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    add_style_flow_row_space_between(obj);
++                    lv_obj_set_style_pad_right(obj, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    {
++                        lv_obj_t *parent_obj = obj;
++                        {
++                            lv_obj_t *obj = lv_button_create(parent_obj);
++                            lv_obj_set_pos(obj, 0, 0);
++                            lv_obj_set_size(obj, 32, 32);
++                            lv_obj_add_event_cb(obj, action_menu_screen_gesture, LV_EVENT_PRESSED, (void *)0);
++                            add_style_back_button(obj);
++                            {
++                                lv_obj_t *parent_obj = obj;
++                                {
++                                    lv_obj_t *obj = lv_image_create(parent_obj);
++                                    lv_obj_set_pos(obj, -1, 2);
++                                    lv_obj_set_size(obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++                                    lv_image_set_src(obj, &img_back_caret);
++                                }
++                            }
++                        }
++                        {
++                            lv_obj_t *obj = lv_label_create(parent_obj);
++                            lv_obj_set_pos(obj, LV_PCT(0), LV_PCT(0));
++                            lv_obj_set_size(obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++                            add_style_header_link(obj);
++                            lv_label_set_text(obj, "Cloud enrollment");
++                        }
++                    }
++                }
++                {
++                    // CloudEnrollmentContainer
++                    lv_obj_t *obj = lv_obj_create(parent_obj);
++                    objects.cloud_enrollment_container = obj;
++                    lv_obj_set_pos(obj, 0, 0);
++                    lv_obj_set_size(obj, LV_PCT(100), LV_PCT(80));
++                    lv_obj_set_style_pad_left(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_pad_top(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_pad_bottom(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_bg_opa(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_radius(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_scrollbar_mode(obj, LV_SCROLLBAR_MODE_AUTO);
++                    lv_obj_set_scroll_dir(obj, LV_DIR_VER);
++                    lv_obj_set_scroll_snap_x(obj, LV_SCROLL_SNAP_START);
++                    add_style_flex_column_start(obj);
++                    lv_obj_set_style_pad_right(obj, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    {
++                        lv_obj_t *parent_obj = obj;
++                        {
++                            lv_obj_t *obj = lv_obj_create(parent_obj);
++                            lv_obj_set_pos(obj, 0, 0);
++                            lv_obj_set_size(obj, LV_PCT(100), LV_SIZE_CONTENT);
++                            lv_obj_set_style_pad_left(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                            lv_obj_set_style_pad_top(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                            lv_obj_set_style_pad_bottom(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                            lv_obj_set_style_bg_opa(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                            lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                            lv_obj_set_style_radius(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                            lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
++                            add_style_flex_column_start(obj);
++                            lv_obj_set_style_pad_right(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                            {
++                                lv_obj_t *parent_obj = obj;
++                                {
++                                    lv_obj_t *obj = lv_label_create(parent_obj);
++                                    lv_obj_set_pos(obj, 0, 0);
++                                    lv_obj_set_size(obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++                                    add_style_info_headline_label(obj);
++                                    lv_label_set_text(obj, "Enter this code at");
++                                }
++                                {
++                                    // CloudEnrollmentHost
++                                    lv_obj_t *obj = lv_label_create(parent_obj);
++                                    objects.cloud_enrollment_host = obj;
++                                    lv_obj_set_pos(obj, 0, 0);
++                                    lv_obj_set_size(obj, LV_PCT(100), 19);
++                                    lv_label_set_long_mode(obj, LV_LABEL_LONG_DOT);
++                                    add_style_info_content_label(obj);
++                                    lv_label_set_text(obj, "");
++                                }
++                                {
++                                    // CloudEnrollmentCode
++                                    lv_obj_t *obj = lv_label_create(parent_obj);
++                                    objects.cloud_enrollment_code = obj;
++                                    lv_obj_set_pos(obj, 0, 0);
++                                    lv_obj_set_size(obj, LV_PCT(100), LV_SIZE_CONTENT);
++                                    add_style_label_font_bold30(obj);
++                                    lv_obj_set_style_pad_top(obj, 16, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                    lv_label_set_text(obj, "");
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++    
++    tick_screen_cloud_enrollment_screen();
++}
++
++void tick_screen_cloud_enrollment_screen() {
++}
++
++
+ 
+ typedef void (*tick_screen_func_t)();
+ tick_screen_func_t tick_screen_funcs[] = {
+@@ -2655,6 +2796,7 @@ tick_screen_func_t tick_screen_funcs[] = {
+     tick_screen_rebooting_screen,
+     tick_screen_switch_dhcp_client_screen,
+     tick_screen_local_access_screen,
++    tick_screen_cloud_enrollment_screen,
+ };
+ void tick_screen(int screen_index) {
+     tick_screen_funcs[screen_index]();
+@@ -2681,4 +2823,5 @@ void create_screens() {
+     create_screen_rebooting_screen();
+     create_screen_switch_dhcp_client_screen();
+     create_screen_local_access_screen();
++    create_screen_cloud_enrollment_screen();
+ }
+diff --git a/internal/native/eez/src/ui/screens.h b/internal/native/eez/src/ui/screens.h
+index 677ad9e5..4c3002f6 100644
+--- a/internal/native/eez/src/ui/screens.h
++++ b/internal/native/eez/src/ui/screens.h
+@@ -21,6 +21,7 @@ typedef struct _objects_t {
+     lv_obj_t *rebooting_screen;
+     lv_obj_t *switch_dhcp_client_screen;
+     lv_obj_t *local_access_screen;
++    lv_obj_t *cloud_enrollment_screen;
+     lv_obj_t *boot_logo;
+     lv_obj_t *boot_screen_version;
+     lv_obj_t *no_network_header_container;
+@@ -119,6 +120,10 @@ typedef struct _objects_t {
+     lv_obj_t *local_access_label;
+     lv_obj_t *local_access_button;
+     lv_obj_t *obj3;
++    lv_obj_t *cloud_enrollment_header;
++    lv_obj_t *cloud_enrollment_container;
++    lv_obj_t *cloud_enrollment_host;
++    lv_obj_t *cloud_enrollment_code;
+ } objects_t;
+ 
+ extern objects_t objects;
+@@ -137,6 +142,7 @@ enum ScreensEnum {
+     SCREEN_ID_REBOOTING_SCREEN = 11,
+     SCREEN_ID_SWITCH_DHCP_CLIENT_SCREEN = 12,
+     SCREEN_ID_LOCAL_ACCESS_SCREEN = 13,
++    SCREEN_ID_CLOUD_ENROLLMENT_SCREEN = 14,
+ };
+ 
+ void create_screen_boot_screen();
+@@ -172,6 +178,9 @@ void tick_screen_reboot_screen();
+ void create_screen_rebooting_screen();
+ void tick_screen_rebooting_screen();
+ 
++void create_screen_cloud_enrollment_screen();
++void tick_screen_cloud_enrollment_screen();
++
+ void create_screen_switch_dhcp_client_screen();
+ void tick_screen_switch_dhcp_client_screen();
+ 
+diff --git a/native.go b/native.go
+index abfc3500..1fe86e3d 100644
+--- a/native.go
++++ b/native.go
+@@ -48,6 +48,7 @@ func initNative(systemVersion *semver.Version, appVersion *semver.Version) {
+ 		OnIndevEvent: func(event string) {
+ 			nativeLogger.Trace().Str("event", event).Msg("indev event received")
+ 			wakeDisplay("indev_event")
++			cloudEnrollmentDisplayTouched()
+ 		},
+ 		OnRpcEvent: func(event string) {
+ 			nativeCmdLock.Lock()
+-- 
+2.53.0
+

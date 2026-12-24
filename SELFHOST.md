@@ -29,9 +29,9 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are four. `0002` needs `0001`, `0003` needs PR 1944 from
-`overlay-prs.txt`, and `0004` needs `0003`; apart from that each is droppable
-on its own.
+Today there are five. `0002` needs `0001`, `0003` needs PR 1944 from
+`overlay-prs.txt`, `0004` needs `0003`, and `0005` needs `0003` and `0004`;
+apart from that each is droppable on its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -92,9 +92,22 @@ longer than 5 seconds never fails the enrollment, and
 makes the native process allocate a snapshot buffer of about 6 MiB that it
 keeps until it exits. It needs `0003`, and a cloud that accepts the image.
 
+`0005` shows the enrollment code on the built-in display. While an enrollment
+waits for approval the display wakes and shows a "Cloud enrollment" page with
+the host of the cloud app (of the cloud API when no app URL is set) and the
+user code. When the enrollment ends the display returns to the main screen
+and the code is removed. Leaving the page (back caret or swipe) does not
+cancel the enrollment, and the page is shown once for each code. The code is
+never written to a log. The page is part of the native display code
+(`internal/native/eez`), so it needs the native library rebuilt, which the
+release build does. It is covered by Go tests only: the page has not been
+seen on a device yet. It needs `0003` and `0004`.
+
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the
-listed PRs and the earlier patches, and run `git format-patch -1`.
+listed PRs and the earlier patches, and run `git format-patch -1`. `git am`
+drops the carriage return of a CRLF line, so a patch must not change or sit
+within three lines of one (`internal/native/eez/src/ui/screens.h` has some).
 
 ## Version
 
