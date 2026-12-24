@@ -204,6 +204,7 @@ func (c *consolePageState) setMode(mode string) {
 
 	previous := c.mode
 	c.mode = mode
+	consoleLogger.Debug().Str("mode", mode).Str("previous", previous).Msg("mode set")
 	c.stopRotationLocked()
 	switch mode {
 	case ConsolePageOff:
@@ -244,10 +245,12 @@ func (c *consolePageState) backlightChanged() {
 		return
 	}
 	if !consoleDisplayLit.Load() {
+		consoleLogger.Debug().Msg("the backlight is dim or off: no rotation, no still")
 		c.stopRotationLocked()
 		c.endShowingLocked()
 		return
 	}
+	consoleLogger.Debug().Msg("the backlight is lit")
 	now := c.now()
 	c.armRotationLocked()
 	if nativeInstance.UIGetCurrentScreen() == consoleScreen {
@@ -360,14 +363,20 @@ func (c *consolePageState) rotate(generation uint64) {
 		return
 	}
 	now := c.now()
-	switch nativeInstance.UIGetCurrentScreen() {
+	switch screen := nativeInstance.UIGetCurrentScreen(); screen {
 	case consoleHomeScreen:
 		if c.homeSeen {
+			consoleLogger.Debug().Msg("rotation: to the console page")
 			c.showLocked(now)
+		} else {
+			consoleLogger.Debug().Msg("rotation waits: the home page was not up for an interval")
 		}
 	case consoleScreen:
+		consoleLogger.Debug().Msg("rotation: to the main screen")
 		c.endShowingLocked()
 		nativeInstance.SwitchToScreenIf(c.mainScreen(), []string{consoleScreen})
+	default:
+		consoleLogger.Debug().Str("screen", screen).Msg("rotation waits: another screen is up")
 	}
 	c.armRotationLocked()
 }
@@ -390,8 +399,9 @@ func (c *consolePageState) ageTick(generation uint64) {
 func (c *consolePageState) showLocked(now time.Time) {
 	c.beginShowingLocked(now)
 	nativeInstance.SwitchToScreenIf(consoleScreen, []string{consoleHomeScreen})
-	if nativeInstance.UIGetCurrentScreen() != consoleScreen {
+	if screen := nativeInstance.UIGetCurrentScreen(); screen != consoleScreen {
 		// Another screen came up meanwhile and the switch did not happen.
+		consoleLogger.Debug().Str("screen", screen).Msg("the console page did not come up")
 		c.endShowingLocked()
 		return
 	}
@@ -411,6 +421,8 @@ func (c *consolePageState) beginShowingLocked(now time.Time) {
 		c.restoreStillLocked()
 	}
 	c.agePending = consoleDisplayLit.Load() && c.view != consoleViewUnavailable
+	consoleLogger.Debug().Uint64("showing", c.showing).Bool("lit", consoleDisplayLit.Load()).
+		Bool("os_services", c.view == consoleViewUnavailable).Msg("showing begins")
 	c.renderLocked(now)
 }
 
@@ -431,6 +443,7 @@ func (c *consolePageState) requestStillLocked(now time.Time) {
 	c.armAgeLocked()
 	c.wanted = c.showing
 	c.wantedAt = now
+	consoleLogger.Debug().Uint64("showing", c.showing).Msg("still wanted")
 	if c.working {
 		return
 	}
@@ -497,6 +510,7 @@ func (c *consolePageState) publishLocked(request consoleRequest, result consoleC
 	// native process is another one: the result is for nobody. A still
 	// that was made stays in the native process and never comes up.
 	if !c.shownLocked(request.epoch) {
+		consoleLogger.Debug().Uint64("showing", request.showing).Msg("the page is not shown any more: the result is dropped")
 		return
 	}
 	now := c.now()
@@ -509,9 +523,12 @@ func (c *consolePageState) publishLocked(request consoleRequest, result consoleC
 	case result.still != nil:
 		shown, err := nativeInstance.UIConsoleStillShow(result.still.ID)
 		if err != nil || !shown {
-			displayLogger.Warn().Err(err).Uint32("id", result.still.ID).Msg("console page: the still is gone")
+			consoleLogger.Warn().Err(err).Uint64("showing", request.showing).Uint32("id", result.still.ID).
+				Msg("the still is gone: a later one replaced it, or the native process started again")
 			break
 		}
+		consoleLogger.Debug().Uint64("showing", request.showing).Uint32("id", result.still.ID).Bool("for_this_showing", current).
+			Int("width", result.still.SourceWidth).Int("height", result.still.SourceHeight).Msg("still shown")
 		c.view = consoleViewStill
 		c.haveStill = true
 		c.stillAt = now
@@ -524,6 +541,7 @@ func (c *consolePageState) publishLocked(request consoleRequest, result consoleC
 	default:
 		// The video was started and no picture came. That is news for the
 		// showing that is up, also when an earlier one asked.
+		consoleLogger.Debug().Uint64("showing", request.showing).Msg("no signal")
 		c.view = result.view
 	}
 	if current {
@@ -536,17 +554,20 @@ func (c *consolePageState) takeStill(request consoleRequest) consoleCapture {
 	c.mu.Lock()
 	current := c.currentLocked(request)
 	c.mu.Unlock()
+	log := consoleLogger.With().Uint64("showing", request.showing).Logger()
 	if !current || osServicesOwnsVideo() {
+		log.Debug().Bool("current", current).Msg("no still: the showing ended, or OS Services has the video")
 		return consoleCapture{keep: true}
 	}
 
 	// This starts nothing: a frame comes only while the video runs.
 	still, err := nativeInstance.VideoConsoleStill(screenshotFrameTimeout)
 	if err == nil {
+		log.Debug().Uint32("id", still.ID).Msg("frame taken from the running video, no video start")
 		return consoleCapture{still: still}
 	}
 	if !errors.Is(err, native.ErrSnapshotNoFrame) {
-		displayLogger.Warn().Err(err).Msg("console page: no still")
+		log.Warn().Err(err).Msg("the native process refused the still")
 		return consoleCapture{keep: true}
 	}
 
@@ -557,18 +578,24 @@ func (c *consolePageState) takeStill(request consoleRequest) consoleCapture {
 	c.mu.Lock()
 	if !c.currentLocked(request) {
 		c.mu.Unlock()
+		log.Debug().Msg("no video start: the showing ended")
 		return consoleCapture{keep: true}
 	}
 	if !c.lastWake.IsZero() && request.shownAt.Sub(c.lastWake) < consoleWakeInterval {
+		since := request.shownAt.Sub(c.lastWake)
 		c.mu.Unlock()
+		log.Debug().Dur("since_last_start", since).Dur("limit", consoleWakeInterval).
+			Msg("no video start: one start for a still in this time, the page keeps what it shows")
 		return consoleCapture{keep: true}
 	}
 	release, ok := startVideoForStill()
 	if !ok {
 		// The video was not started: the next showing may try again.
 		c.mu.Unlock()
+		log.Info().Msg("no video start: a viewer paused the video, or OS Services has it")
 		return consoleCapture{keep: true}
 	}
+	log.Debug().Msg("video started for a still")
 	c.lastWake = request.shownAt
 	// The last still stays up with its age while the capture starts.
 	c.agePending = false
@@ -579,11 +606,13 @@ func (c *consolePageState) takeStill(request consoleRequest) consoleCapture {
 	release()
 	switch {
 	case err == nil:
+		log.Debug().Uint32("id", still.ID).Msg("frame taken after the video start, video released")
 		return consoleCapture{still: still}
 	case errors.Is(err, native.ErrSnapshotNoFrame):
+		log.Debug().Dur("waited", screenshotStartTimeout).Msg("no frame after the video start, video released")
 		return consoleCapture{view: consoleViewNoSignal}
 	}
-	displayLogger.Warn().Err(err).Msg("console page: no still after the video start")
+	log.Warn().Err(err).Msg("the native process refused the still after the video start")
 	return consoleCapture{keep: true}
 }
 

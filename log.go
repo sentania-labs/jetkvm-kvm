@@ -28,6 +28,9 @@ var (
 	terminalLogger  = logging.GetSubsystemLogger("terminal")
 	cdcACMLogger    = logging.GetSubsystemLogger("cdcacm")
 	displayLogger   = logging.GetSubsystemLogger("display")
+	// consoleLogger: the console page of the display. Each showing, each
+	// still and each video start for a still is a line at debug level.
+	consoleLogger   = logging.GetSubsystemLogger("console_page")
 	audioLogger     = logging.GetSubsystemLogger("audio")
 	cameraLogger    = logging.GetSubsystemLogger("camera")
 	micLogger       = logging.GetSubsystemLogger("microphone")

@@ -1,13 +1,17 @@
 package kvm
 
 import (
+	"bytes"
+	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/jetkvm/kvm/internal/native"
+	"github.com/rs/zerolog"
 )
 
 // consoleNative is the display and the capture as the console page sees
@@ -34,6 +38,8 @@ type consoleNative struct {
 	// it was told to.
 	sleepSupported bool
 	sleeps         int
+	// stillErr: the native process refuses the still with this error.
+	stillErr error
 
 	// The hooks run without the lock of this type, where the real calls
 	// take time: a test changes the mode, the backlight, the screen or
@@ -114,6 +120,10 @@ func (n *consoleNative) VideoConsoleStill(timeout time.Duration) (*native.Consol
 	}
 
 	n.mu.Lock()
+	if n.stillErr != nil {
+		defer n.mu.Unlock()
+		return nil, n.stillErr
+	}
 	var still *native.ConsoleStill
 	if n.running && n.signal {
 		n.stills++
@@ -1359,4 +1369,75 @@ func TestConsolePageRotationAfterATouchWaitsOneInterval(t *testing.T) {
 	h.expectScreen(consoleHomeScreen)
 	h.advance(time.Second)
 	h.expectScreen(consoleScreen)
+}
+
+// consoleLog takes the log of the console page for a test.
+func consoleLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var out bytes.Buffer
+	original := consoleLogger
+	logger := zerolog.New(&out)
+	consoleLogger = &logger
+	t.Cleanup(func() { consoleLogger = original })
+	return &out
+}
+
+func expectLogged(t *testing.T, out *bytes.Buffer, want ...string) {
+	t.Helper()
+	for _, line := range want {
+		if !strings.Contains(out.String(), line) {
+			t.Fatalf("the log has no %q:\n%s", line, out.String())
+		}
+	}
+}
+
+// A tester reads from the log what the page did: one video start in the
+// interval, and none against a viewer that paused the video.
+func TestConsolePageLogsItsVideoStarts(t *testing.T) {
+	out := consoleLog(t)
+	h := useConsolePage(t, ConsolePageSwipe)
+
+	h.swipeRight()
+	h.expectCounts(1, 1, 1)
+	expectLogged(t, out,
+		`"level":"debug","showing":1,"lit":true,"os_services":false,"message":"showing begins"`,
+		`"level":"debug","showing":1,"message":"video started for a still"`,
+		`"message":"frame taken after the video start, video released"`,
+		`"for_this_showing":true,"width":1920,"height":1080,"message":"still shown"`)
+
+	out.Reset()
+	h.swipeLeft()
+	h.advance(20 * time.Second)
+	h.swipeRight()
+	h.expectCounts(1, 1, 1)
+	expectLogged(t, out, `"since_last_start":20000,"limit":30000,"message":"no video start: one start for a still in this time, the page keeps what it shows"`)
+	if strings.Contains(out.String(), "video started for a still") {
+		t.Fatalf("the log says that the video was started inside the interval:\n%s", out.String())
+	}
+
+	out.Reset()
+	h.swipeLeft()
+	videoPauseMu.Lock()
+	videoPausedBy, videoPauseForHiddenTab = &Session{}, false
+	videoPauseMu.Unlock()
+	t.Cleanup(func() {
+		videoPauseMu.Lock()
+		videoPausedBy = nil
+		videoPauseMu.Unlock()
+	})
+	h.advance(time.Minute)
+	h.swipeRight()
+	h.expectCounts(1, 1, 1)
+	expectLogged(t, out, `"level":"info","showing":3,"message":"no video start: a viewer paused the video, or OS Services has it"`)
+}
+
+func TestConsolePageLogsARefusedStillAsAWarning(t *testing.T) {
+	out := consoleLog(t)
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.native.running = true
+	h.native.stillErr = errors.New("the frame has no usable size")
+
+	h.swipeRight()
+	h.expectShown(0)
+	expectLogged(t, out, `"level":"warn","showing":1,"error":"the frame has no usable size","message":"the native process refused the still"`)
 }
