@@ -29,10 +29,10 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are six. `0002` needs `0001`, `0003` needs PR 1944 from
-`overlay-prs.txt`, `0004` needs `0003`, `0005` needs `0003` and `0004`, and
-`0006` needs `0002`, `0003` and `0004`; apart from that each is droppable on
-its own.
+Today there are seven. `0002` needs `0001`, `0003` needs PR 1944 from
+`overlay-prs.txt`, `0004` needs `0003`, `0005` needs `0003` and `0004`,
+`0006` needs `0002`, `0003` and `0004`, and `0007` needs `0006`; apart from
+that each is droppable on its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -116,6 +116,16 @@ it works with whichever OIDC provider the cloud is set up for, and it needs a
 cloud with the enrollment routes; without them a lookup says so. The device
 part ships in `jetkvm_app`, the cloud part in the cloud UI tarball. It needs
 `0003` and `0004` for the RPCs and `0002` because both change the same page.
+
+`0007` lists pending devices on the cloud devices page, above the devices of
+the account, when the cloud says that it lists them (its
+`ENROLLMENT_PENDING_LIST` setting; off by default, and then nothing shows).
+Each row has the code, the device ID, when it asked and when it expires, the
+screen image (it opens larger), a name field, Approve and Reject. "Approve
+selected" approves the chosen rows one after another and names the ones that
+failed. The list refreshes every 4 seconds. A row without an image says "No
+video signal", also when the sender chose not to send one. It is in the cloud
+UI tarball only and needs `0006`.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the

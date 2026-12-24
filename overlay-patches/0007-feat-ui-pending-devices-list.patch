@@ -1,0 +1,1578 @@
+From a220688dde7c4c870f8bccb6282fb7246567004b Mon Sep 17 00:00:00 2001
+From: overlay-build <overlay-build@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:39:48 -0600
+Subject: [PATCH] feat(ui): list pending devices on the cloud devices page
+
+When the cloud says that it lists pending enrollments, the devices page shows them above the devices of the account: the code, the device ID, when it asked and when it expires, and the screen image the device sent. The image opens larger in a dialog. A device without an image shows No video signal, and an image that cannot be loaded shows Image not available.
+
+Each row has a name field, Approve and Reject. Approve selected claims the chosen rows one after another and names the codes that failed, which stay selected with the reason on their row. Every claim has a deadline, so one that gets no answer holds up neither the rows after it nor the rest of the list. The reason for a row that has left the list stays below the list.
+
+The name, the selection and the error of a row belong to one enrollment, named by its code, device ID and time, and go when the row goes. The cloud can give the same code to another device later.
+
+The list refreshes every 4 seconds while the page is open, one request at a time. A list that was asked for before a row was approved or rejected is not shown. A refresh that fails says so above the rows and can be made again. A cloud that fails for a moment when the page opens is asked again, and a cloud that stops listing takes the list off the page.
+
+The lab cloud answers the settings, list and reject routes. All 18 locales are updated.
+---
+ ui/localization/messages/cy.json      |  19 ++
+ ui/localization/messages/da.json      |  19 ++
+ ui/localization/messages/de.json      |  19 ++
+ ui/localization/messages/en.json      |  19 ++
+ ui/localization/messages/es.json      |  19 ++
+ ui/localization/messages/fr.json      |  19 ++
+ ui/localization/messages/it.json      |  19 ++
+ ui/localization/messages/ja.json      |  19 ++
+ ui/localization/messages/ko.json      |  19 ++
+ ui/localization/messages/nb.json      |  19 ++
+ ui/localization/messages/pt.json      |  19 ++
+ ui/localization/messages/ru.json      |  19 ++
+ ui/localization/messages/sk.json      |  19 ++
+ ui/localization/messages/sv.json      |  19 ++
+ ui/localization/messages/tr.json      |  19 ++
+ ui/localization/messages/uk.json      |  19 ++
+ ui/localization/messages/zh-tw.json   |  19 ++
+ ui/localization/messages/zh.json      |  19 ++
+ ui/src/components/AddDeviceByCode.tsx |  16 +-
+ ui/src/components/PendingDevices.tsx  | 442 ++++++++++++++++++++++++++
+ ui/src/lab/device/device.ts           |  12 +
+ ui/src/lab/device/scenarios.ts        |  28 ++
+ ui/src/lab/device/state.ts            |   1 +
+ ui/src/lab/registry.ts                |   3 +
+ ui/src/routes/devices.tsx             |   3 +
+ ui/tests/cloud-pending-devices.mjs    | 353 ++++++++++++++++++++
+ 26 files changed, 1192 insertions(+), 8 deletions(-)
+ create mode 100644 ui/src/components/PendingDevices.tsx
+ create mode 100644 ui/tests/cloud-pending-devices.mjs
+
+diff --git a/ui/localization/messages/cy.json b/ui/localization/messages/cy.json
+index d4f7168d..fdff34b6 100644
+--- a/ui/localization/messages/cy.json
++++ b/ui/localization/messages/cy.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "Rheoli eich KVMs cwmwl a chysylltu â nhw'n ddiogel.",
+     "cloud_kvms_no_devices": "Dim dyfeisiau wedi'u canfod",
+     "cloud_kvms_no_devices_description": "Nid oes gennych unrhyw ddyfeisiau gyda Chwmwl JetKVM wedi'i alluogi eto.",
++    "cloud_pending_approve": "Cymeradwyo",
++    "cloud_pending_approve_code": "Cymeradwyo {code}",
++    "cloud_pending_approve_selected": "Cymeradwyo'r rhai a ddewiswyd",
++    "cloud_pending_approved": "Cymeradwywyd: {codes}",
++    "cloud_pending_description": "Dyfeisiau sy'n gofyn am ymuno â'ch cwmwl. Gwiriwch fod y cod yn cyfateb i'r un mae'r ddyfais yn ei ddangos cyn cymeradwyo.",
++    "cloud_pending_empty_description": "Pan fydd dyfais yn gofyn am ymuno, bydd yn ymddangos yma.",
++    "cloud_pending_empty_title": "Dim dyfeisiau'n aros",
++    "cloud_pending_enlarge": "Chwyddo rhagolwg sgrin {code}",
++    "cloud_pending_expires": "Yn dod i ben {time}",
++    "cloud_pending_failed": "Methu cymeradwyo: {codes}",
++    "cloud_pending_list_failed": "Nid oedd modd adnewyddu'r rhestr o ddyfeisiau sy'n aros.",
++    "cloud_pending_name_for": "Enw ar gyfer {code}",
++    "cloud_pending_no_signal": "Dim signal fideo",
++    "cloud_pending_preview_title": "Rhagolwg sgrin {code}",
++    "cloud_pending_reject": "Gwrthod",
++    "cloud_pending_reject_code": "Gwrthod {code}",
++    "cloud_pending_select": "Dewis {code}",
++    "cloud_pending_title": "Dyfeisiau sy'n aros",
++    "cloud_pending_your_devices": "Eich dyfeisiau",
+     "confirm": "Cadarnhau",
+     "connect_to_kvm": "Cysylltu â KVM",
+     "connection_quality_check_browser_playback": "Chwarae yn y porwr",
+diff --git a/ui/localization/messages/da.json b/ui/localization/messages/da.json
+index fcd36b8e..6ec59d23 100644
+--- a/ui/localization/messages/da.json
++++ b/ui/localization/messages/da.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "Administrer dine cloud-KVM'er, og opret forbindelse til dem sikkert.",
+     "cloud_kvms_no_devices": "Ingen enheder fundet",
+     "cloud_kvms_no_devices_description": "Du har endnu ingen enheder med aktiveret JetKVM Cloud.",
++    "cloud_pending_approve": "Godkend",
++    "cloud_pending_approve_code": "Godkend {code}",
++    "cloud_pending_approve_selected": "Godkend valgte",
++    "cloud_pending_approved": "Godkendt: {codes}",
++    "cloud_pending_description": "Enheder, der beder om at komme med i din cloud. Tjek, at koden svarer til den, enheden viser, før du godkender.",
++    "cloud_pending_empty_description": "Når en enhed beder om at komme med, vises den her.",
++    "cloud_pending_empty_title": "Ingen ventende enheder",
++    "cloud_pending_enlarge": "Forstør skærmeksemplet for {code}",
++    "cloud_pending_expires": "Udløber {time}",
++    "cloud_pending_failed": "Kunne ikke godkende: {codes}",
++    "cloud_pending_list_failed": "Listen over ventende enheder kunne ikke opdateres.",
++    "cloud_pending_name_for": "Navn til {code}",
++    "cloud_pending_no_signal": "Intet videosignal",
++    "cloud_pending_preview_title": "Skærmeksempel for {code}",
++    "cloud_pending_reject": "Afvis",
++    "cloud_pending_reject_code": "Afvis {code}",
++    "cloud_pending_select": "Vælg {code}",
++    "cloud_pending_title": "Ventende enheder",
++    "cloud_pending_your_devices": "Dine enheder",
+     "confirm": "Bekræft",
+     "connect_to_kvm": "Opret forbindelse til KVM",
+     "connection_quality_check_browser_playback": "Afspilning i browseren",
+diff --git a/ui/localization/messages/de.json b/ui/localization/messages/de.json
+index 48365c60..155babb1 100644
+--- a/ui/localization/messages/de.json
++++ b/ui/localization/messages/de.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "Verwalten Sie Ihre Cloud-KVMs und stellen Sie eine sichere Verbindung zu ihnen her.",
+     "cloud_kvms_no_devices": "Keine Geräte gefunden",
+     "cloud_kvms_no_devices_description": "Sie haben noch keine Geräte mit aktivierter JetKVM Cloud.",
++    "cloud_pending_approve": "Genehmigen",
++    "cloud_pending_approve_code": "{code} genehmigen",
++    "cloud_pending_approve_selected": "Ausgewählte genehmigen",
++    "cloud_pending_approved": "Genehmigt: {codes}",
++    "cloud_pending_description": "Geräte, die Ihrer Cloud beitreten möchten. Prüfen Sie vor dem Genehmigen, ob der Code mit dem auf dem Gerät übereinstimmt.",
++    "cloud_pending_empty_description": "Wenn ein Gerät beitreten möchte, erscheint es hier.",
++    "cloud_pending_empty_title": "Keine ausstehenden Geräte",
++    "cloud_pending_enlarge": "Bildschirmvorschau von {code} vergrößern",
++    "cloud_pending_expires": "Läuft {time} ab",
++    "cloud_pending_failed": "Nicht genehmigt: {codes}",
++    "cloud_pending_list_failed": "Die Liste der ausstehenden Geräte konnte nicht aktualisiert werden.",
++    "cloud_pending_name_for": "Name für {code}",
++    "cloud_pending_no_signal": "Kein Videosignal",
++    "cloud_pending_preview_title": "Bildschirmvorschau von {code}",
++    "cloud_pending_reject": "Ablehnen",
++    "cloud_pending_reject_code": "{code} ablehnen",
++    "cloud_pending_select": "{code} auswählen",
++    "cloud_pending_title": "Ausstehende Geräte",
++    "cloud_pending_your_devices": "Ihre Geräte",
+     "confirm": "Bestätigen",
+     "connect_to_kvm": "Mit KVM verbinden",
+     "connection_quality_check_browser_playback": "Wiedergabe im Browser",
+diff --git a/ui/localization/messages/en.json b/ui/localization/messages/en.json
+index 8eac1613..01a8227a 100644
+--- a/ui/localization/messages/en.json
++++ b/ui/localization/messages/en.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "Manage your cloud KVMs and connect to them securely.",
+     "cloud_kvms_no_devices": "No devices found",
+     "cloud_kvms_no_devices_description": "You don't have any devices with enabled JetKVM Cloud yet.",
++    "cloud_pending_approve": "Approve",
++    "cloud_pending_approve_code": "Approve {code}",
++    "cloud_pending_approve_selected": "Approve selected",
++    "cloud_pending_approved": "Approved: {codes}",
++    "cloud_pending_description": "Devices asking to join your cloud. Check that the code matches the one the device shows before you approve.",
++    "cloud_pending_empty_description": "When a device asks to join, it shows up here.",
++    "cloud_pending_empty_title": "No pending devices",
++    "cloud_pending_enlarge": "Enlarge the screen preview of {code}",
++    "cloud_pending_expires": "Expires {time}",
++    "cloud_pending_failed": "Could not approve: {codes}",
++    "cloud_pending_list_failed": "The list of pending devices could not be refreshed.",
++    "cloud_pending_name_for": "Name for {code}",
++    "cloud_pending_no_signal": "No video signal",
++    "cloud_pending_preview_title": "Screen preview of {code}",
++    "cloud_pending_reject": "Reject",
++    "cloud_pending_reject_code": "Reject {code}",
++    "cloud_pending_select": "Select {code}",
++    "cloud_pending_title": "Pending devices",
++    "cloud_pending_your_devices": "Your devices",
+     "confirm": "Confirm",
+     "connect_to_kvm": "Connect to KVM",
+     "connection_quality_check_browser_playback": "Browser playback",
+diff --git a/ui/localization/messages/es.json b/ui/localization/messages/es.json
+index bd5a906b..43c72611 100644
+--- a/ui/localization/messages/es.json
++++ b/ui/localization/messages/es.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "Administre sus KVM en la nube y conéctese a ellos de forma segura.",
+     "cloud_kvms_no_devices": "No se encontraron dispositivos",
+     "cloud_kvms_no_devices_description": "Aún no tienes ningún dispositivo con JetKVM Cloud habilitado.",
++    "cloud_pending_approve": "Aprobar",
++    "cloud_pending_approve_code": "Aprobar {code}",
++    "cloud_pending_approve_selected": "Aprobar seleccionados",
++    "cloud_pending_approved": "Aprobados: {codes}",
++    "cloud_pending_description": "Dispositivos que piden unirse a su nube. Antes de aprobar, compruebe que el código coincide con el que muestra el dispositivo.",
++    "cloud_pending_empty_description": "Cuando un dispositivo pida unirse, aparecerá aquí.",
++    "cloud_pending_empty_title": "No hay dispositivos pendientes",
++    "cloud_pending_enlarge": "Ampliar la vista previa de pantalla de {code}",
++    "cloud_pending_expires": "Caduca {time}",
++    "cloud_pending_failed": "No se pudo aprobar: {codes}",
++    "cloud_pending_list_failed": "No se pudo actualizar la lista de dispositivos pendientes.",
++    "cloud_pending_name_for": "Nombre para {code}",
++    "cloud_pending_no_signal": "Sin señal de vídeo",
++    "cloud_pending_preview_title": "Vista previa de pantalla de {code}",
++    "cloud_pending_reject": "Rechazar",
++    "cloud_pending_reject_code": "Rechazar {code}",
++    "cloud_pending_select": "Seleccionar {code}",
++    "cloud_pending_title": "Dispositivos pendientes",
++    "cloud_pending_your_devices": "Sus dispositivos",
+     "confirm": "Confirmar",
+     "connect_to_kvm": "Conectarse a KVM",
+     "connection_quality_check_browser_playback": "Reproducción en el navegador",
+diff --git a/ui/localization/messages/fr.json b/ui/localization/messages/fr.json
+index fc57be29..0fbe389b 100644
+--- a/ui/localization/messages/fr.json
++++ b/ui/localization/messages/fr.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "Gérez vos KVM cloud et connectez-vous à eux en toute sécurité.",
+     "cloud_kvms_no_devices": "Aucun appareil trouvé",
+     "cloud_kvms_no_devices_description": "Vous n'avez pas encore d'appareils avec JetKVM Cloud activé.",
++    "cloud_pending_approve": "Approuver",
++    "cloud_pending_approve_code": "Approuver {code}",
++    "cloud_pending_approve_selected": "Approuver la sélection",
++    "cloud_pending_approved": "Approuvés : {codes}",
++    "cloud_pending_description": "Appareils qui demandent à rejoindre votre cloud. Avant d'approuver, vérifiez que le code correspond à celui affiché par l'appareil.",
++    "cloud_pending_empty_description": "Lorsqu'un appareil demande à rejoindre, il apparaît ici.",
++    "cloud_pending_empty_title": "Aucun appareil en attente",
++    "cloud_pending_enlarge": "Agrandir l'aperçu d'écran de {code}",
++    "cloud_pending_expires": "Expire {time}",
++    "cloud_pending_failed": "Impossible d'approuver : {codes}",
++    "cloud_pending_list_failed": "La liste des appareils en attente n'a pas pu être actualisée.",
++    "cloud_pending_name_for": "Nom pour {code}",
++    "cloud_pending_no_signal": "Aucun signal vidéo",
++    "cloud_pending_preview_title": "Aperçu d'écran de {code}",
++    "cloud_pending_reject": "Refuser",
++    "cloud_pending_reject_code": "Refuser {code}",
++    "cloud_pending_select": "Sélectionner {code}",
++    "cloud_pending_title": "Appareils en attente",
++    "cloud_pending_your_devices": "Vos appareils",
+     "confirm": "Confirmer",
+     "connect_to_kvm": "Se connecter à KVM",
+     "connection_quality_check_browser_playback": "Lecture dans le navigateur",
+diff --git a/ui/localization/messages/it.json b/ui/localization/messages/it.json
+index 04df178e..a8df981c 100644
+--- a/ui/localization/messages/it.json
++++ b/ui/localization/messages/it.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "Gestisci i tuoi KVM cloud e connettiti ad essi in modo sicuro.",
+     "cloud_kvms_no_devices": "Nessun dispositivo trovato",
+     "cloud_kvms_no_devices_description": "Non hai ancora alcun dispositivo con JetKVM Cloud abilitato.",
++    "cloud_pending_approve": "Approva",
++    "cloud_pending_approve_code": "Approva {code}",
++    "cloud_pending_approve_selected": "Approva selezionati",
++    "cloud_pending_approved": "Approvati: {codes}",
++    "cloud_pending_description": "Dispositivi che chiedono di unirsi al tuo cloud. Prima di approvare, verifica che il codice corrisponda a quello mostrato dal dispositivo.",
++    "cloud_pending_empty_description": "Quando un dispositivo chiede di unirsi, compare qui.",
++    "cloud_pending_empty_title": "Nessun dispositivo in attesa",
++    "cloud_pending_enlarge": "Ingrandisci l'anteprima dello schermo di {code}",
++    "cloud_pending_expires": "Scade {time}",
++    "cloud_pending_failed": "Impossibile approvare: {codes}",
++    "cloud_pending_list_failed": "Impossibile aggiornare l'elenco dei dispositivi in attesa.",
++    "cloud_pending_name_for": "Nome per {code}",
++    "cloud_pending_no_signal": "Nessun segnale video",
++    "cloud_pending_preview_title": "Anteprima dello schermo di {code}",
++    "cloud_pending_reject": "Rifiuta",
++    "cloud_pending_reject_code": "Rifiuta {code}",
++    "cloud_pending_select": "Seleziona {code}",
++    "cloud_pending_title": "Dispositivi in attesa",
++    "cloud_pending_your_devices": "I tuoi dispositivi",
+     "confirm": "Conferma",
+     "connect_to_kvm": "Connettiti a KVM",
+     "connection_quality_check_browser_playback": "Riproduzione nel browser",
+diff --git a/ui/localization/messages/ja.json b/ui/localization/messages/ja.json
+index 213b3f29..3dfa83a6 100644
+--- a/ui/localization/messages/ja.json
++++ b/ui/localization/messages/ja.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "クラウドKVMを管理し、安全に接続します。",
+     "cloud_kvms_no_devices": "デバイスが見つかりません",
+     "cloud_kvms_no_devices_description": "JetKVM Cloudが有効になっているデバイスがまだありません。",
++    "cloud_pending_approve": "承認",
++    "cloud_pending_approve_code": "{code} を承認",
++    "cloud_pending_approve_selected": "選択したものを承認",
++    "cloud_pending_approved": "承認済み: {codes}",
++    "cloud_pending_description": "クラウドへの参加を求めているデバイスです。承認する前に、コードがデバイスに表示されているものと一致することを確認してください。",
++    "cloud_pending_empty_description": "デバイスが参加を求めると、ここに表示されます。",
++    "cloud_pending_empty_title": "保留中のデバイスはありません",
++    "cloud_pending_enlarge": "{code} の画面プレビューを拡大",
++    "cloud_pending_expires": "期限: {time}",
++    "cloud_pending_failed": "承認できませんでした: {codes}",
++    "cloud_pending_list_failed": "保留中のデバイスの一覧を更新できませんでした。",
++    "cloud_pending_name_for": "{code} の名前",
++    "cloud_pending_no_signal": "映像信号なし",
++    "cloud_pending_preview_title": "{code} の画面プレビュー",
++    "cloud_pending_reject": "拒否",
++    "cloud_pending_reject_code": "{code} を拒否",
++    "cloud_pending_select": "{code} を選択",
++    "cloud_pending_title": "保留中のデバイス",
++    "cloud_pending_your_devices": "デバイス",
+     "confirm": "確認",
+     "connect_to_kvm": "KVMに接続",
+     "connection_quality_check_browser_playback": "ブラウザーでの再生",
+diff --git a/ui/localization/messages/ko.json b/ui/localization/messages/ko.json
+index b82cd8dd..c43f6789 100644
+--- a/ui/localization/messages/ko.json
++++ b/ui/localization/messages/ko.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "클라우드 KVM을 관리하고 안전하게 연결합니다.",
+     "cloud_kvms_no_devices": "장치를 찾을 수 없음",
+     "cloud_kvms_no_devices_description": "JetKVM Cloud가 활성화된 장치가 없습니다.",
++    "cloud_pending_approve": "승인",
++    "cloud_pending_approve_code": "{code} 승인",
++    "cloud_pending_approve_selected": "선택 항목 승인",
++    "cloud_pending_approved": "승인됨: {codes}",
++    "cloud_pending_description": "클라우드 참여를 요청한 장치입니다. 승인하기 전에 코드가 장치에 표시된 코드와 일치하는지 확인하세요.",
++    "cloud_pending_empty_description": "장치가 참여를 요청하면 여기에 표시됩니다.",
++    "cloud_pending_empty_title": "대기 중인 장치 없음",
++    "cloud_pending_enlarge": "{code} 화면 미리보기 확대",
++    "cloud_pending_expires": "만료: {time}",
++    "cloud_pending_failed": "승인하지 못함: {codes}",
++    "cloud_pending_list_failed": "대기 중인 장치 목록을 새로 고칠 수 없습니다.",
++    "cloud_pending_name_for": "{code}의 이름",
++    "cloud_pending_no_signal": "비디오 신호 없음",
++    "cloud_pending_preview_title": "{code} 화면 미리보기",
++    "cloud_pending_reject": "거부",
++    "cloud_pending_reject_code": "{code} 거부",
++    "cloud_pending_select": "{code} 선택",
++    "cloud_pending_title": "대기 중인 장치",
++    "cloud_pending_your_devices": "내 장치",
+     "confirm": "확인",
+     "connect_to_kvm": "KVM에 연결",
+     "connection_quality_check_browser_playback": "브라우저 재생",
+diff --git a/ui/localization/messages/nb.json b/ui/localization/messages/nb.json
+index 946544f4..95c23197 100644
+--- a/ui/localization/messages/nb.json
++++ b/ui/localization/messages/nb.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "Administrer skybaserte KVM-er og koble til dem sikkert.",
+     "cloud_kvms_no_devices": "Ingen enheter funnet",
+     "cloud_kvms_no_devices_description": "Du har ingen enheter med aktivert JetKVM Cloud ennå.",
++    "cloud_pending_approve": "Godkjenn",
++    "cloud_pending_approve_code": "Godkjenn {code}",
++    "cloud_pending_approve_selected": "Godkjenn valgte",
++    "cloud_pending_approved": "Godkjent: {codes}",
++    "cloud_pending_description": "Enheter som ber om å bli med i skyen din. Sjekk at koden stemmer med den enheten viser, før du godkjenner.",
++    "cloud_pending_empty_description": "Når en enhet ber om å bli med, vises den her.",
++    "cloud_pending_empty_title": "Ingen ventende enheter",
++    "cloud_pending_enlarge": "Forstørr skjermforhåndsvisningen for {code}",
++    "cloud_pending_expires": "Utløper {time}",
++    "cloud_pending_failed": "Kunne ikke godkjenne: {codes}",
++    "cloud_pending_list_failed": "Listen over ventende enheter kunne ikke oppdateres.",
++    "cloud_pending_name_for": "Navn for {code}",
++    "cloud_pending_no_signal": "Ingen videosignal",
++    "cloud_pending_preview_title": "Skjermforhåndsvisning for {code}",
++    "cloud_pending_reject": "Avvis",
++    "cloud_pending_reject_code": "Avvis {code}",
++    "cloud_pending_select": "Velg {code}",
++    "cloud_pending_title": "Ventende enheter",
++    "cloud_pending_your_devices": "Enhetene dine",
+     "confirm": "Bekreft",
+     "connect_to_kvm": "Koble til KVM",
+     "connection_quality_check_browser_playback": "Avspilling i nettleseren",
+diff --git a/ui/localization/messages/pt.json b/ui/localization/messages/pt.json
+index cbab09f2..98e79f23 100644
+--- a/ui/localization/messages/pt.json
++++ b/ui/localization/messages/pt.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "Gerencie seus KVMs na nuvem e conecte-se a eles com segurança.",
+     "cloud_kvms_no_devices": "Nenhum dispositivo encontrado",
+     "cloud_kvms_no_devices_description": "Você ainda não tem nenhum dispositivo com JetKVM Cloud habilitado.",
++    "cloud_pending_approve": "Aprovar",
++    "cloud_pending_approve_code": "Aprovar {code}",
++    "cloud_pending_approve_selected": "Aprovar selecionados",
++    "cloud_pending_approved": "Aprovados: {codes}",
++    "cloud_pending_description": "Dispositivos que pedem para se juntar à sua cloud. Antes de aprovar, verifique se o código corresponde ao que o dispositivo mostra.",
++    "cloud_pending_empty_description": "Quando um dispositivo pedir para se juntar, aparece aqui.",
++    "cloud_pending_empty_title": "Sem dispositivos pendentes",
++    "cloud_pending_enlarge": "Ampliar a pré-visualização do ecrã de {code}",
++    "cloud_pending_expires": "Expira {time}",
++    "cloud_pending_failed": "Não foi possível aprovar: {codes}",
++    "cloud_pending_list_failed": "Não foi possível atualizar a lista de dispositivos pendentes.",
++    "cloud_pending_name_for": "Nome para {code}",
++    "cloud_pending_no_signal": "Sem sinal de vídeo",
++    "cloud_pending_preview_title": "Pré-visualização do ecrã de {code}",
++    "cloud_pending_reject": "Rejeitar",
++    "cloud_pending_reject_code": "Rejeitar {code}",
++    "cloud_pending_select": "Selecionar {code}",
++    "cloud_pending_title": "Dispositivos pendentes",
++    "cloud_pending_your_devices": "Os seus dispositivos",
+     "confirm": "Confirmar",
+     "connect_to_kvm": "Conectar ao KVM",
+     "connection_quality_check_browser_playback": "Reprodução no navegador",
+diff --git a/ui/localization/messages/ru.json b/ui/localization/messages/ru.json
+index 3fd6799b..890c91c1 100644
+--- a/ui/localization/messages/ru.json
++++ b/ui/localization/messages/ru.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "Управляйте облачными KVM и подключайтесь к ним безопасно.",
+     "cloud_kvms_no_devices": "Устройств не найдено",
+     "cloud_kvms_no_devices_description": "У вас пока нет устройств с включённым JetKVM Cloud.",
++    "cloud_pending_approve": "Одобрить",
++    "cloud_pending_approve_code": "Одобрить {code}",
++    "cloud_pending_approve_selected": "Одобрить выбранные",
++    "cloud_pending_approved": "Одобрено: {codes}",
++    "cloud_pending_description": "Устройства, которые просят добавить их в ваше облако. Перед одобрением проверьте, что код совпадает с показанным на устройстве.",
++    "cloud_pending_empty_description": "Когда устройство попросит добавить его, оно появится здесь.",
++    "cloud_pending_empty_title": "Нет ожидающих устройств",
++    "cloud_pending_enlarge": "Увеличить предпросмотр экрана {code}",
++    "cloud_pending_expires": "Истекает {time}",
++    "cloud_pending_failed": "Не удалось одобрить: {codes}",
++    "cloud_pending_list_failed": "Не удалось обновить список ожидающих устройств.",
++    "cloud_pending_name_for": "Имя для {code}",
++    "cloud_pending_no_signal": "Нет видеосигнала",
++    "cloud_pending_preview_title": "Предпросмотр экрана {code}",
++    "cloud_pending_reject": "Отклонить",
++    "cloud_pending_reject_code": "Отклонить {code}",
++    "cloud_pending_select": "Выбрать {code}",
++    "cloud_pending_title": "Ожидающие устройства",
++    "cloud_pending_your_devices": "Ваши устройства",
+     "confirm": "Подтвердить",
+     "connect_to_kvm": "Подключиться к KVM",
+     "connection_quality_check_browser_playback": "Воспроизведение в браузере",
+diff --git a/ui/localization/messages/sk.json b/ui/localization/messages/sk.json
+index c4264e55..96fdd615 100644
+--- a/ui/localization/messages/sk.json
++++ b/ui/localization/messages/sk.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "Spravujte vaše cloud KVM a bezpečne sa k nim pripájajte.",
+     "cloud_kvms_no_devices": "Nenašli sa žiadne zariadenia",
+     "cloud_kvms_no_devices_description": "Zatiaľ nemáte žiadne zariadenia s povoleným JetKVM Cloud.",
++    "cloud_pending_approve": "Schváliť",
++    "cloud_pending_approve_code": "Schváliť {code}",
++    "cloud_pending_approve_selected": "Schváliť vybrané",
++    "cloud_pending_approved": "Schválené: {codes}",
++    "cloud_pending_description": "Zariadenia, ktoré žiadajú o pripojenie k vášmu cloudu. Pred schválením skontrolujte, či sa kód zhoduje s kódom na zariadení.",
++    "cloud_pending_empty_description": "Keď zariadenie požiada o pripojenie, zobrazí sa tu.",
++    "cloud_pending_empty_title": "Žiadne čakajúce zariadenia",
++    "cloud_pending_enlarge": "Zväčšiť náhľad obrazovky {code}",
++    "cloud_pending_expires": "Vyprší {time}",
++    "cloud_pending_failed": "Nepodarilo sa schváliť: {codes}",
++    "cloud_pending_list_failed": "Zoznam čakajúcich zariadení sa nepodarilo obnoviť.",
++    "cloud_pending_name_for": "Názov pre {code}",
++    "cloud_pending_no_signal": "Žiadny videosignál",
++    "cloud_pending_preview_title": "Náhľad obrazovky {code}",
++    "cloud_pending_reject": "Zamietnuť",
++    "cloud_pending_reject_code": "Zamietnuť {code}",
++    "cloud_pending_select": "Vybrať {code}",
++    "cloud_pending_title": "Čakajúce zariadenia",
++    "cloud_pending_your_devices": "Vaše zariadenia",
+     "confirm": "Potvrdiť",
+     "connect_to_kvm": "Pripojiť sa ku KVM",
+     "connection_quality_check_browser_playback": "Prehrávanie v prehliadači",
+diff --git a/ui/localization/messages/sv.json b/ui/localization/messages/sv.json
+index 1ea2d7d3..d8480b7d 100644
+--- a/ui/localization/messages/sv.json
++++ b/ui/localization/messages/sv.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "Hantera dina moln-KVM:er och anslut till dem säkert.",
+     "cloud_kvms_no_devices": "Inga enheter hittades",
+     "cloud_kvms_no_devices_description": "Du har inga enheter med aktiverat JetKVM Cloud ännu.",
++    "cloud_pending_approve": "Godkänn",
++    "cloud_pending_approve_code": "Godkänn {code}",
++    "cloud_pending_approve_selected": "Godkänn valda",
++    "cloud_pending_approved": "Godkända: {codes}",
++    "cloud_pending_description": "Enheter som ber om att få gå med i ditt moln. Kontrollera att koden stämmer med den som enheten visar innan du godkänner.",
++    "cloud_pending_empty_description": "När en enhet ber om att få gå med visas den här.",
++    "cloud_pending_empty_title": "Inga väntande enheter",
++    "cloud_pending_enlarge": "Förstora skärmförhandsvisningen för {code}",
++    "cloud_pending_expires": "Går ut {time}",
++    "cloud_pending_failed": "Kunde inte godkänna: {codes}",
++    "cloud_pending_list_failed": "Listan över väntande enheter kunde inte uppdateras.",
++    "cloud_pending_name_for": "Namn för {code}",
++    "cloud_pending_no_signal": "Ingen videosignal",
++    "cloud_pending_preview_title": "Skärmförhandsvisning för {code}",
++    "cloud_pending_reject": "Avvisa",
++    "cloud_pending_reject_code": "Avvisa {code}",
++    "cloud_pending_select": "Välj {code}",
++    "cloud_pending_title": "Väntande enheter",
++    "cloud_pending_your_devices": "Dina enheter",
+     "confirm": "Bekräfta",
+     "connect_to_kvm": "Anslut till KVM",
+     "connection_quality_check_browser_playback": "Uppspelning i webbläsaren",
+diff --git a/ui/localization/messages/tr.json b/ui/localization/messages/tr.json
+index 2db3c6fb..9045a200 100644
+--- a/ui/localization/messages/tr.json
++++ b/ui/localization/messages/tr.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "Bulut KVM'lerinizi yönetin ve onlara güvenli bir şekilde bağlanın.",
+     "cloud_kvms_no_devices": "Cihaz bulunamadı",
+     "cloud_kvms_no_devices_description": "JetKVM Bulut'u etkin olan herhangi bir cihazınız yok.",
++    "cloud_pending_approve": "Onayla",
++    "cloud_pending_approve_code": "{code} kodunu onayla",
++    "cloud_pending_approve_selected": "Seçilenleri onayla",
++    "cloud_pending_approved": "Onaylandı: {codes}",
++    "cloud_pending_description": "Bulutunuza katılmak isteyen cihazlar. Onaylamadan önce kodun cihazda gösterilen kodla eşleştiğini kontrol edin.",
++    "cloud_pending_empty_description": "Bir cihaz katılmak istediğinde burada görünür.",
++    "cloud_pending_empty_title": "Bekleyen cihaz yok",
++    "cloud_pending_enlarge": "{code} ekran önizlemesini büyüt",
++    "cloud_pending_expires": "Sona erme: {time}",
++    "cloud_pending_failed": "Onaylanamadı: {codes}",
++    "cloud_pending_list_failed": "Bekleyen cihazların listesi yenilenemedi.",
++    "cloud_pending_name_for": "{code} için ad",
++    "cloud_pending_no_signal": "Video sinyali yok",
++    "cloud_pending_preview_title": "{code} ekran önizlemesi",
++    "cloud_pending_reject": "Reddet",
++    "cloud_pending_reject_code": "{code} kodunu reddet",
++    "cloud_pending_select": "{code} kodunu seç",
++    "cloud_pending_title": "Bekleyen cihazlar",
++    "cloud_pending_your_devices": "Cihazlarınız",
+     "confirm": "Onayla",
+     "connect_to_kvm": "KVM'ye Bağlan",
+     "connection_quality_check_browser_playback": "Tarayıcıda oynatma",
+diff --git a/ui/localization/messages/uk.json b/ui/localization/messages/uk.json
+index 69e64ce1..fd361c61 100644
+--- a/ui/localization/messages/uk.json
++++ b/ui/localization/messages/uk.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "Керуйте своїми хмарними KVM і безпечно підключайтеся до них.",
+     "cloud_kvms_no_devices": "Пристроїв не знайдено",
+     "cloud_kvms_no_devices_description": "У вас ще немає пристроїв з увімкненим JetKVM Cloud.",
++    "cloud_pending_approve": "Схвалити",
++    "cloud_pending_approve_code": "Схвалити {code}",
++    "cloud_pending_approve_selected": "Схвалити вибрані",
++    "cloud_pending_approved": "Схвалено: {codes}",
++    "cloud_pending_description": "Пристрої, які просять додати їх до вашої хмари. Перед схваленням перевірте, що код збігається з показаним на пристрої.",
++    "cloud_pending_empty_description": "Коли пристрій попросить додати його, він з'явиться тут.",
++    "cloud_pending_empty_title": "Немає пристроїв в очікуванні",
++    "cloud_pending_enlarge": "Збільшити попередній перегляд екрана {code}",
++    "cloud_pending_expires": "Спливає {time}",
++    "cloud_pending_failed": "Не вдалося схвалити: {codes}",
++    "cloud_pending_list_failed": "Не вдалося оновити список пристроїв, що очікують.",
++    "cloud_pending_name_for": "Назва для {code}",
++    "cloud_pending_no_signal": "Немає відеосигналу",
++    "cloud_pending_preview_title": "Попередній перегляд екрана {code}",
++    "cloud_pending_reject": "Відхилити",
++    "cloud_pending_reject_code": "Відхилити {code}",
++    "cloud_pending_select": "Вибрати {code}",
++    "cloud_pending_title": "Пристрої в очікуванні",
++    "cloud_pending_your_devices": "Ваші пристрої",
+     "confirm": "Підтвердити",
+     "connect_to_kvm": "Підключитися до KVM",
+     "connection_quality_check_browser_playback": "Відтворення в браузері",
+diff --git a/ui/localization/messages/zh-tw.json b/ui/localization/messages/zh-tw.json
+index 74bd85ce..ff430cb0 100644
+--- a/ui/localization/messages/zh-tw.json
++++ b/ui/localization/messages/zh-tw.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "管理您的雲端 KVM 並安全地連接至它們。",
+     "cloud_kvms_no_devices": "找不到裝置",
+     "cloud_kvms_no_devices_description": "您尚未擁有任何已啟用 JetKVM Cloud 的裝置。",
++    "cloud_pending_approve": "核准",
++    "cloud_pending_approve_code": "核准 {code}",
++    "cloud_pending_approve_selected": "核准所選項目",
++    "cloud_pending_approved": "已核准：{codes}",
++    "cloud_pending_description": "請求加入您雲端的裝置。核准前，請確認代碼與裝置顯示的相符。",
++    "cloud_pending_empty_description": "裝置請求加入時會顯示在這裡。",
++    "cloud_pending_empty_title": "沒有待處理的裝置",
++    "cloud_pending_enlarge": "放大 {code} 的畫面預覽",
++    "cloud_pending_expires": "到期時間：{time}",
++    "cloud_pending_failed": "無法核准：{codes}",
++    "cloud_pending_list_failed": "無法重新整理待處理裝置清單。",
++    "cloud_pending_name_for": "{code} 的名稱",
++    "cloud_pending_no_signal": "無視訊訊號",
++    "cloud_pending_preview_title": "{code} 的畫面預覽",
++    "cloud_pending_reject": "拒絕",
++    "cloud_pending_reject_code": "拒絕 {code}",
++    "cloud_pending_select": "選取 {code}",
++    "cloud_pending_title": "待處理的裝置",
++    "cloud_pending_your_devices": "您的裝置",
+     "confirm": "確認",
+     "connect_to_kvm": "連接至 KVM",
+     "connection_quality_check_browser_playback": "瀏覽器播放",
+diff --git a/ui/localization/messages/zh.json b/ui/localization/messages/zh.json
+index e31e7c4c..899553fc 100644
+--- a/ui/localization/messages/zh.json
++++ b/ui/localization/messages/zh.json
+@@ -285,6 +285,25 @@
+     "cloud_kvms_description": "管理您的云端 KVM 设备并安全地进行连接。",
+     "cloud_kvms_no_devices": "未找到任何设备",
+     "cloud_kvms_no_devices_description": "您还没有任何启用了 JetKVM 云服务的设备。",
++    "cloud_pending_approve": "批准",
++    "cloud_pending_approve_code": "批准 {code}",
++    "cloud_pending_approve_selected": "批准所选项",
++    "cloud_pending_approved": "已批准：{codes}",
++    "cloud_pending_description": "请求加入您的云的设备。批准前，请确认代码与设备显示的一致。",
++    "cloud_pending_empty_description": "设备请求加入时会显示在这里。",
++    "cloud_pending_empty_title": "没有待处理的设备",
++    "cloud_pending_enlarge": "放大 {code} 的屏幕预览",
++    "cloud_pending_expires": "过期时间：{time}",
++    "cloud_pending_failed": "无法批准：{codes}",
++    "cloud_pending_list_failed": "无法刷新待处理设备列表。",
++    "cloud_pending_name_for": "{code} 的名称",
++    "cloud_pending_no_signal": "无视频信号",
++    "cloud_pending_preview_title": "{code} 的屏幕预览",
++    "cloud_pending_reject": "拒绝",
++    "cloud_pending_reject_code": "拒绝 {code}",
++    "cloud_pending_select": "选择 {code}",
++    "cloud_pending_title": "待处理的设备",
++    "cloud_pending_your_devices": "您的设备",
+     "confirm": "确认",
+     "connect_to_kvm": "连接到 KVM",
+     "connection_quality_check_browser_playback": "浏览器播放",
+diff --git a/ui/src/components/AddDeviceByCode.tsx b/ui/src/components/AddDeviceByCode.tsx
+index ad965edb..30458edc 100644
+--- a/ui/src/components/AddDeviceByCode.tsx
++++ b/ui/src/components/AddDeviceByCode.tsx
+@@ -9,10 +9,10 @@ import { FieldError, InputFieldWithLabel } from "@components/InputField";
+ import { m } from "@localizations/messages.js";
+ import { getLocale } from "@localizations/runtime.js";
+ 
+-const enrollments = `${CLOUD_API}/devices/enrollments`;
++export const enrollments = `${CLOUD_API}/devices/enrollments`;
+ const answerMs = 15_000;
+ 
+-interface FoundEnrollment {
++export interface FoundEnrollment {
+   userCode: string;
+   deviceId: string;
+   createdAt: string;
+@@ -21,7 +21,7 @@ interface FoundEnrollment {
+ 
+ // A request to the cloud that gives up by itself after a while. Abort it when
+ // its answer is no longer wanted, and when it is done.
+-function attempt() {
++export function attempt() {
+   const request = new AbortController();
+   const timer = setTimeout(
+     () => request.abort(new DOMException("No answer in time", "TimeoutError")),
+@@ -35,7 +35,7 @@ const isJson = (answer: Response) => !!answer.headers.get("Content-Type")?.inclu
+ 
+ // The cloud gives one answer for a code it does not know and for one that expired.
+ // It words its own errors as JSON, so any other 404 is a route that it does not have.
+-function failure(answer: unknown, route?: "lookup") {
++export function failure(answer: unknown, route?: "lookup") {
+   if (answer instanceof DOMException && answer.name === "TimeoutError")
+     return m.cloud_enroll_no_answer();
+   if (!(answer instanceof Response)) return m.cloud_enroll_failed({ error: String(answer) });
+@@ -47,14 +47,14 @@ function failure(answer: unknown, route?: "lookup") {
+   return m.cloud_enroll_failed({ error: answer.statusText || String(answer.status) });
+ }
+ 
+-const clockTime = (date: string) =>
++export const clockTime = (date: string) =>
+   new Intl.DateTimeFormat(getLocale() || "en-US", { hour: "2-digit", minute: "2-digit" }).format(
+     new Date(date),
+   );
+ 
+ // The image needs the session cookie, so it is fetched and shown from memory.
+ // It belongs to one enrollment: another one never shows the picture of the last.
+-function useEnrollmentScreen(enrollment: FoundEnrollment | null) {
++export function useEnrollmentScreen(enrollment: FoundEnrollment | null) {
+   const [screen, setScreen] = useState<{ url: string } | "failed" | null>(null);
+   const userCode = enrollment?.hasScreen ? enrollment.userCode : null;
+   const { deviceId, createdAt } = enrollment ?? {};
+@@ -96,11 +96,11 @@ function useEnrollmentScreen(enrollment: FoundEnrollment | null) {
+   };
+ }
+ 
+-const screenFrame =
++export const screenFrame =
+   "aspect-video w-full rounded-md bg-black object-contain ring-1 ring-line-strong";
+ 
+ // Stands where a screen image would be.
+-function ScreenPlaceholder({ text }: { text: string }) {
++export function ScreenPlaceholder({ text }: { text: string }) {
+   return (
+     <div className="grid aspect-video w-full place-items-center rounded-md bg-surface-strong px-2 text-center text-[11px] leading-[14px] text-ink-subtle">
+       {text}
+diff --git a/ui/src/components/PendingDevices.tsx b/ui/src/components/PendingDevices.tsx
+new file mode 100644
+index 00000000..57bb2406
+--- /dev/null
++++ b/ui/src/components/PendingDevices.tsx
+@@ -0,0 +1,442 @@
++import { CloseButton, DialogTitle } from "@headlessui/react";
++import { useCallback, useEffect, useRef, useState } from "react";
++import { useInterval } from "usehooks-ts";
++
++import api from "@/api";
++import { formatters } from "@/utils";
++import {
++  attempt,
++  clockTime,
++  enrollments,
++  failure,
++  type FoundEnrollment,
++  screenFrame,
++  ScreenPlaceholder,
++  useEnrollmentScreen,
++} from "@components/AddDeviceByCode";
++import { Button } from "@components/Button";
++import { Checkbox } from "@components/Checkbox";
++import { FieldError, InputFieldWithLabel } from "@components/InputField";
++import Modal from "@components/Modal";
++import { SettingsSection } from "@components/SettingsSection";
++import { m } from "@localizations/messages.js";
++
++const refreshMs = 4000;
++
++interface PendingEnrollment extends FoundEnrollment {
++  expiresAt: string;
++}
++
++// What the page keeps for one row. The cloud can give the code of an enrollment
++// that is gone to another device, so the code alone does not name a row.
++interface Row {
++  name?: string;
++  selected?: boolean;
++  error?: string;
++}
++const rowKey = ({ userCode, deviceId, createdAt }: PendingEnrollment) =>
++  `${userCode} ${deviceId} ${createdAt}`;
++
++interface Outcome {
++  approved: string[];
++  failed: { key: string; userCode: string; reason: string }[];
++  // Whether the codes that failed came from Approve selected.
++  bulk: boolean;
++}
++
++function PendingDevice({
++  enrollment,
++  name,
++  onName,
++  selected,
++  onSelect,
++  error,
++  busy,
++  onApprove,
++  onReject,
++}: {
++  enrollment: PendingEnrollment;
++  name: string;
++  onName: (name: string) => void;
++  selected: boolean;
++  onSelect: (selected: boolean) => void;
++  error?: string;
++  busy: boolean;
++  onApprove: () => void;
++  onReject: () => void;
++}) {
++  const { userCode, deviceId, createdAt, expiresAt, hasScreen } = enrollment;
++  const screen = useEnrollmentScreen(enrollment);
++  const [enlarged, setEnlarged] = useState(false);
++  const screenAt = m.cloud_enroll_screen_at({ time: clockTime(createdAt) });
++
++  return (
++    <li
++      data-testid={`pending-device-${userCode}`}
++      data-row={rowKey(enrollment)}
++      className="flex items-start gap-x-3 py-3.5 select-text first:pt-0 last:pb-0 lg:items-center"
++    >
++      <Checkbox
++        size="SM"
++        aria-label={m.cloud_pending_select({ code: userCode })}
++        checked={selected}
++        disabled={busy}
++        onChange={event => onSelect(event.target.checked)}
++      />
++      <div className="grid min-w-0 flex-1 items-center gap-x-4 gap-y-3 lg:grid-cols-[160px_minmax(0,1.3fr)_minmax(0,1.2fr)_auto]">
++        <div className="w-40">
++          {screen.url ? (
++            <button
++              type="button"
++              aria-label={m.cloud_pending_enlarge({ code: userCode })}
++              className="block w-full cursor-zoom-in rounded-md outline-none hover:ring-2 hover:ring-accent focus-visible:ring-[3px] focus-visible:ring-accent/60"
++              onClick={() => setEnlarged(true)}
++            >
++              <img src={screen.url} alt="" className={screenFrame} onError={screen.broken} />
++            </button>
++          ) : (
++            <ScreenPlaceholder
++              text={
++                !hasScreen
++                  ? m.cloud_pending_no_signal()
++                  : screen.failed
++                    ? m.cloud_enroll_screen_unavailable()
++                    : ""
++              }
++            />
++          )}
++          {screen.url && (
++            <p className="mt-1 text-[11px] leading-[14px] text-ink-subtle">{screenAt}</p>
++          )}
++        </div>
++        <div className="min-w-0">
++          <p className="font-mono text-lg leading-6 font-semibold tracking-[0.08em] text-ink">
++            {userCode}
++          </p>
++          <p className="font-mono text-[12.5px] leading-5 break-all text-ink-muted">{deviceId}</p>
++          <p className="text-xs leading-5 text-ink-subtle">
++            {m.cloud_enroll_asked({ time: formatters.timeAgo(new Date(createdAt)) ?? "" })}
++            {" · "}
++            {m.cloud_pending_expires({ time: formatters.timeAgo(new Date(expiresAt)) ?? "" })}
++          </p>
++        </div>
++        <InputFieldWithLabel
++          size="SM"
++          label={m.macro_name_label()}
++          aria-label={m.cloud_pending_name_for({ code: userCode })}
++          placeholder={m.register_device_name_placeholder()}
++          data-1p-ignore
++          value={name}
++          disabled={busy}
++          onChange={event => onName(event.target.value)}
++        />
++        <div className="flex flex-wrap gap-2">
++          <Button
++            size="XS"
++            theme="primary"
++            text={m.cloud_pending_approve()}
++            aria-label={m.cloud_pending_approve_code({ code: userCode })}
++            disabled={busy}
++            onClick={onApprove}
++          />
++          <Button
++            size="XS"
++            theme="lightDanger"
++            text={m.cloud_pending_reject()}
++            aria-label={m.cloud_pending_reject_code({ code: userCode })}
++            disabled={busy}
++            onClick={onReject}
++          />
++        </div>
++        {error && (
++          <div role="alert" className="lg:col-span-full">
++            <FieldError error={error} />
++          </div>
++        )}
++      </div>
++      <Modal open={enlarged && !!screen.url} onClose={() => setEnlarged(false)} placement="center">
++        <div className="pointer-events-auto mx-auto w-full max-w-[720px] rounded-2xl bg-column p-3.5 text-left shadow-panel">
++          <div className="mb-2.5 flex items-center justify-between gap-3">
++            <DialogTitle className="text-[13px] leading-5 font-semibold text-ink">
++              {m.cloud_pending_preview_title({ code: userCode })}
++            </DialogTitle>
++            <CloseButton as={Button} size="XS" theme="light" text={m.close()} />
++          </div>
++          {screen.url && (
++            <img src={screen.url} alt={m.cloud_enroll_screen_alt()} className={screenFrame} />
++          )}
++          <p className="mt-2 text-xs leading-5 break-all text-ink-subtle">
++            {screenAt} · {deviceId}
++          </p>
++        </div>
++      </Modal>
++    </li>
++  );
++}
++
++export function PendingDevices({ onAdded }: { onAdded: () => void }) {
++  // The cloud is asked whether it lists pending devices until it says yes or no.
++  const [phase, setPhase] = useState<"asking" | "off" | "on">("asking");
++  // Null until the first list arrives.
++  const [pending, setPending] = useState<PendingEnrollment[] | null>(null);
++  const [listError, setListError] = useState<string | null>(null);
++  const [rows, setRows] = useState<Record<string, Row>>({});
++  // The rows with an approval or a rejection on its way.
++  const [acting, setActing] = useState<string[]>([]);
++  const [approvingSelected, setApprovingSelected] = useState(false);
++  const [outcome, setOutcome] = useState<Outcome | null>(null);
++  const section = useRef<HTMLDivElement>(null);
++  // The row that had the focus last. A busy row is disabled, which gives its focus up.
++  const focusedRow = useRef<string | null>(null);
++  const refocus = useRef(false);
++  // The list or settings request whose answer is awaited, and the actions on their way.
++  const asking = useRef<AbortController | null>(null);
++  const actions = useRef(new Set<AbortController>());
++  const mounted = useRef(false);
++
++  useEffect(() => {
++    mounted.current = true;
++    const { current: outstanding } = actions;
++    return () => {
++      mounted.current = false;
++      asking.current?.abort("left");
++      asking.current = null;
++      for (const request of outstanding) request.abort("left");
++    };
++  }, []);
++
++  const setRow = (key: string, change: Row) =>
++    setRows(current => ({ ...current, [key]: { ...current[key], ...change } }));
++
++  // A row that leaves the list takes the focus with it. The section gets it instead.
++  const keepFocus = (leaves: (key: string) => boolean) => {
++    const key = focusedRow.current;
++    if (!key || !leaves(key)) return;
++    focusedRow.current = null;
++    const active = document.activeElement;
++    const inRow = active?.closest<HTMLElement>("[data-row]")?.dataset.row === key;
++    if (inRow || active === document.body) refocus.current = true;
++  };
++
++  // Shows a list, and keeps what the page knows only for the rows that are in it.
++  const show = useCallback((list: PendingEnrollment[] | null) => {
++    const keys = new Set(list?.map(rowKey));
++    keepFocus(key => !keys.has(key));
++    setPending(list);
++    setRows(current =>
++      Object.fromEntries(Object.entries(current).filter(([key]) => keys.has(key))),
++    );
++  }, []);
++
++  useEffect(() => {
++    if (!refocus.current) return;
++    refocus.current = false;
++    section.current?.focus();
++  }, [pending]);
++
++  // One request at a time. An answer that was asked for before a row changed
++  // here, or before the page was left, is dropped.
++  const refresh = useCallback(async () => {
++    if (asking.current || !mounted.current || phase === "off") return;
++    const request = attempt();
++    asking.current = request;
++    const current = () => asking.current === request;
++    let listing = phase === "on";
++    try {
++      if (!listing) {
++        const res = await api.GET(`${enrollments}/settings`, { signal: request.signal });
++        // A cloud without enrollments, or one that will not tell, lists nothing.
++        if (!res.ok && res.status < 500 && res.status !== 429) {
++          if (current()) setPhase("off");
++          return;
++        }
++        const settings = res.ok ? ((await res.json()) as { pendingList?: boolean }) : null;
++        if (!current() || !settings) return;
++        if (!settings.pendingList) return setPhase("off");
++        setPhase("on");
++        listing = true;
++      }
++      const res = await api.GET(enrollments, { signal: request.signal });
++      const list = res.ok ? ((await res.json()) as PendingEnrollment[]) : null;
++      if (!current()) return;
++      if (list) {
++        setListError(null);
++        show(list);
++      } else if (res.status === 404) {
++        // The cloud stopped listing. Nothing here can be acted on any more.
++        setPhase("off");
++        setListError(null);
++        show(null);
++      } else {
++        setListError(failure(res));
++      }
++    } catch (e) {
++      if (!current()) return;
++      console.error(e);
++      if (listing) setListError(failure(request.signal.aborted ? request.signal.reason : e));
++    } finally {
++      request.abort();
++      if (current()) asking.current = null;
++    }
++  }, [phase, show]);
++
++  useEffect(() => {
++    void refresh();
++  }, [refresh]);
++  useInterval(refresh, phase === "off" ? null : refreshMs);
++
++  // Answers with the reason for a failure, and with null when it worked. A row
++  // that is done leaves the list at once, and a list that was asked for before
++  // that is not shown.
++  const act = async (enrollment: PendingEnrollment, action: "claim" | "reject") => {
++    const key = rowKey(enrollment);
++    const { userCode } = enrollment;
++    const request = attempt();
++    actions.current.add(request);
++    setActing(current => [...current, key]);
++    setRow(key, { error: undefined });
++    let problem: unknown;
++    try {
++      const body =
++        action === "claim"
++          ? { userCode, name: rows[key]?.name?.trim() || undefined }
++          : { userCode };
++      const res = await api.POST(`${enrollments}/${action}`, body, { signal: request.signal });
++      if (res.ok) {
++        if (!mounted.current) return null;
++        asking.current?.abort("left");
++        asking.current = null;
++        keepFocus(leaving => leaving === key);
++        setPending(list => list?.filter(candidate => rowKey(candidate) !== key) ?? null);
++        if (action === "claim") onAdded();
++        return null;
++      }
++      problem = res;
++    } catch (e) {
++      problem = request.signal.aborted ? request.signal.reason : e;
++      if (problem !== "left") console.error(e);
++    } finally {
++      request.abort();
++      actions.current.delete(request);
++      if (mounted.current) setActing(current => current.filter(candidate => candidate !== key));
++    }
++    const reason = failure(problem);
++    if (mounted.current) setRow(key, { error: reason });
++    return reason;
++  };
++
++  // The reason stays below the list, where a row that expires cannot take it away.
++  const one = async (enrollment: PendingEnrollment, action: "claim" | "reject") => {
++    setOutcome(null);
++    const reason = await act(enrollment, action);
++    if (reason && mounted.current) {
++      const failed = [{ key: rowKey(enrollment), userCode: enrollment.userCode, reason }];
++      setOutcome({ approved: [], failed, bulk: false });
++    }
++  };
++
++  const chosen = pending?.filter(enrollment => rows[rowKey(enrollment)]?.selected) ?? [];
++
++  // One at a time, so the cloud's limit on claims is not hit by a burst. Each
++  // claim has its own deadline, so the rows that follow always get their turn.
++  const approveSelected = async () => {
++    if (approvingSelected) return;
++    setApprovingSelected(true);
++    setOutcome(null);
++    const result: Outcome = { approved: [], failed: [], bulk: true };
++    for (const enrollment of chosen) {
++      if (!mounted.current) return;
++      const reason = await act(enrollment, "claim");
++      if (reason)
++        result.failed.push({ key: rowKey(enrollment), userCode: enrollment.userCode, reason });
++      else result.approved.push(enrollment.userCode);
++    }
++    if (!mounted.current) return;
++    setOutcome(result);
++    setApprovingSelected(false);
++  };
++
++  if (phase !== "on" || (!pending && !listError)) return null;
++
++  return (
++    <div
++      ref={section}
++      tabIndex={-1}
++      className="space-y-6 outline-none"
++      onFocus={event => {
++        const row = event.target.closest<HTMLElement>("[data-row]");
++        focusedRow.current = row?.dataset.row ?? null;
++      }}
++    >
++      <SettingsSection
++        title={m.cloud_pending_title()}
++        description={m.cloud_pending_description()}
++        action={{
++          text: m.cloud_pending_approve_selected(),
++          disabled: approvingSelected || chosen.length === 0,
++          onClick: approveSelected,
++        }}
++      >
++        {listError && (
++          <div role="alert" className="flex flex-wrap items-center gap-x-3 gap-y-2">
++            <FieldError error={`${m.cloud_pending_list_failed()} ${listError}`} />
++            <Button size="XS" theme="light" text={m.retry()} onClick={refresh} />
++          </div>
++        )}
++        {pending?.length === 0 && (
++          <div className="text-center text-[13px] leading-5 text-ink-subtle">
++            <p className="font-medium text-ink">{m.cloud_pending_empty_title()}</p>
++            <p>{m.cloud_pending_empty_description()}</p>
++          </div>
++        )}
++        {!!pending?.length && (
++          <ul className="divide-y divide-line">
++            {pending.map(enrollment => {
++              const key = rowKey(enrollment);
++              const row = rows[key] ?? {};
++              return (
++                <PendingDevice
++                  key={key}
++                  enrollment={enrollment}
++                  name={row.name ?? ""}
++                  onName={name => setRow(key, { name })}
++                  selected={!!row.selected}
++                  onSelect={selected => setRow(key, { selected })}
++                  error={row.error}
++                  busy={acting.includes(key) || (approvingSelected && !!row.selected)}
++                  onApprove={() => one(enrollment, "claim")}
++                  onReject={() => one(enrollment, "reject")}
++                />
++              );
++            })}
++          </ul>
++        )}
++      </SettingsSection>
++      <div role="status" className="space-y-1 text-[13px] leading-5 empty:hidden">
++        {outcome && outcome.approved.length > 0 && (
++          <p className="text-green-700 dark:text-green-300">
++            {m.cloud_pending_approved({ codes: outcome.approved.join(", ") })}
++          </p>
++        )}
++        {outcome?.bulk && outcome.failed.length > 0 && (
++          <p className="text-danger-ink">
++            {m.cloud_pending_failed({
++              codes: outcome.failed.map(({ userCode }) => userCode).join(", "),
++            })}
++          </p>
++        )}
++        {/* A row that is still listed shows its own reason. */}
++        {outcome?.failed
++          .filter(({ key }) => !pending?.some(enrollment => rowKey(enrollment) === key))
++          .map(({ key, userCode, reason }) => (
++            <p key={key} className="text-danger-ink">
++              <span className="font-mono">{userCode}</span> {reason}
++            </p>
++          ))}
++      </div>
++      <h2 className="mb-2 px-1 text-[15px] leading-6 font-semibold text-ink md:text-sm md:leading-5">
++        {m.cloud_pending_your_devices()}
++      </h2>
++    </div>
++  );
++}
+diff --git a/ui/src/lab/device/device.ts b/ui/src/lab/device/device.ts
+index 13f5d3f7..aa89dfa6 100644
+--- a/ui/src/lab/device/device.ts
++++ b/ui/src/lab/device/device.ts
+@@ -604,7 +604,13 @@ export function createLabDevice(scenario: string) {
+       const image = found.hasScreen && state.cloud.screenAvailable ? await screenImage() : null;
+       return image ? new Response(image) : json({ error: "Not found" }, 404);
+     }
++    if (route === "reject") {
++      state.cloud.enrollments = enrollments.filter(candidate => candidate !== found);
++      return new Response(null, { status: 204 });
++    }
+     if (route !== "claim") return json({ error: "Not found" }, 404);
++    if (devices.some(device => device.id === found.deviceId))
++      return json({ error: "Device is already adopted" }, 409);
+     const name = typeof body.name === "string" ? body.name : null;
+     state.cloud.enrollments = enrollments.filter(candidate => candidate !== found);
+     devices.unshift({
+@@ -622,6 +628,12 @@ export function createLabDevice(scenario: string) {
+     if (path === "me") return json(user);
+     if (path === "devices") return json({ devices });
+     const [route, query] = path.split("?");
++    if (route === "devices/enrollments/settings")
++      return json({ pendingList: state.cloud.pendingList });
++    if (route === "devices/enrollments")
++      return state.cloud.pendingList
++        ? json(state.cloud.enrollments)
++        : json({ error: "Not found" }, 404);
+     if (route.startsWith("devices/enrollments/"))
+       return enrollment(
+         request,
+diff --git a/ui/src/lab/device/scenarios.ts b/ui/src/lab/device/scenarios.ts
+index efef66a7..307a9ad9 100644
+--- a/ui/src/lab/device/scenarios.ts
++++ b/ui/src/lab/device/scenarios.ts
+@@ -200,6 +200,34 @@ export const scenarios: Record<string, (state: DeviceState) => void> = {
+   "cloud-no-screen-image": state => {
+     state.cloud.screenAvailable = false;
+   },
++  "cloud-pending-devices": state => {
++    state.cloud.pendingList = true;
++    state.cloud.enrollments.push(
++      {
++        deviceId: "f607182930415263",
++        userCode: "HTNW-CZPD",
++        createdAt: new Date(Date.now() - 540_000).toISOString(),
++        expiresAt: new Date(Date.now() + 360_000).toISOString(),
++        hasScreen: true,
++      },
++      {
++        // Already in the account, so the cloud refuses to add it again.
++        deviceId: "d4e5f60718293041",
++        userCode: "QVSL-RGHN",
++        createdAt: new Date(Date.now() - 60_000).toISOString(),
++        expiresAt: new Date(Date.now() + 840_000).toISOString(),
++        hasScreen: false,
++      },
++    );
++  },
++  "cloud-pending-no-screen-image": state => {
++    state.cloud.pendingList = true;
++    state.cloud.screenAvailable = false;
++  },
++  "cloud-pending-none": state => {
++    state.cloud.pendingList = true;
++    state.cloud.enrollments = [];
++  },
+   "no-wake-devices": state => {
+     state.values.getWakeOnLanDevices = [];
+   },
+diff --git a/ui/src/lab/device/state.ts b/ui/src/lab/device/state.ts
+index 9fb72177..bcdc3bdb 100644
+--- a/ui/src/lab/device/state.ts
++++ b/ui/src/lab/device/state.ts
+@@ -84,6 +84,7 @@ export function createDeviceState() {
+       lookup: true,
+       // The image an enrollment says it has can still be gone.
+       screenAvailable: true,
++      pendingList: false,
+     },
+     // What a cloud enrollment that starts in the lab ends as, after a moment.
+     enrollmentOutcome: null as "approved" | "rejected" | null,
+diff --git a/ui/src/lab/registry.ts b/ui/src/lab/registry.ts
+index fdda224a..80162908 100644
+--- a/ui/src/lab/registry.ts
++++ b/ui/src/lab/registry.ts
+@@ -228,6 +228,9 @@ const devicePages = [
+   cloud("Devices: none", "/devices", "cloud-no-devices"),
+   cloud("Devices: cloud without code lookup", "/devices", "cloud-no-lookup"),
+   cloud("Devices: enrollment image gone", "/devices", "cloud-no-screen-image"),
++  cloud("Devices: pending devices", "/devices", "cloud-pending-devices"),
++  cloud("Devices: no pending devices", "/devices", "cloud-pending-none"),
++  cloud("Devices: pending device image gone", "/devices", "cloud-pending-no-screen-image"),
+   cloud("Rename device", `/devices/${deviceId}/rename`),
+   cloud("Deregister device", `/devices/${deviceId}/deregister`),
+ ];
+diff --git a/ui/src/routes/devices.tsx b/ui/src/routes/devices.tsx
+index b52ce05c..f6d36c25 100644
+--- a/ui/src/routes/devices.tsx
++++ b/ui/src/routes/devices.tsx
+@@ -11,6 +11,7 @@ import { Button, LinkButton } from "@components/Button";
+ import EmptyCard from "@components/EmptyCard";
+ import DashboardNavbar from "@components/Header";
+ import KvmCard from "@components/KvmCard";
++import { PendingDevices } from "@components/PendingDevices";
+ import { User } from "@hooks/stores";
+ import { m } from "@localizations/messages";
+ 
+@@ -89,6 +90,8 @@ export default function DevicesRoute() {
+               onAdded={revalidate.revalidate}
+             />
+ 
++            <PendingDevices onAdded={revalidate.revalidate} />
++
+             {devices.length === 0 ? (
+               <div className="max-w-3xl">
+                 <EmptyCard
+diff --git a/ui/tests/cloud-pending-devices.mjs b/ui/tests/cloud-pending-devices.mjs
+new file mode 100644
+index 00000000..c6fa8c7d
+--- /dev/null
++++ b/ui/tests/cloud-pending-devices.mjs
+@@ -0,0 +1,353 @@
++import assert from "node:assert/strict";
++import { statSync } from "node:fs";
++import { fileURLToPath } from "node:url";
++
++import { chromium } from "playwright";
++import { rolldown } from "rolldown";
++
++const src = fileURLToPath(new URL("../src/", import.meta.url));
++const entry = fileURLToPath(new URL("./cloud-pending-devices-entry.ts", import.meta.url));
++const aliases = { "@components/": "components/", "@/": "" };
++const mocks = {
++  "@localizations/messages.js": "\0messages",
++  "@localizations/runtime.js": "\0runtime",
++  "@/utils": "\0utils",
++};
++
++const bundle = await rolldown({
++  input: entry,
++  checks: { moduleLevelDirective: false },
++  transform: {
++    define: {
++      "process.env.NODE_ENV": '"production"',
++      "import.meta.env": '{ "MODE": "cloud-test", "VITE_CLOUD_API": "https://api.cloud.test" }',
++      "import.meta.hot": "undefined",
++    },
++  },
++  plugins: [
++    {
++      name: "cloud-pending-devices-test-env",
++      resolveId(source) {
++        if (source === entry) return entry;
++        if (mocks[source]) return mocks[source];
++        const prefix = Object.keys(aliases).find(alias => source.startsWith(alias));
++        if (!prefix) return;
++        const base = `${src}${aliases[prefix]}${source.slice(prefix.length)}`;
++        return ["", ".tsx", ".ts"]
++          .map(ext => base + ext)
++          .find(path => statSync(path, { throwIfNoEntry: false })?.isFile());
++      },
++      load(id) {
++        if (id === "\0messages")
++          return `export const m = new Proxy({}, { get: (_, name) => params =>
++            [name, ...Object.values(params ?? {})].join(" ") });`;
++        if (id === "\0runtime") return 'export const getLocale = () => "en";';
++        if (id === "\0utils") return 'export const formatters = { timeAgo: () => "earlier" };';
++        if (id === entry)
++          return `
++        import { createElement } from "react";
++        import { createRoot } from "react-dom/client";
++        import { flushSync } from "react-dom";
++        import { createMemoryRouter, RouterProvider } from "react-router";
++        import { PendingDevices } from "../src/components/PendingDevices";
++        let root = null;
++        window.mount = () => {
++          root = createRoot(document.getElementById("root"));
++          const element = createElement(PendingDevices, { onAdded: () => window.added++ });
++          const router = createMemoryRouter([{ path: "*", element }]);
++          flushSync(() => root.render(createElement(RouterProvider, { router })));
++        };
++        window.unmount = () => flushSync(() => root.unmount());
++      `;
++      },
++    },
++  ],
++});
++const { output } = await bundle.generate({ format: "iife" });
++await bundle.close();
++
++const enrollment = (userCode, deviceId, hasScreen = true) => ({
++  userCode,
++  deviceId,
++  createdAt: "2026-01-01T14:02:00Z",
++  expiresAt: "2026-01-01T14:17:00Z",
++  hasScreen,
++});
++const three = [
++  enrollment("BKRT-MQXZ", "a1b2c3d4e5f60718"),
++  enrollment("HTNW-CZPD", "9f8e7d6c5b4a3210"),
++  enrollment("QVSL-RGHN", "5c0de1b7a2f49e36", false),
++];
++
++const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, headless: true });
++try {
++  const page = await browser.newPage();
++  page.on("pageerror", error => console.error(error));
++  // The deadlines are long. The tests move the page's clock past them.
++  await page.clock.install();
++  await page.setContent('<div id="root"></div>');
++  await page.addScriptTag({ content: output[0].code });
++
++  // The cloud keeps window.pending and refuses the claims listed in window.refused.
++  // window.answers gives a route another status than 200. A route in window.held,
++  // or a claim of a code in it, answers only when window.release is called, with
++  // what the cloud knew when it was asked. An aborted request fails as in fetch.
++  async function mount({ pendingList = true, pending = three, refused = {}, answers = {} } = {}) {
++    await page.evaluate(
++      ({ pendingList, pending, refused, answers }) => {
++        window.requests = [];
++        window.added = 0;
++        window.pending = pending;
++        window.refused = refused;
++        window.answers = answers;
++        window.held = [];
++        window.waiting = [];
++        window.release = () => window.waiting.splice(0).forEach(answer => answer());
++        URL.createObjectURL = () =>
++          "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
++        const json = (body, status = 200) =>
++          new Response(status === 204 ? null : JSON.stringify(body), {
++            status,
++            headers: { "Content-Type": "application/json" },
++          });
++        const answer = (route, body) => {
++          const drop = () =>
++            (window.pending = window.pending.filter(one => one.userCode !== body.userCode));
++          if (window.answers[route]) return json({}, window.answers[route]);
++          if (route === "settings") return json({ pendingList });
++          if (route === "enrollments") return pendingList ? json(window.pending) : json({}, 404);
++          if (route === "screen") return new Response(new Blob(["image"], { type: "image/jpeg" }));
++          if (route === "reject") return (drop(), json(null, 204));
++          if (window.refused[body.userCode]) return json({}, window.refused[body.userCode]);
++          drop();
++          return json({ deviceId: "id", name: body.name ?? null });
++        };
++        window.fetch = (url, options = {}) =>
++          new Promise((resolve, reject) => {
++            const { pathname } = new URL(url);
++            const route = pathname.split("/").pop();
++            const body = options.body ? JSON.parse(options.body) : undefined;
++            if (options.method === "POST") window.requests.push([route, body]);
++            else window.requests.push([route]);
++            options.signal?.addEventListener("abort", () => reject(options.signal.reason));
++            if (!window.held.includes(route) && !window.held.includes(body?.userCode))
++              return resolve(answer(route, body));
++            const known = route === "enrollments" ? answer(route, body) : null;
++            window.waiting.push(() => resolve(known ?? answer(route, body)));
++          });
++        window.mount();
++      },
++      { pendingList, pending, refused, answers },
++    );
++  }
++  const unmount = () => page.evaluate(() => window.unmount());
++  const posts = () => page.evaluate(() => window.requests.filter(request => request.length === 2));
++  const rows = page.getByRole("listitem");
++  const row = code => page.getByTestId(`pending-device-${code}`);
++  const approveSelected = page.getByRole("button", { name: "cloud_pending_approve_selected" });
++
++  await mount({ pendingList: false });
++  await page.waitForFunction(() => window.requests.length > 0);
++  await page.waitForTimeout(100);
++  assert.equal(await page.getByText("cloud_pending_title").count(), 0, "no list when it is off");
++  assert.deepEqual(await page.evaluate(() => window.requests), [["settings"]]);
++  await unmount();
++
++  await mount({ pending: [] });
++  await page.getByText("cloud_pending_empty_title").waitFor();
++  await unmount();
++
++  await mount();
++  await rows.nth(2).waitFor();
++  assert.equal(await rows.count(), 3);
++  await row("QVSL-RGHN").getByText("cloud_pending_no_signal").waitFor();
++  assert.equal(await row("QVSL-RGHN").getByRole("img").count(), 0);
++  assert.equal(
++    await approveSelected.isDisabled(),
++    true,
++    "nothing to approve until a row is chosen",
++  );
++
++  const enlarge = page.getByRole("button", { name: "cloud_pending_enlarge BKRT-MQXZ" });
++  await enlarge.focus();
++  await page.keyboard.press("Enter");
++  const dialog = page.getByRole("dialog", { name: "cloud_pending_preview_title BKRT-MQXZ" });
++  await dialog.getByRole("img", { name: "cloud_enroll_screen_alt" }).waitFor();
++  await page.keyboard.press("Escape");
++  await dialog.waitFor({ state: "detached" });
++  assert.equal(
++    await enlarge.evaluate(button => button === document.activeElement),
++    true,
++    "Escape closes the preview and focus returns to the thumbnail",
++  );
++
++  await page.getByRole("textbox", { name: "cloud_pending_name_for BKRT-MQXZ" }).fill(" Rack 2 ");
++  await page.getByRole("button", { name: "cloud_pending_approve_code BKRT-MQXZ" }).click();
++  await row("BKRT-MQXZ").waitFor({ state: "detached" });
++  await page.getByRole("button", { name: "cloud_pending_reject_code HTNW-CZPD" }).click();
++  await row("HTNW-CZPD").waitFor({ state: "detached" });
++  assert.deepEqual(await posts(), [
++    ["claim", { userCode: "BKRT-MQXZ", name: "Rack 2" }],
++    ["reject", { userCode: "HTNW-CZPD" }],
++  ]);
++  assert.equal(await page.evaluate(() => window.added), 1, "only an approval adds a device");
++  await unmount();
++
++  await mount({ refused: { "HTNW-CZPD": 404 } });
++  await rows.nth(2).waitFor();
++  for (const code of ["QVSL-RGHN", "BKRT-MQXZ", "HTNW-CZPD"]) {
++    await page.getByRole("checkbox", { name: `cloud_pending_select ${code}` }).check();
++  }
++  await approveSelected.click();
++  const status = page.getByRole("status");
++  await status.getByText("cloud_pending_failed HTNW-CZPD").waitFor();
++  await status.getByText("cloud_pending_approved BKRT-MQXZ, QVSL-RGHN").waitFor();
++  assert.deepEqual(
++    (await posts()).map(([route, body]) => [route, body.userCode]),
++    [
++      ["claim", "BKRT-MQXZ"],
++      ["claim", "HTNW-CZPD"],
++      ["claim", "QVSL-RGHN"],
++    ],
++    "the selected devices are claimed one after another, in the order of the list",
++  );
++  assert.equal(await rows.count(), 1, "the device that failed stays");
++  await row("HTNW-CZPD").getByRole("alert").getByText("cloud_enroll_invalid").waitFor();
++  assert.equal(
++    await page.getByRole("checkbox", { name: "cloud_pending_select HTNW-CZPD" }).isChecked(),
++    true,
++    "the device that failed stays selected",
++  );
++  assert.equal(await page.evaluate(() => window.added), 2);
++
++  await page.evaluate(enrollment => (window.pending = [enrollment]), three[2]);
++  await row("QVSL-RGHN").waitFor({ timeout: 10_000 });
++  assert.equal(await rows.count(), 1, "the list follows the cloud while the page is open");
++  await unmount();
++
++  // What the page keeps for a row belongs to one enrollment, not to its code.
++  const check = code => page.getByRole("checkbox", { name: `cloud_pending_select ${code}` });
++  const nameOf = code => page.getByRole("textbox", { name: `cloud_pending_name_for ${code}` });
++  const approve = code => page.getByRole("button", { name: `cloud_pending_approve_code ${code}` });
++  const title = page.getByText("cloud_pending_title");
++  const listed = () =>
++    page.evaluate(() => window.requests.filter(([route]) => route === "enrollments").length);
++  await mount();
++  await nameOf("BKRT-MQXZ").fill("Rack 2");
++  await check("BKRT-MQXZ").check();
++  await page.evaluate(() => (window.pending = []));
++  await page.getByText("cloud_pending_empty_title").waitFor();
++  await page.evaluate(other => (window.pending = [other]), {
++    ...three[0],
++    deviceId: "0f1e2d3c4b5a6978",
++    createdAt: "2026-01-01T14:30:00Z",
++  });
++  await row("BKRT-MQXZ").waitFor();
++  assert.equal(await check("BKRT-MQXZ").isChecked(), false, "another device is not selected");
++  assert.equal(await nameOf("BKRT-MQXZ").inputValue(), "", "another device has no name yet");
++  assert.equal(await approveSelected.isDisabled(), true);
++  await unmount();
++
++  // The list is asked once at a time, and a list from before an approval is not shown.
++  await mount();
++  await rows.nth(2).waitFor();
++  await page.evaluate(() => ((window.requests = []), (window.held = ["enrollments"])));
++  await page.clock.runFor(9_000);
++  assert.equal(await listed(), 1, "no second list request while one waits");
++  await approve("BKRT-MQXZ").click();
++  await row("BKRT-MQXZ").waitFor({ state: "detached" });
++  await page.evaluate(() => window.release());
++  await page.waitForTimeout(300);
++  assert.equal(await row("BKRT-MQXZ").count(), 0, "an older list does not bring the device back");
++  await unmount();
++
++  // The cloud stops listing: the rows and their buttons go, and so does the poll.
++  await mount();
++  await rows.nth(2).waitFor();
++  await page.evaluate(() => (window.answers = { enrollments: 404 }));
++  await title.waitFor({ state: "detached" });
++  assert.equal(await rows.count(), 0);
++  await page.evaluate(() => (window.requests = []));
++  await page.clock.runFor(9_000);
++  assert.deepEqual(await page.evaluate(() => window.requests), []);
++  await unmount();
++
++  // A cloud that fails for a moment is asked again.
++  await mount({ answers: { settings: 503 } });
++  await page.waitForFunction(() => window.requests.length > 0);
++  await page.evaluate(() => (window.answers = {}));
++  await rows.nth(2).waitFor();
++  await unmount();
++
++  await mount({ answers: { enrollments: 503 } });
++  const listAlert = page.getByRole("alert").filter({ hasText: "cloud_pending_list_failed" });
++  await listAlert.waitFor();
++  await page.evaluate(() => (window.answers = {}));
++  await page.getByRole("button", { name: "retry" }).click();
++  await rows.nth(2).waitFor();
++  assert.equal(await listAlert.count(), 0);
++  // The rows stay while a refresh fails, and the failure shows.
++  await page.evaluate(() => (window.held = ["enrollments"]));
++  await page.clock.runFor(20_000);
++  await listAlert.getByText("cloud_enroll_no_answer").waitFor();
++  assert.equal(await rows.count(), 3);
++  await unmount();
++
++  // A claim without an answer holds up neither the rest of the selection nor the list.
++  await mount();
++  await rows.nth(2).waitFor();
++  for (const code of ["BKRT-MQXZ", "HTNW-CZPD", "QVSL-RGHN"]) await check(code).check();
++  await page.evaluate(() => (window.held = ["HTNW-CZPD"]));
++  await approveSelected.click();
++  await row("BKRT-MQXZ").waitFor({ state: "detached" });
++  await page.clock.runFor(16_000);
++  await status.getByText("cloud_pending_approved BKRT-MQXZ, QVSL-RGHN").waitFor();
++  await status.getByText("cloud_pending_failed HTNW-CZPD").waitFor();
++  await row("HTNW-CZPD").getByRole("alert").getByText("cloud_enroll_no_answer").waitFor();
++  assert.equal(await approve("HTNW-CZPD").isEnabled(), true, "the row can be tried again");
++  assert.equal(await check("HTNW-CZPD").isChecked(), true);
++  await unmount();
++
++  // An image that cannot be had: a placeholder, no time of a picture, nothing to enlarge.
++  await mount({ answers: { screen: 404 } });
++  await row("BKRT-MQXZ").getByText("cloud_enroll_screen_unavailable").waitFor();
++  assert.equal(await row("BKRT-MQXZ").getByText("cloud_enroll_screen_at").count(), 0);
++  assert.equal(await page.getByRole("button", { name: /cloud_pending_enlarge/ }).count(), 0);
++  await unmount();
++
++  // A device that expires under an approval: the reason outlives its row, and
++  // the focus stays in the section.
++  await mount({ refused: { "HTNW-CZPD": 404 } });
++  await rows.nth(2).waitFor();
++  await approve("HTNW-CZPD").click();
++  await row("HTNW-CZPD").getByRole("alert").getByText("cloud_enroll_invalid").waitFor();
++  assert.equal(await status.textContent(), "", "a row that is listed shows its own reason");
++  await page.evaluate(
++    () => (window.pending = window.pending.filter(one => one.userCode !== "HTNW-CZPD")),
++  );
++  await row("HTNW-CZPD").waitFor({ state: "detached", timeout: 10_000 });
++  await status.getByText("HTNW-CZPD cloud_enroll_invalid").waitFor();
++  assert.equal(
++    await title.evaluate(
++      heading =>
++        document.activeElement !== document.body && document.activeElement.contains(heading),
++    ),
++    true,
++    "the focus of a row that left goes to the section",
++  );
++  await unmount();
++
++  // Nothing is asked, and no answer is used, after the page is left.
++  await mount();
++  await rows.nth(2).waitFor();
++  await page.evaluate(() => ((window.requests = []), (window.held = ["enrollments"])));
++  await page.clock.runFor(5_000);
++  await unmount();
++  await page.evaluate(() => window.release());
++  await page.clock.runFor(20_000);
++  assert.equal(await listed(), 1);
++
++  console.log("Pending devices: list, preview, approve, reject, approve selected, refresh: OK");
++} finally {
++  await browser.close();
++}
+-- 
+2.53.0
+
