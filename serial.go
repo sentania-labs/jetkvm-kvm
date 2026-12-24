@@ -234,7 +234,7 @@ func getDCState() DCPowerState {
 	return dcState
 }
 
-func runDCControl(port io.Reader, stop <-chan struct{}) {
+func runDCControl(port io.Reader, stop <-chan struct{}, link *dcPowerLink) {
 	scopedLogger := serialLogger.With().Str("service", "dc_control").Logger()
 	reader := bufio.NewReader(port)
 	hasRestoreFeature := false
@@ -249,8 +249,15 @@ func runDCControl(port io.Reader, stop <-chan struct{}) {
 			return
 		}
 
+		line = strings.TrimSpace(line)
+		// Version lines and replies to firmware update commands come in
+		// between the readings and go to the command that waits for them.
+		if link.handleLine(line) {
+			continue
+		}
+
 		// Split the line by semicolon
-		parts := strings.Split(strings.TrimSpace(line), ";")
+		parts := strings.Split(line, ";")
 		if len(parts) == 5 {
 			scopedLogger.Debug().Str("line", line).Msg("Detected DC extension with restore feature")
 			hasRestoreFeature = true
@@ -312,6 +319,8 @@ func runDCControl(port io.Reader, stop <-chan struct{}) {
 		snapshot := dcState
 		dcStateMu.Unlock()
 
+		link.sawReading()
+
 		// Update Prometheus metrics
 		updateDCMetrics(snapshot)
 
@@ -326,38 +335,22 @@ func runDCControl(port io.Reader, stop <-chan struct{}) {
 }
 
 func setDCPowerState(on bool) error {
-	err := extPort.write([]byte("\n"))
-	if err != nil {
-		return err
-	}
-	command := "PWR_OFF\n"
+	command := "PWR_OFF"
 	if on {
-		command = "PWR_ON\n"
+		command = "PWR_ON"
 	}
-	err = extPort.write([]byte(command))
-	if err != nil {
-		return err
-	}
-	return nil
+	return sendDCCommand(command)
 }
 
 func setDCRestoreState(state int) error {
-	err := extPort.write([]byte("\n"))
-	if err != nil {
-		return err
-	}
-	command := "RESTORE_MODE_OFF\n"
+	command := "RESTORE_MODE_OFF"
 	switch state {
 	case 1:
-		command = "RESTORE_MODE_ON\n"
+		command = "RESTORE_MODE_ON"
 	case 2:
-		command = "RESTORE_MODE_LAST_STATE\n"
+		command = "RESTORE_MODE_LAST_STATE"
 	}
-	err = extPort.write([]byte(command))
-	if err != nil {
-		return err
-	}
-	return nil
+	return sendDCCommand(command)
 }
 
 func sendCustomCommand(command string) error {

@@ -28,6 +28,7 @@ type extensionPort struct {
 	stop       chan struct{}
 	readerDone <-chan struct{}
 	atx        *atxLink
+	dc         *dcPowerLink
 	mux        *SerialMux
 	broker     *ConsoleBroker
 	sink       Sink
@@ -115,7 +116,9 @@ func (e *extensionPort) start(extension string) error {
 		e.readerDone = startPortReader(func() { runATXControl(port, stop, link) })
 	case "dc-power":
 		registerDCMetrics()
-		e.readerDone = startPortReader(func() { runDCControl(port, stop) })
+		link := newDCPowerLink(port, stop)
+		e.dc = link
+		e.readerDone = startPortReader(func() { runDCControl(port, stop, link) })
 	case "serial-console":
 		e.broker = NewConsoleBroker(e.sink, e.settings.norm)
 		e.broker.Start()
@@ -131,6 +134,13 @@ func (e *extensionPort) active(extension string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.port != nil && e.extension == extension
+}
+
+// dcPower returns the link to the DC power extension while it is active.
+func (e *extensionPort) dcPower() *dcPowerLink {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.dc
 }
 
 func (e *extensionPort) deactivate() {
@@ -149,7 +159,7 @@ func (e *extensionPort) deactivate() {
 	if e.atx != nil {
 		e.atx.stop()
 	}
-	e.port, e.stop, e.readerDone, e.mux, e.broker, e.atx = nil, nil, nil, nil, nil, nil
+	e.port, e.stop, e.readerDone, e.mux, e.broker, e.atx, e.dc = nil, nil, nil, nil, nil, nil, nil
 }
 
 func startPortReader(run func()) <-chan struct{} {
