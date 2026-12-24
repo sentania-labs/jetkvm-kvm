@@ -18,9 +18,9 @@ each listed PR head in order, and builds what `./dev_deploy.sh -i` installs
   version, built from the same merged tree (`scripts/build_cloud_ui.sh`)
 
 A merge conflict, a PR that vanished or already merged upstream, or a failed
-build fails the run and publishes nothing. If upstream `dev` and every PR head
-are unchanged since the last release, nothing is published. On pull requests
-the workflow builds without publishing.
+build fails the run and publishes nothing. If upstream `dev`, every PR head
+and the set of patches are unchanged since the last release, nothing is
+published. On pull requests the workflow builds without publishing.
 
 ## Own patches
 
@@ -29,11 +29,13 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are eleven. `0002` needs `0001`, `0003` needs PR 1944 from
-`overlay-prs.txt`, `0004` needs `0003`, `0005` needs `0003` and `0004`,
-`0006` needs `0002`, `0003` and `0004`, `0007` needs `0006`, `0009` needs
-`0008`, `0010` needs `0008` and `0009`, and `0011` needs `0003`, `0004` and
-`0005`; apart from that each is droppable on its own.
+Today there are eight: `0001` to `0007` and `0011`. The numbers `0008` to
+`0010` were three USB reconnect patches, taken out again until there is more
+data on the fault they were written for; the numbers are not reused. `0002`
+needs `0001`, `0003` needs PR 1944 from `overlay-prs.txt`, `0004` needs
+`0003`, `0005` needs `0003` and `0004`, `0006` needs `0002`, `0003` and
+`0004`, `0007` needs `0006`, and `0011` needs `0003`, `0004` and `0005`;
+apart from that each is droppable on its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -127,123 +129,6 @@ selected" approves the chosen rows one after another and names the ones that
 failed. The list refreshes every 4 seconds. A row without an image says "No
 video signal", also when the sender chose not to send one. It is in the cloud
 UI tarball only and needs `0006`.
-
-`0008` reconnects a USB gadget that the target computer left stuck before
-"configured". Upstream gives a gadget stuck in `default` one controller rebind
-after 15 seconds, and one in `powered`, `attached` or `addressed` nothing.
-With the patch, after 60 seconds without a break in those four states the app
-cycles the USB pull-up (a soft reconnect). If the computer still does not
-configure the gadget it rebinds the USB controller 1 minute later and once
-more 5 minutes after that, and 30 minutes after the third attempt it gives up.
-It acts only with USB emulation on and while the cable detection reports a
-data host; without an answer from the detection it does nothing. It also does
-nothing while a virtual medium is mounted or its image cannot be read, and
-for 60 seconds after a deliberate USB change. So a gadget stuck in `default`
-now waits 2 minutes for its rebind, not 15 seconds. The limits:
-
-- Three attempts for one stuck period. They come back only after a session
-  that stayed `configured` for 60 seconds, or after the cable detection
-  reported no host for 60 seconds, so a port that flaps gets three in all.
-- Six controller rebinds per rolling hour for all automatic recovery together
-  (this one, the existing `not attached` watchdog, the keyboard write recovery
-  and the broken HID device rebind), because every rebind costs kernel memory
-  until the device restarts (upstream issue 1910). One step that has to rebind
-  twice with one place left can make it seven. Past the limit the watchdog
-  only soft-reconnects. Deliberate changes (USB settings, virtual media mode,
-  the emulation switch) are neither counted nor refused.
-- One recovery at a time: every recovery path takes the same gate, and each
-  step checks USB emulation, the USB state and the medium again under the
-  locks that cover it.
-
-In the log (`usb` scope): `USB enumeration stalled; soft-reconnected gadget`
-and `USB enumeration stalled; rebound USB device controller` at info, each
-with `attempt`; `USB stuck in <state>; automatic reconnect gave up after 3
-attempts` once at warn; `USB controller rebind budget used up; recovery only
-soft-reconnects until it frees` at warn, once each time the limit is reached.
-A step that was refused at the last moment (a medium was mounted, the
-computer got through) logs `USB enumeration recovery not needed or not
-possible now` at debug and costs no attempt. This patch is untested on
-hardware: it is covered by Go tests that run the real poller against a fake
-gadget and a fake clock, and the remote-agent test for it
-(`ra-usb-enumeration-recovery.spec.ts`) was retimed but not run.
-
-`0009` rebinds the USB controller when a soft reconnect leaves the pull-up
-off, and when the cable reads as a charger for a while. In `not attached` the
-watchdog cycles the pull-up every 5 seconds. The controller can fail to start
-(`failed to enable ep0out` in the kernel log) while the kernel accepts the
-request, and upstream's rebinds need the cable detection to report a data
-host, so a device whose detection reads a charger (DCP) with a computer on
-the cable was never rebound and stayed invisible to it. With the patch every
-soft reconnect reads the pull-up (DCTL bit 31 in the controller's debugfs
-register dump) 100 ms after the connect, and the watchdog rebinds when it is
-still off. A cable that reads as a charger on every poll for 60 seconds in
-`not attached` gets a rebind too. A register dump that cannot be read changes
-nothing. The limits:
-
-- For these rebinds without a confirmed host: one per 5 minutes and three
-  controller rebinds in total, then one warning and no more. A step that has
-  to rebind twice counts two, and a bind that fails counts. They come back
-  when the gadget stayed `configured` for 60 seconds, or when a cable reading
-  that differs from the last steady one has held for 60 seconds. A cable read
-  that fails or flickers restores nothing.
-- Each of them also counts against the six per hour of `0008`, from the same
-  count of what the controller did, and is cut to what the smaller of the two
-  limits has left. With the hourly limit used up none is made.
-- None is made while a virtual medium is mounted or cannot be read, with USB
-  emulation off, once a host has begun to enumerate the gadget, or when a
-  deliberate USB change started after the attempt was admitted. These are
-  checked under the locks that cover the rebind, by the same guard as in
-  `0008`. No full reconfigure follows such a rebind.
-- The watchdog's rebinds for a confirmed data host are as upstream and under
-  the hourly limit only. A soft reconnect of the stuck recovery (`0008`) that
-  leaves the pull-up off goes straight to that recovery's rebind.
-
-In the log: `no USB host session; rebound USB device controller` at info, with
-`reason` (`pull-up is still off after soft reconnect` or `no session while the
-cable reads as a charger`) and `rebinds`; `USB is still not attached after the
-permitted controller rebinds; no more until USB stays configured or the cable
-state changes` once at warn; `failed to rebind USB device controller` at warn;
-`not rebinding USB device controller` at debug, with what stopped it. The
-cable detection is now read on every 500 ms poll, and every soft reconnect
-takes 100 ms longer. This patch is untested on hardware. In particular nobody
-has confirmed on a device that the pull-up bit reads off after an `ep0out`
-failure, or that a rebind then brings the computer back.
-
-`0010` adds a manual reconnect: a "Reconnect" button under the USB emulation
-switch in the USB settings, and the RPC `reconnectUsb` (control role). It
-cycles the pull-up, and rebinds the USB controller only if the target
-computer has not enumerated the gadget 5 seconds later, or at once when the
-pull-up stayed off (`0009`). It reports success only for an enumeration it
-saw after the reconnect. The button follows the new `getUsbEmulationSetting`
-(view role), which is what was asked for, not whether the controller is
-bound. The limits:
-
-- It refuses with USB emulation off and while a virtual medium is mounted or
-  cannot be read, and checks both again, with the USB state, under the locks
-  that cover the rebind. A computer that enumerated during the wait keeps its
-  session.
-- One at a time. It takes the gate of the automatic recovery (`0008`), so it
-  is refused as busy while a recovery runs, and no recovery runs during it.
-- A cooldown of 30 seconds after a reconnect, shared by all callers. A
-  refusal starts none.
-- Its rebind counts against the six per hour of `0008` and is refused when
-  they are used up. The limit of `0009` for automatic rebinds without a
-  confirmed host does not apply to it and is not charged by it.
-- After it the stuck recovery (`0008`) waits its full 60 seconds.
-
-A refusal or failure comes back as error -32006 with the reason in `data`:
-`busy`, `cooldown`, `emulation_off`, `medium_mounted`, `shutting_down`,
-`rebind_limit` or `not_enumerated`. The page shows them translated (18
-locales, written without review by native speakers) and stops waiting after
-30 seconds without an answer. In the log: `reconnecting USB on request` at
-info with the USB state, `USB soft reconnect failed; rebinding USB device
-controller` at warn, and the `rebinding USB gadget to UDC` line of every
-rebind. A rebind blocks keyboard and mouse reports for its length. This patch
-is untested on hardware: Go tests against a fake gadget and clock, a UI unit
-test and the UI builds only. How long a reconnect takes on a device (about 14
-seconds at most by the code) and whether a computer always passes through
-another state slowly enough to be seen after a pull-up cycle are not known;
-if it does not, the reconnect makes one rebind it did not need.
 
 `0011` tells the cloud when the device gives up an enrollment that waits for
 approval, so nobody can approve a device that has stopped polling. The device
