@@ -15,6 +15,7 @@ extern void action_switch_to_reset_config(lv_event_t * e);
 extern void action_switch_to_about(lv_event_t * e);
 extern void action_menu_screen_gesture(lv_event_t * e);
 extern void action_home_screen_gesture(lv_event_t * e);
+extern void action_console_screen_gesture(lv_event_t * e);
 extern void action_menu_advanced_screen_gesture(lv_event_t * e);
 extern void action_reset_config_screen_gesture(lv_event_t * e);
 extern void action_about_screen_gesture(lv_event_t * e);

@@ -1755,6 +1755,8 @@ var rpcHandlers = map[string]RPCHandler{
 	"getBacklightSettings":       {Func: rpcGetBacklightSettings},
 	"setDisplaySchedule":         {Func: rpcSetDisplaySchedule, Params: []string{"params"}},
 	"getDisplaySchedule":         {Func: rpcGetDisplaySchedule},
+	"setConsolePage":             {Func: rpcSetConsolePage, Params: []string{"params"}},
+	"getConsolePage":             {Func: rpcGetConsolePage},
 	"setAudioConfig":             {Func: rpcSetAudioConfig, Params: []string{"params"}},
 	"getAudioConfig":             {Func: rpcGetAudioConfig},
 	"getDCPowerState":            {Func: rpcGetDCPowerState, Role: APIRoleView},

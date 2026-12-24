@@ -22,6 +22,7 @@ typedef struct _objects_t {
     lv_obj_t *switch_dhcp_client_screen;
     lv_obj_t *local_access_screen;
     lv_obj_t *cloud_enrollment_screen;
+    lv_obj_t *console_screen;
     lv_obj_t *boot_logo;
     lv_obj_t *boot_screen_version;
     lv_obj_t *no_network_header_container;
@@ -124,6 +125,13 @@ typedef struct _objects_t {
     lv_obj_t *cloud_enrollment_container;
     lv_obj_t *cloud_enrollment_host;
     lv_obj_t *cloud_enrollment_code;
+    lv_obj_t *console_header;
+    lv_obj_t *console_image;
+    lv_obj_t *console_message;
+    lv_obj_t *console_message_title;
+    lv_obj_t *console_message_text;
+    lv_obj_t *console_footer;
+    lv_obj_t *console_resolution;
 } objects_t;
 
 extern objects_t objects;
@@ -143,6 +151,7 @@ enum ScreensEnum {
     SCREEN_ID_SWITCH_DHCP_CLIENT_SCREEN = 12,
     SCREEN_ID_LOCAL_ACCESS_SCREEN = 13,
     SCREEN_ID_CLOUD_ENROLLMENT_SCREEN = 14,
+    SCREEN_ID_CONSOLE_SCREEN = 15,
 };
 
 void create_screen_boot_screen();
@@ -180,6 +189,9 @@ void tick_screen_rebooting_screen();
 
 void create_screen_cloud_enrollment_screen();
 void tick_screen_cloud_enrollment_screen();
+
+void create_screen_console_screen();
+void tick_screen_console_screen();
 
 void create_screen_switch_dhcp_client_screen();
 void tick_screen_switch_dhcp_client_screen();

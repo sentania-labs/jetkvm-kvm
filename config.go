@@ -131,6 +131,7 @@ type Config struct {
 	DisplayDimAfterSec   int                  `json:"display_dim_after_sec"`
 	DisplayOffAfterSec   int                  `json:"display_off_after_sec"`
 	DisplaySchedule      DisplaySchedule      `json:"display_schedule"`
+	ConsolePage          string               `json:"console_page"`
 	TLSMode              string               `json:"tls_mode"` // options: "self-signed", "user-defined", ""
 	UsbConfig            *usbgadget.Config    `json:"usb_config"`
 	UsbDevices           *usbgadget.Devices   `json:"usb_devices"`
@@ -224,6 +225,7 @@ func getDefaultConfig() Config {
 		DisplayDimAfterSec:   120,  // 2 minutes
 		DisplayOffAfterSec:   1800, // 30 minutes
 		DisplaySchedule:      defaultDisplaySchedule,
+		ConsolePage:          ConsolePageOff,
 		JigglerEnabled:       false,
 		// This is the "Standard" jiggler option in the UI
 		JigglerConfig: func() *JigglerConfig { c := defaultJigglerConfig; return &c }(),

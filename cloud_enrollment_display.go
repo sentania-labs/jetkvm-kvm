@@ -24,6 +24,10 @@ var cloudEnrollmentScreenFrom = []string{
 	"menu_network_screen",
 	"about_screen",
 	"status_screen",
+	// The console page shows no code and waits for no press: the enrollment page takes
+	// the display from it. The console page neither rotates nor takes a still meanwhile,
+	// because it does both only while its own screen or the home screen is up.
+	consoleScreen,
 }
 
 var (

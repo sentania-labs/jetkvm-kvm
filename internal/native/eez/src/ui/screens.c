@@ -2779,6 +2779,126 @@ void create_screen_cloud_enrollment_screen() {
 void tick_screen_cloud_enrollment_screen() {
 }
 
+void create_screen_console_screen() {
+    lv_obj_t *obj = lv_obj_create(0);
+    objects.console_screen = obj;
+    lv_obj_set_pos(obj, 0, 0);
+    lv_obj_set_size(obj, 300, 240);
+    lv_obj_add_event_cb(obj, action_console_screen_gesture, LV_EVENT_GESTURE, (void *)0);
+    lv_obj_set_style_bg_color(obj, lv_color_hex(0xff000000), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_opa(obj, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+    {
+        lv_obj_t *parent_obj = obj;
+        {
+            // ConsoleHeader
+            lv_obj_t *obj = lv_obj_create(parent_obj);
+            objects.console_header = obj;
+            lv_obj_set_pos(obj, 0, 0);
+            lv_obj_set_size(obj, 300, 36);
+            lv_obj_set_style_pad_top(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_pad_bottom(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_bg_opa(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_radius(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+            add_style_flow_row_space_between(obj);
+            lv_obj_set_style_pad_left(obj, 44, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_pad_right(obj, 24, LV_PART_MAIN | LV_STATE_DEFAULT);
+            {
+                lv_obj_t *parent_obj = obj;
+                {
+                    lv_obj_t *obj = lv_label_create(parent_obj);
+                    lv_obj_set_pos(obj, 0, 0);
+                    lv_obj_set_size(obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+                    add_style_label_font16(obj);
+                    lv_label_set_text(obj, "Console");
+                }
+            }
+        }
+        {
+            // ConsoleImage
+            lv_obj_t *obj = lv_image_create(parent_obj);
+            objects.console_image = obj;
+            lv_obj_set_pos(obj, 0, 36);
+            lv_obj_set_size(obj, 300, 168);
+        }
+        {
+            // ConsoleMessage
+            lv_obj_t *obj = lv_obj_create(parent_obj);
+            objects.console_message = obj;
+            lv_obj_set_pos(obj, 0, 36);
+            lv_obj_set_size(obj, 300, 168);
+            lv_obj_set_style_pad_top(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_pad_bottom(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_bg_opa(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_radius(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+            add_style_flex_center(obj);
+            lv_obj_set_style_pad_left(obj, 44, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_pad_right(obj, 24, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_pad_row(obj, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
+            {
+                lv_obj_t *parent_obj = obj;
+                {
+                    // ConsoleMessageTitle
+                    lv_obj_t *obj = lv_label_create(parent_obj);
+                    objects.console_message_title = obj;
+                    lv_obj_set_pos(obj, 0, 0);
+                    lv_obj_set_size(obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+                    add_style_label_font16(obj);
+                    lv_label_set_text(obj, "No signal");
+                }
+                {
+                    // ConsoleMessageText
+                    lv_obj_t *obj = lv_label_create(parent_obj);
+                    objects.console_message_text = obj;
+                    lv_obj_set_pos(obj, 0, 0);
+                    lv_obj_set_size(obj, LV_PCT(100), LV_SIZE_CONTENT);
+                    add_style_label_font16(obj);
+                    lv_obj_set_style_text_color(obj, lv_color_hex(0xff94a3b8), LV_PART_MAIN | LV_STATE_DEFAULT);
+                    lv_label_set_text(obj, "");
+                }
+            }
+        }
+        {
+            // ConsoleFooter
+            lv_obj_t *obj = lv_obj_create(parent_obj);
+            objects.console_footer = obj;
+            lv_obj_set_pos(obj, 0, 204);
+            lv_obj_set_size(obj, 300, 36);
+            lv_obj_set_style_pad_top(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_pad_bottom(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_bg_opa(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_radius(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+            add_style_flow_row_space_between(obj);
+            lv_obj_set_style_pad_left(obj, 44, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_pad_right(obj, 24, LV_PART_MAIN | LV_STATE_DEFAULT);
+            {
+                lv_obj_t *parent_obj = obj;
+                {
+                    // ConsoleResolution
+                    lv_obj_t *obj = lv_label_create(parent_obj);
+                    objects.console_resolution = obj;
+                    lv_obj_set_pos(obj, 0, 0);
+                    lv_obj_set_size(obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+                    add_style_label_font16(obj);
+                    lv_obj_set_style_text_color(obj, lv_color_hex(0xff94a3b8), LV_PART_MAIN | LV_STATE_DEFAULT);
+                    lv_label_set_text(obj, "");
+                }
+            }
+        }
+    }
+    
+    tick_screen_console_screen();
+}
+
+void tick_screen_console_screen() {
+}
+
 
 
 typedef void (*tick_screen_func_t)();
@@ -2797,6 +2917,7 @@ tick_screen_func_t tick_screen_funcs[] = {
     tick_screen_switch_dhcp_client_screen,
     tick_screen_local_access_screen,
     tick_screen_cloud_enrollment_screen,
+    tick_screen_console_screen,
 };
 void tick_screen(int screen_index) {
     tick_screen_funcs[screen_index]();
@@ -2824,4 +2945,5 @@ void create_screens() {
     create_screen_switch_dhcp_client_screen();
     create_screen_local_access_screen();
     create_screen_cloud_enrollment_screen();
+    create_screen_console_screen();
 }

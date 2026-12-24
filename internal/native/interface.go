@@ -1,5 +1,7 @@
 package native
 
+import "time"
+
 // NativeInterface defines the interface that both Native and NativeProxy implement
 type NativeInterface interface {
 	Start() error
@@ -18,6 +20,7 @@ type NativeInterface interface {
 	VideoRequestKeyframe() error
 	VideoSnapshot(opts SnapshotOptions) (*Snapshot, error)
 	VideoSetJPEGStream(stream JPEGStream) error
+	VideoConsoleStill(timeout time.Duration) (*ConsoleStill, error)
 	GetLVGLVersion() (string, error)
 	UIObjHide(objName string) (bool, error)
 	UIObjShow(objName string) (bool, error)
@@ -37,5 +40,7 @@ type NativeInterface interface {
 	UpdateLabelAndChangeVisibility(objName string, newText string)
 	SwitchToScreenIf(screenName string, shouldSwitch []string)
 	SwitchToScreenIfDifferent(screenName string)
+	UIConsoleStillShow(id uint32) (bool, error)
+	UIGetCurrentScreen() string
 	DoNotUseThisIsForCrashTestingOnly()
 }

@@ -2,6 +2,12 @@ import { useEffect, useState } from "react";
 
 import notifications from "@/notifications";
 import {
+  CONSOLE_PAGE_MODES,
+  ConsolePageMode,
+  consolePageMode,
+  writeConsolePage,
+} from "@/utils/consolePage";
+import {
   DisplayScheduleTimezone,
   DisplayWindowSetting,
   useDisplaySchedule,
@@ -15,8 +21,49 @@ import { BacklightSettings, useSettingsStore } from "@hooks/stores";
 import { JsonRpcResponse, useJsonRpc } from "@hooks/useJsonRpc";
 import { m } from "@localizations/messages.js";
 
+const consolePageLabel: Record<ConsolePageMode, () => string> = {
+  off: m.hardware_console_page_off,
+  swipe: m.hardware_console_page_swipe,
+  rotate: m.hardware_console_page_rotate,
+};
+
+const consolePageHelp: Record<ConsolePageMode, () => string> = {
+  off: m.hardware_console_page_off_description,
+  swipe: m.hardware_console_page_swipe_description,
+  rotate: m.hardware_console_page_rotate_description,
+};
+
 export default function SettingsHardwareRoute() {
   const { send } = useJsonRpc();
+  // null: the device has not answered, or it has no console page.
+  const [consolePage, setConsolePage] = useState<ConsolePageMode | null>(null);
+
+  const handleConsolePageChange = (mode: ConsolePageMode) => {
+    void writeConsolePage(mode, {
+      send: next =>
+        new Promise(resolve => {
+          void send("setConsolePage", { params: { mode: next } }, (resp: JsonRpcResponse) =>
+            resolve("error" in resp ? resp.error.data || m.unknown_error() : null),
+          ).then(sent => {
+            // Not sent: the connection to the device is closed.
+            if (!sent) resolve(m.unknown_error());
+          });
+        }),
+      show: setConsolePage,
+      succeeded: () => notifications.success(m.hardware_console_page_success()),
+      failed: error => notifications.error(m.hardware_console_page_error({ error })),
+    });
+  };
+
+  useEffect(() => {
+    send("getConsolePage", {}, (resp: JsonRpcResponse) => {
+      if ("error" in resp) {
+        console.error("Failed to get the console page:", resp.error);
+        return;
+      }
+      setConsolePage(consolePageMode(resp.result));
+    });
+  }, [send]);
   const settings = useSettingsStore();
   const { setDisplayRotation } = useSettingsStore();
   const [powerSavingEnabled, setPowerSavingEnabled] = useState(false);
@@ -214,6 +261,24 @@ export default function SettingsHardwareRoute() {
             />
             <DisplayScheduleTimezone state={schedule} />
           </>
+        )}
+        {consolePage !== null && (
+          <SettingsItem
+            title={m.hardware_console_page_title()}
+            description={consolePageHelp[consolePage]()}
+          >
+            <Select
+              size="SM"
+              value={consolePage}
+              options={CONSOLE_PAGE_MODES.map(mode => ({
+                value: mode,
+                label: consolePageLabel[mode](),
+              }))}
+              onChange={next => {
+                handleConsolePageChange(consolePageMode({ mode: next }));
+              }}
+            />
+          </SettingsItem>
         )}
       </SettingsSection>
 

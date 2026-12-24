@@ -10,6 +10,7 @@
 #include "ui/ui.h"
 #include "ui_index.h"
 #include "ctrl.h"
+#include "console_still.h"
 
 // #define DISP_BUF_SIZE (300 * 240 * 2)
 // static lv_color_t buf[DISP_BUF_SIZE];
@@ -57,6 +58,21 @@ static void apply_touch_calibration(void) {
     }
 }
 
+// The header, the message and the footer of the console page keep the side
+// padding of the other pages; the still between them takes the whole width.
+static void apply_console_page_padding(void) {
+    lv_obj_t *padded[] = {objects.console_header, objects.console_message, objects.console_footer};
+    int32_t left = current_rotation == 90 ? 24 : 44;
+    int32_t right = current_rotation == 90 ? 44 : 24;
+    for (size_t i = 0; i < sizeof(padded) / sizeof(padded[0]); i++) {
+        if (padded[i] == NULL) {
+            continue;
+        }
+        lv_obj_set_style_pad_left(padded[i], left, LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_pad_right(padded[i], right, LV_PART_MAIN | LV_STATE_DEFAULT);
+    }
+}
+
 static void evdev_discovery_cb(lv_indev_t *indev, lv_evdev_type_t type, void *user_data) {
     LV_UNUSED(user_data);
 
@@ -74,6 +90,17 @@ static void evdev_discovery_cb(lv_indev_t *indev, lv_evdev_type_t type, void *us
     apply_touch_calibration();
 
     log_info("[C-UI-INIT] touchscreen configured successfully");
+}
+
+// Every screen is built at the start and stays, in a pool of a fixed size
+// (CONFIG_LV_MEM_SIZE_KILOBYTES in lvgl_defconfig). Drawing takes more from it
+// for a moment. When the pool is empty LVGL halts in a silent loop, so the
+// native process says at its start how much is left.
+void lvgl_memory(uint32_t *free_bytes, uint32_t *total_bytes) {
+    lv_mem_monitor_t mon;
+    lv_mem_monitor(&mon);
+    *free_bytes = (uint32_t)mon.free_size;
+    *total_bytes = (uint32_t)mon.total_size;
 }
 
 void lvgl_init(u_int16_t rotation) {
@@ -100,10 +127,35 @@ void lvgl_init(u_int16_t rotation) {
     log_trace("initalizing ui");
 
     ui_init();
+    apply_console_page_padding();
 
     ui_set_rpc_handler((jetkvm_rpc_handler_t *)jetkvm_call_rpc_handler);
 
     log_info("ui initalized");
+}
+
+// The picture of the console page. The capture thread makes a still. It
+// comes into the image only when the app asks for it by its number, in a
+// call that is serialized with the other calls into LVGL.
+static uint16_t console_still_pixels[CONSOLE_STILL_PIXELS];
+static const lv_image_dsc_t console_still_image = {
+    .header.magic = LV_IMAGE_HEADER_MAGIC,
+    .header.cf = LV_COLOR_FORMAT_RGB565,
+    .header.flags = 0,
+    .header.w = CONSOLE_STILL_WIDTH,
+    .header.h = CONSOLE_STILL_HEIGHT,
+    .header.stride = CONSOLE_STILL_WIDTH * 2,
+    .data_size = sizeof(console_still_pixels),
+    .data = (const uint8_t *)console_still_pixels,
+};
+
+bool lvgl_console_still_show(uint32_t id) {
+    if (objects.console_image == NULL || !console_still_copy(id, console_still_pixels)) {
+        return false;
+    }
+    lv_image_set_src(objects.console_image, &console_still_image);
+    lv_obj_invalidate(objects.console_image);
+    return true;
 }
 
 uint32_t lvgl_tick(void) {
@@ -131,6 +183,7 @@ void lvgl_set_rotation(lv_display_t *disp_ref, u_int16_t rotation) {
 
     current_rotation = rotation;
     apply_touch_calibration();
+    apply_console_page_padding();
 
     lv_style_t *flex_screen_style = ui_get_style("flex_screen");
     if (flex_screen_style == NULL) {

@@ -254,6 +254,7 @@ func updateStaticContents() {
 // it ensures the display is configured correctly after the restart
 func configureDisplayOnNativeRestart() {
 	displayLogger.Info().Msg("native restarted, configuring display")
+	consolePage.nativeRestarted()
 	updateStaticContents()
 	requestDisplayUpdate(true, "native_restart")
 }
@@ -304,6 +305,7 @@ func updateBacklightLocked(now time.Time, reason string) {
 	}
 	inDim, inOff := backlightWindowsNow(now)
 	level := scheduledBrightness(settings, inDim, inOff, now.Sub(backlightWokeAt), backlightTouched, now.Sub(backlightTouchedAt))
+	consolePageBacklight(level, settings.MaxBrightness)
 	if level == backlightLevel {
 		return
 	}
@@ -383,6 +385,7 @@ func initDisplay() {
 		updateDisplayUsbState()
 		displayInited = true
 		displayLogger.Info().Msg("display inited")
+		applyConsolePageConfig()
 		startBacklight()
 		requestDisplayUpdate(true, "init_display")
 	}()

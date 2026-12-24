@@ -132,6 +132,21 @@ func (s *grpcServer) VideoSnapshot(ctx context.Context, req *pb.VideoSnapshotReq
 	}, nil
 }
 
+func (s *grpcServer) VideoConsoleStill(ctx context.Context, req *pb.VideoConsoleStillRequest) (*pb.VideoConsoleStillResponse, error) {
+	still, err := s.native.VideoConsoleStill(time.Duration(req.TimeoutMs) * time.Millisecond)
+	switch {
+	case errors.Is(err, ErrSnapshotNoFrame):
+		return nil, status.Error(codes.Unavailable, err.Error())
+	case err != nil:
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &pb.VideoConsoleStillResponse{
+		Id:           still.ID,
+		SourceWidth:  int32(still.SourceWidth),
+		SourceHeight: int32(still.SourceHeight),
+	}, nil
+}
+
 func (s *grpcServer) VideoStart(ctx context.Context, req *pb.Empty) (*pb.Empty, error) {
 	if err := s.native.VideoStart(); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -272,6 +287,18 @@ func (s *grpcServer) SwitchToScreenIf(ctx context.Context, req *pb.SwitchToScree
 func (s *grpcServer) SwitchToScreenIfDifferent(ctx context.Context, req *pb.SwitchToScreenIfDifferentRequest) (*pb.Empty, error) {
 	s.native.SwitchToScreenIfDifferent(req.ScreenName)
 	return &pb.Empty{}, nil
+}
+
+func (s *grpcServer) UIConsoleStillShow(ctx context.Context, req *pb.UIConsoleStillShowRequest) (*pb.UIConsoleStillShowResponse, error) {
+	shown, err := s.native.UIConsoleStillShow(req.Id)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &pb.UIConsoleStillShowResponse{Shown: shown}, nil
+}
+
+func (s *grpcServer) UIGetCurrentScreen(ctx context.Context, req *pb.Empty) (*pb.UIGetCurrentScreenResponse, error) {
+	return &pb.UIGetCurrentScreenResponse{Screen: s.native.UIGetCurrentScreen()}, nil
 }
 
 func (s *grpcServer) DoNotUseThisIsForCrashTestingOnly(ctx context.Context, req *pb.Empty) (*pb.Empty, error) {

@@ -4,6 +4,7 @@ package native
 
 import (
 	"errors"
+	"time"
 )
 
 var errNotSupported = errors.New("native: the C bridge is available only on linux/arm")
@@ -17,6 +18,10 @@ func crash() {
 }
 
 func uiInit(rotation uint16) {}
+
+func uiMemory() (free uint32, total uint32) {
+	return 0, 0
+}
 
 func uiTick() uint32 {
 	return 33
@@ -114,6 +119,14 @@ func videoGetStreamingStatus() VideoStreamingStatus {
 
 func videoSnapshot(opts SnapshotOptions) (*Snapshot, error) {
 	return nil, errNotSupported
+}
+
+func videoConsoleStill(timeout time.Duration) (*ConsoleStill, error) {
+	return nil, errNotSupported
+}
+
+func uiConsoleStillShow(id uint32) (bool, error) {
+	return false, errNotSupported
 }
 
 func videoSetJPEGStream(stream JPEGStream) {}

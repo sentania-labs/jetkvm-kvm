@@ -48,7 +48,7 @@
         {
           "objID": "58af3ebb-96b3-494c-f4e3-9c23852e3e42",
           "fileName": "actions.c",
-          "template": "#include \"actions.h\"\n#include \"screens.h\"\n#include <stdio.h>\n#include <string.h>\n#include \"ui.h\"\n#include \"vars.h\"\n\nint handle_gesture_screen_switch(lv_event_t *e, lv_dir_t direction, int screenId) {\n    lv_event_code_t event_code = lv_event_get_code(e);\n    if (event_code != LV_EVENT_GESTURE) {\n        return 0;\n    }\n\n    if (lv_indev_get_gesture_dir(lv_indev_get_act()) != direction) {\n        return 0;\n    }\n    lv_indev_wait_release(lv_indev_get_act());\n    loadScreen(screenId);\n    return 1;\n}\n\nvoid handle_gesture_main_screen_switch(lv_event_t *e, lv_dir_t direction) {\n    const char *main_screen = get_var_main_screen();\n    if (strcmp(main_screen, \"home_screen\") == 0) {   \n        loadScreen(SCREEN_ID_HOME_SCREEN);\n    } else if (strcmp(main_screen, \"no_network_screen\") == 0) {\n        loadScreen(SCREEN_ID_NO_NETWORK_SCREEN);\n    }\n}\n\nvoid action_switch_to_menu(lv_event_t *e) {\n    loadScreen(SCREEN_ID_MENU_SCREEN);\n}\n\nvoid action_switch_to_advanced_menu(lv_event_t *e) {\n    loadScreen(SCREEN_ID_MENU_ADVANCED_SCREEN);\n}\n\nvoid action_switch_to_status(lv_event_t *e) {\n    loadScreen(SCREEN_ID_STATUS_SCREEN);\n}\n\nvoid action_switch_to_about(lv_event_t *e) {\n    loadScreen(SCREEN_ID_ABOUT_SCREEN);\n}\n\nvoid action_switch_to_reset_config(lv_event_t *e) {\n    loadScreen(SCREEN_ID_RESET_CONFIG_SCREEN);\n}\n\nvoid action_switch_to_dhcpc(lv_event_t *e) {\n    loadScreen(SCREEN_ID_SWITCH_DHCP_CLIENT_SCREEN);\n}\n\nvoid action_switch_to_reboot(lv_event_t *e) {\n    loadScreen(SCREEN_ID_REBOOT_SCREEN);\n}\n\nvoid action_switch_to_local_access(lv_event_t *e) {\n    loadScreen(SCREEN_ID_LOCAL_ACCESS_SCREEN);\n}\n\nvoid action_menu_screen_gesture(lv_event_t * e) {\n    handle_gesture_main_screen_switch(e, LV_DIR_RIGHT);\n}\n\nvoid action_menu_advanced_screen_gesture(lv_event_t * e) {\n    handle_gesture_screen_switch(e, LV_DIR_RIGHT, SCREEN_ID_MENU_SCREEN);\n}\n\nvoid action_reset_config_screen_gesture(lv_event_t * e) {\n    handle_gesture_screen_switch(e, LV_DIR_RIGHT, SCREEN_ID_MENU_SCREEN);\n}\n\nvoid action_home_screen_gesture(lv_event_t * e) {\n    handle_gesture_screen_switch(e, LV_DIR_LEFT, SCREEN_ID_MENU_SCREEN);\n}\n\nvoid action_about_screen_gesture(lv_event_t * e) {\n    handle_gesture_screen_switch(e, LV_DIR_RIGHT, SCREEN_ID_MENU_SCREEN);\n}\n\n// user_data doesn't seem to be working, so we use a global variable here\nstatic uint32_t t_reset_config;\nstatic uint32_t t_reboot;\nstatic uint32_t t_dhcpc;\nstatic uint32_t t_local_access_on;\n\nstatic bool b_reboot = false;\nstatic bool b_reset_config = false;\nstatic bool b_dhcpc = false;\nstatic bool b_local_access_on = false;\n\nstatic bool b_reboot_lock = false;\nstatic bool b_reset_config_lock = false;\nstatic bool b_dhcpc_lock = false;\nstatic bool b_local_access_on_lock = false;\n\nconst int RESET_CONFIG_HOLD_TIME = 10;\nconst int REBOOT_HOLD_TIME = 5;\nconst int DHCPC_HOLD_TIME = 5;\nconst int LOCAL_ACCESS_ON_HOLD_TIME = 5;\n\ntypedef struct {\n    uint32_t *start_time;\n    bool *completed;\n    bool *lock;\n    int hold_time_seconds;\n    const char *rpc_method;\n    lv_obj_t *button_obj;\n    lv_obj_t *spinner_obj;\n    lv_obj_t *label_obj;\n    const char *default_text;\n} hold_action_config_t;\n\nstatic void handle_hold_action(lv_event_t *e, hold_action_config_t *config) {\n    lv_event_code_t event_code = lv_event_get_code(e);\n    \n    if (event_code == LV_EVENT_PRESSED) {\n        *(config->start_time) = lv_tick_get();\n    }\n    else if (event_code == LV_EVENT_PRESSING) {\n        int remaining_time = config->hold_time_seconds * 1000 - lv_tick_elaps(*(config->start_time));\n        if (remaining_time <= 0) {\n            if (*(config->lock)) {\n                return;\n            }\n            if (config->button_obj && config->spinner_obj) {\n                lv_obj_add_flag(config->button_obj, LV_OBJ_FLAG_HIDDEN);\n                lv_obj_clear_flag(config->spinner_obj, LV_OBJ_FLAG_HIDDEN);\n            }\n            ui_call_rpc_handler(config->rpc_method, NULL);\n            *(config->lock) = true;\n            *(config->completed) = true;\n        } else {\n            *(config->completed) = false;\n            char buf[100];\n            int remaining_time_seconds = remaining_time / 1000;\n            if (remaining_time_seconds <= 1) {\n                remaining_time_seconds = 1;\n            }\n            sprintf(buf, \"Press and hold for\\n%d seconds\", remaining_time_seconds);\n            lv_label_set_text(config->label_obj, buf);\n        }\n    } else if (event_code == LV_EVENT_RELEASED) {\n        if (*(config->lock)) {\n            *(config->lock) = false;\n        }\n\n        if (!*(config->completed)) {\n            lv_label_set_text(config->label_obj, config->default_text);\n        }\n    }\n}\n\nvoid action_reset_config(lv_event_t * e) {\n    hold_action_config_t config = {\n        .start_time = &t_reset_config,\n        .completed = &b_reset_config,\n        .lock = &b_reset_config_lock,\n        .hold_time_seconds = RESET_CONFIG_HOLD_TIME,\n        .rpc_method = \"resetConfig\",\n        .button_obj = objects.reset_config_button,\n        .spinner_obj = objects.reset_config_spinner,\n        .label_obj = objects.reset_config_label,\n        .default_text = \"Press and hold for\\n10 seconds\"\n    };\n    \n    handle_hold_action(e, &config);\n}\n\nvoid action_dhcpc(lv_event_t * e) {\n    hold_action_config_t config = {\n        .start_time = &t_dhcpc,\n        .completed = &b_dhcpc,\n        .lock = &b_dhcpc_lock,\n        .hold_time_seconds = DHCPC_HOLD_TIME,\n        .rpc_method = \"toggleDHCPClient\",\n        .button_obj = NULL,  // No button/spinner for reboot\n        .spinner_obj = NULL,\n        .label_obj = objects.dhcpc_label,\n        .default_text = \"Press and hold for\\n5 seconds\"\n    };\n    \n    handle_hold_action(e, &config);\n}\n\nvoid action_reboot(lv_event_t * e) {\n    hold_action_config_t config = {\n        .start_time = &t_reboot,\n        .completed = &b_reboot,\n        .lock = &b_reboot_lock,\n        .hold_time_seconds = REBOOT_HOLD_TIME,\n        .rpc_method = \"reboot\",\n        .button_obj = NULL,  // No button/spinner for reboot\n        .spinner_obj = NULL,\n        .label_obj = objects.reboot_label,\n        .default_text = \"Press and hold for\\n5 seconds\"\n    };\n    \n    handle_hold_action(e, &config);\n}\n\nvoid action_local_access_on(lv_event_t * e) {\n    hold_action_config_t config = {\n        .start_time = &t_local_access_on,\n        .completed = &b_local_access_on,\n        .lock = &b_local_access_on_lock,\n        .hold_time_seconds = LOCAL_ACCESS_ON_HOLD_TIME,\n        .rpc_method = \"turnOnLocalAccess\",\n        .button_obj = NULL,\n        .spinner_obj = NULL,\n        .label_obj = objects.local_access_label,\n        .default_text = \"Press and hold for\\n5 seconds\"\n    };\n\n    handle_hold_action(e, &config);\n    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {\n        lv_label_set_text(config.label_obj, config.default_text);\n    }\n}"
+          "template": "#include \"actions.h\"\n#include \"screens.h\"\n#include <stdio.h>\n#include <string.h>\n#include \"ui.h\"\n#include \"vars.h\"\n\nint handle_gesture_screen_switch(lv_event_t *e, lv_dir_t direction, int screenId) {\n    lv_event_code_t event_code = lv_event_get_code(e);\n    if (event_code != LV_EVENT_GESTURE) {\n        return 0;\n    }\n\n    if (lv_indev_get_gesture_dir(lv_indev_get_act()) != direction) {\n        return 0;\n    }\n    lv_indev_wait_release(lv_indev_get_act());\n    loadScreen(screenId);\n    return 1;\n}\n\nvoid handle_gesture_main_screen_switch(lv_event_t *e, lv_dir_t direction) {\n    const char *main_screen = get_var_main_screen();\n    if (strcmp(main_screen, \"home_screen\") == 0) {   \n        loadScreen(SCREEN_ID_HOME_SCREEN);\n    } else if (strcmp(main_screen, \"no_network_screen\") == 0) {\n        loadScreen(SCREEN_ID_NO_NETWORK_SCREEN);\n    }\n}\n\nvoid action_switch_to_menu(lv_event_t *e) {\n    loadScreen(SCREEN_ID_MENU_SCREEN);\n}\n\nvoid action_switch_to_advanced_menu(lv_event_t *e) {\n    loadScreen(SCREEN_ID_MENU_ADVANCED_SCREEN);\n}\n\nvoid action_switch_to_status(lv_event_t *e) {\n    loadScreen(SCREEN_ID_STATUS_SCREEN);\n}\n\nvoid action_switch_to_about(lv_event_t *e) {\n    loadScreen(SCREEN_ID_ABOUT_SCREEN);\n}\n\nvoid action_switch_to_reset_config(lv_event_t *e) {\n    loadScreen(SCREEN_ID_RESET_CONFIG_SCREEN);\n}\n\nvoid action_switch_to_dhcpc(lv_event_t *e) {\n    loadScreen(SCREEN_ID_SWITCH_DHCP_CLIENT_SCREEN);\n}\n\nvoid action_switch_to_reboot(lv_event_t *e) {\n    loadScreen(SCREEN_ID_REBOOT_SCREEN);\n}\n\nvoid action_switch_to_local_access(lv_event_t *e) {\n    loadScreen(SCREEN_ID_LOCAL_ACCESS_SCREEN);\n}\n\nvoid action_menu_screen_gesture(lv_event_t * e) {\n    handle_gesture_main_screen_switch(e, LV_DIR_RIGHT);\n}\n\nvoid action_menu_advanced_screen_gesture(lv_event_t * e) {\n    handle_gesture_screen_switch(e, LV_DIR_RIGHT, SCREEN_ID_MENU_SCREEN);\n}\n\nvoid action_reset_config_screen_gesture(lv_event_t * e) {\n    handle_gesture_screen_switch(e, LV_DIR_RIGHT, SCREEN_ID_MENU_SCREEN);\n}\n\nvoid action_home_screen_gesture(lv_event_t * e) {\n    if (handle_gesture_screen_switch(e, LV_DIR_LEFT, SCREEN_ID_MENU_SCREEN)) {\n        return;\n    }\n    if (lv_event_get_code(e) != LV_EVENT_GESTURE || lv_indev_get_gesture_dir(lv_indev_get_act()) != LV_DIR_RIGHT) {\n        return;\n    }\n    // The app knows if the console page is turned on, and opens it.\n    lv_indev_wait_release(lv_indev_get_act());\n    ui_call_rpc_handler(\"openConsolePage\", NULL);\n}\n\nvoid action_console_screen_gesture(lv_event_t * e) {\n    if (lv_event_get_code(e) != LV_EVENT_GESTURE || lv_indev_get_gesture_dir(lv_indev_get_act()) != LV_DIR_LEFT) {\n        return;\n    }\n    lv_indev_wait_release(lv_indev_get_act());\n    handle_gesture_main_screen_switch(e, LV_DIR_LEFT);\n}\n\nvoid action_about_screen_gesture(lv_event_t * e) {\n    handle_gesture_screen_switch(e, LV_DIR_RIGHT, SCREEN_ID_MENU_SCREEN);\n}\n\n// user_data doesn't seem to be working, so we use a global variable here\nstatic uint32_t t_reset_config;\nstatic uint32_t t_reboot;\nstatic uint32_t t_dhcpc;\nstatic uint32_t t_local_access_on;\n\nstatic bool b_reboot = false;\nstatic bool b_reset_config = false;\nstatic bool b_dhcpc = false;\nstatic bool b_local_access_on = false;\n\nstatic bool b_reboot_lock = false;\nstatic bool b_reset_config_lock = false;\nstatic bool b_dhcpc_lock = false;\nstatic bool b_local_access_on_lock = false;\n\nconst int RESET_CONFIG_HOLD_TIME = 10;\nconst int REBOOT_HOLD_TIME = 5;\nconst int DHCPC_HOLD_TIME = 5;\nconst int LOCAL_ACCESS_ON_HOLD_TIME = 5;\n\ntypedef struct {\n    uint32_t *start_time;\n    bool *completed;\n    bool *lock;\n    int hold_time_seconds;\n    const char *rpc_method;\n    lv_obj_t *button_obj;\n    lv_obj_t *spinner_obj;\n    lv_obj_t *label_obj;\n    const char *default_text;\n} hold_action_config_t;\n\nstatic void handle_hold_action(lv_event_t *e, hold_action_config_t *config) {\n    lv_event_code_t event_code = lv_event_get_code(e);\n    \n    if (event_code == LV_EVENT_PRESSED) {\n        *(config->start_time) = lv_tick_get();\n    }\n    else if (event_code == LV_EVENT_PRESSING) {\n        int remaining_time = config->hold_time_seconds * 1000 - lv_tick_elaps(*(config->start_time));\n        if (remaining_time <= 0) {\n            if (*(config->lock)) {\n                return;\n            }\n            if (config->button_obj && config->spinner_obj) {\n                lv_obj_add_flag(config->button_obj, LV_OBJ_FLAG_HIDDEN);\n                lv_obj_clear_flag(config->spinner_obj, LV_OBJ_FLAG_HIDDEN);\n            }\n            ui_call_rpc_handler(config->rpc_method, NULL);\n            *(config->lock) = true;\n            *(config->completed) = true;\n        } else {\n            *(config->completed) = false;\n            char buf[100];\n            int remaining_time_seconds = remaining_time / 1000;\n            if (remaining_time_seconds <= 1) {\n                remaining_time_seconds = 1;\n            }\n            sprintf(buf, \"Press and hold for\\n%d seconds\", remaining_time_seconds);\n            lv_label_set_text(config->label_obj, buf);\n        }\n    } else if (event_code == LV_EVENT_RELEASED) {\n        if (*(config->lock)) {\n            *(config->lock) = false;\n        }\n\n        if (!*(config->completed)) {\n            lv_label_set_text(config->label_obj, config->default_text);\n        }\n    }\n}\n\nvoid action_reset_config(lv_event_t * e) {\n    hold_action_config_t config = {\n        .start_time = &t_reset_config,\n        .completed = &b_reset_config,\n        .lock = &b_reset_config_lock,\n        .hold_time_seconds = RESET_CONFIG_HOLD_TIME,\n        .rpc_method = \"resetConfig\",\n        .button_obj = objects.reset_config_button,\n        .spinner_obj = objects.reset_config_spinner,\n        .label_obj = objects.reset_config_label,\n        .default_text = \"Press and hold for\\n10 seconds\"\n    };\n    \n    handle_hold_action(e, &config);\n}\n\nvoid action_dhcpc(lv_event_t * e) {\n    hold_action_config_t config = {\n        .start_time = &t_dhcpc,\n        .completed = &b_dhcpc,\n        .lock = &b_dhcpc_lock,\n        .hold_time_seconds = DHCPC_HOLD_TIME,\n        .rpc_method = \"toggleDHCPClient\",\n        .button_obj = NULL,  // No button/spinner for reboot\n        .spinner_obj = NULL,\n        .label_obj = objects.dhcpc_label,\n        .default_text = \"Press and hold for\\n5 seconds\"\n    };\n    \n    handle_hold_action(e, &config);\n}\n\nvoid action_reboot(lv_event_t * e) {\n    hold_action_config_t config = {\n        .start_time = &t_reboot,\n        .completed = &b_reboot,\n        .lock = &b_reboot_lock,\n        .hold_time_seconds = REBOOT_HOLD_TIME,\n        .rpc_method = \"reboot\",\n        .button_obj = NULL,  // No button/spinner for reboot\n        .spinner_obj = NULL,\n        .label_obj = objects.reboot_label,\n        .default_text = \"Press and hold for\\n5 seconds\"\n    };\n    \n    handle_hold_action(e, &config);\n}\n\nvoid action_local_access_on(lv_event_t * e) {\n    hold_action_config_t config = {\n        .start_time = &t_local_access_on,\n        .completed = &b_local_access_on,\n        .lock = &b_local_access_on_lock,\n        .hold_time_seconds = LOCAL_ACCESS_ON_HOLD_TIME,\n        .rpc_method = \"turnOnLocalAccess\",\n        .button_obj = NULL,\n        .spinner_obj = NULL,\n        .label_obj = objects.local_access_label,\n        .default_text = \"Press and hold for\\n5 seconds\"\n    };\n\n    handle_hold_action(e, &config);\n    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {\n        lv_label_set_text(config.label_obj, config.default_text);\n    }\n}"
         },
         {
           "objID": "1dbd1b7e-7270-47f0-ee02-e80bdae287cf",
@@ -305,6 +305,14 @@
       "localVariables": [],
       "userProperties": [],
       "name": "LocalAccessOn"
+    },
+    {
+      "objID": "a2cd8ebb-b93d-4437-9ccc-a9b9bb62c996",
+      "components": [],
+      "connectionLines": [],
+      "localVariables": [],
+      "userProperties": [],
+      "name": "ConsoleScreenGesture"
     }
   ],
   "userPages": [
@@ -10232,6 +10240,442 @@
       "localVariables": [],
       "userProperties": [],
       "name": "CloudEnrollmentScreen",
+      "left": 0,
+      "top": 0,
+      "width": 300,
+      "height": 240,
+      "isUsedAsUserWidget": false,
+      "createAtStart": true,
+      "deleteOnScreenUnload": false
+    },
+    {
+      "objID": "f5930823-2cbb-4b86-b5ab-68600d910cf4",
+      "components": [
+        {
+          "objID": "f8431100-37de-4cde-93a0-6691520c2937",
+          "type": "LVGLScreenWidget",
+          "left": 0,
+          "top": 0,
+          "width": 300,
+          "height": 240,
+          "customInputs": [],
+          "customOutputs": [],
+          "style": {
+            "objID": "ab11cb0f-f5fb-4c85-8213-bf80b0572f73",
+            "useStyle": "default",
+            "conditionalStyles": [],
+            "childStyles": []
+          },
+          "timeline": [],
+          "eventHandlers": [
+            {
+              "objID": "b92ab042-113f-4d00-be3a-f6e556e02a71",
+              "eventName": "GESTURE",
+              "handlerType": "action",
+              "action": "ConsoleScreenGesture",
+              "userData": 0
+            }
+          ],
+          "leftUnit": "px",
+          "topUnit": "px",
+          "widthUnit": "px",
+          "heightUnit": "px",
+          "children": [
+            {
+              "objID": "518656aa-d880-4001-a81a-79d9a909b398",
+              "type": "LVGLContainerWidget",
+              "left": 0,
+              "top": 0,
+              "width": 300,
+              "height": 36,
+              "customInputs": [],
+              "customOutputs": [],
+              "style": {
+                "objID": "498ac94a-8427-4f6a-ba7c-27cf5771ca9f",
+                "useStyle": "default",
+                "conditionalStyles": [],
+                "childStyles": []
+              },
+              "timeline": [],
+              "eventHandlers": [],
+              "identifier": "ConsoleHeader",
+              "leftUnit": "px",
+              "topUnit": "px",
+              "widthUnit": "px",
+              "heightUnit": "px",
+              "children": [
+                {
+                  "objID": "572d2896-8466-4fb3-9381-7ed1250b04fd",
+                  "type": "LVGLLabelWidget",
+                  "left": 0,
+                  "top": 0,
+                  "width": 115,
+                  "height": 20,
+                  "customInputs": [],
+                  "customOutputs": [],
+                  "style": {
+                    "objID": "ef0f8da2-d752-4e95-afd5-41beb2617335",
+                    "useStyle": "default",
+                    "conditionalStyles": [],
+                    "childStyles": []
+                  },
+                  "timeline": [],
+                  "eventHandlers": [],
+                  "identifier": "",
+                  "leftUnit": "px",
+                  "topUnit": "px",
+                  "widthUnit": "content",
+                  "heightUnit": "content",
+                  "children": [],
+                  "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
+                  "hiddenFlagType": "literal",
+                  "clickableFlagType": "literal",
+                  "checkedStateType": "literal",
+                  "disabledStateType": "literal",
+                  "states": "",
+                  "useStyle": "LabelFont16",
+                  "localStyles": {
+                    "objID": "b1edff1e-bb07-4ada-9d5d-2e22d69e2ae6"
+                  },
+                  "groupIndex": 0,
+                  "text": "Console",
+                  "textType": "literal",
+                  "longMode": "WRAP",
+                  "recolor": false
+                }
+              ],
+              "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
+              "hiddenFlagType": "literal",
+              "clickableFlag": true,
+              "clickableFlagType": "literal",
+              "flagScrollbarMode": "",
+              "flagScrollDirection": "",
+              "scrollSnapX": "",
+              "scrollSnapY": "",
+              "checkedStateType": "literal",
+              "disabledStateType": "literal",
+              "states": "",
+              "useStyle": "FlowRowSpaceBetween",
+              "localStyles": {
+                "objID": "8d714404-49ad-4a58-a0b5-dc3879526d6d",
+                "definition": {
+                  "MAIN": {
+                    "DEFAULT": {
+                      "pad_left": 44,
+                      "pad_right": 24
+                    }
+                  }
+                }
+              },
+              "group": "",
+              "groupIndex": 0
+            },
+            {
+              "objID": "b329d907-2a78-4683-a0d0-a262894d7790",
+              "type": "LVGLImageWidget",
+              "left": 0,
+              "top": 36,
+              "width": 300,
+              "height": 168,
+              "customInputs": [],
+              "customOutputs": [],
+              "style": {
+                "objID": "14ee968f-9940-40db-a1e4-1e0b952e926c",
+                "useStyle": "default",
+                "conditionalStyles": [],
+                "childStyles": []
+              },
+              "timeline": [],
+              "eventHandlers": [],
+              "leftUnit": "px",
+              "topUnit": "px",
+              "widthUnit": "px",
+              "heightUnit": "px",
+              "children": [],
+              "widgetFlags": "ADV_HITTEST|CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
+              "hiddenFlagType": "literal",
+              "clickableFlagType": "literal",
+              "flagScrollbarMode": "",
+              "flagScrollDirection": "",
+              "scrollSnapX": "",
+              "scrollSnapY": "",
+              "checkedStateType": "literal",
+              "disabledStateType": "literal",
+              "states": "",
+              "localStyles": {
+                "objID": "e280d95c-f1bd-4b42-98da-f9a2784a1a40"
+              },
+              "group": "",
+              "groupIndex": 0,
+              "image": "",
+              "setPivot": false,
+              "pivotX": 0,
+              "pivotY": 0,
+              "zoom": 256,
+              "angle": 0,
+              "innerAlign": "CENTER",
+              "identifier": "ConsoleImage"
+            },
+            {
+              "objID": "0be22d58-d224-4991-812d-f12826a7bfcb",
+              "type": "LVGLContainerWidget",
+              "left": 0,
+              "top": 36,
+              "width": 300,
+              "height": 168,
+              "customInputs": [],
+              "customOutputs": [],
+              "style": {
+                "objID": "7146f863-7025-40df-b7ea-a6af6e2383ec",
+                "useStyle": "default",
+                "conditionalStyles": [],
+                "childStyles": []
+              },
+              "timeline": [],
+              "eventHandlers": [],
+              "identifier": "ConsoleMessage",
+              "leftUnit": "px",
+              "topUnit": "px",
+              "widthUnit": "px",
+              "heightUnit": "px",
+              "children": [
+                {
+                  "objID": "88a7f71e-890d-4bc5-a0ba-f98204515b96",
+                  "type": "LVGLLabelWidget",
+                  "left": 0,
+                  "top": 0,
+                  "width": 115,
+                  "height": 20,
+                  "customInputs": [],
+                  "customOutputs": [],
+                  "style": {
+                    "objID": "9b2550c1-5315-41be-8cd9-453f36a44ef3",
+                    "useStyle": "default",
+                    "conditionalStyles": [],
+                    "childStyles": []
+                  },
+                  "timeline": [],
+                  "eventHandlers": [],
+                  "identifier": "ConsoleMessageTitle",
+                  "leftUnit": "px",
+                  "topUnit": "px",
+                  "widthUnit": "content",
+                  "heightUnit": "content",
+                  "children": [],
+                  "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
+                  "hiddenFlagType": "literal",
+                  "clickableFlagType": "literal",
+                  "checkedStateType": "literal",
+                  "disabledStateType": "literal",
+                  "states": "",
+                  "useStyle": "LabelFont16",
+                  "localStyles": {
+                    "objID": "d9ac01bc-3545-4961-bcdb-d7b9651bb9c8"
+                  },
+                  "groupIndex": 0,
+                  "text": "No signal",
+                  "textType": "literal",
+                  "longMode": "WRAP",
+                  "recolor": false
+                },
+                {
+                  "objID": "eb32af29-fa10-4599-81a2-29bf3266feae",
+                  "type": "LVGLLabelWidget",
+                  "left": 0,
+                  "top": 0,
+                  "width": 100,
+                  "height": 20,
+                  "customInputs": [],
+                  "customOutputs": [],
+                  "style": {
+                    "objID": "1890cb2e-f16d-4973-94ba-55dae7185479",
+                    "useStyle": "default",
+                    "conditionalStyles": [],
+                    "childStyles": []
+                  },
+                  "timeline": [],
+                  "eventHandlers": [],
+                  "identifier": "ConsoleMessageText",
+                  "leftUnit": "px",
+                  "topUnit": "px",
+                  "widthUnit": "%",
+                  "heightUnit": "content",
+                  "children": [],
+                  "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
+                  "hiddenFlagType": "literal",
+                  "clickableFlagType": "literal",
+                  "checkedStateType": "literal",
+                  "disabledStateType": "literal",
+                  "states": "",
+                  "useStyle": "LabelFont16",
+                  "localStyles": {
+                    "objID": "db2c92b0-5535-4e11-b063-4cd55713d812",
+                    "definition": {
+                      "MAIN": {
+                        "DEFAULT": {
+                          "text_color": "94A3B8"
+                        }
+                      }
+                    }
+                  },
+                  "groupIndex": 0,
+                  "text": "",
+                  "textType": "literal",
+                  "longMode": "WRAP",
+                  "recolor": false
+                }
+              ],
+              "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
+              "hiddenFlagType": "literal",
+              "clickableFlag": true,
+              "clickableFlagType": "literal",
+              "flagScrollbarMode": "",
+              "flagScrollDirection": "",
+              "scrollSnapX": "",
+              "scrollSnapY": "",
+              "checkedStateType": "literal",
+              "disabledStateType": "literal",
+              "states": "",
+              "useStyle": "FlexCenter",
+              "localStyles": {
+                "objID": "11cdc10e-f8d0-4871-9f01-4e1108db2895",
+                "definition": {
+                  "MAIN": {
+                    "DEFAULT": {
+                      "pad_left": 44,
+                      "pad_right": 24,
+                      "pad_row": 4
+                    }
+                  }
+                }
+              },
+              "group": "",
+              "groupIndex": 0,
+              "hiddenFlag": true
+            },
+            {
+              "objID": "e2f433e1-a73e-4f21-aca7-958cfd8a1ffe",
+              "type": "LVGLContainerWidget",
+              "left": 0,
+              "top": 204,
+              "width": 300,
+              "height": 36,
+              "customInputs": [],
+              "customOutputs": [],
+              "style": {
+                "objID": "9523155e-f3ff-4ed4-ad2a-6333301b9d9d",
+                "useStyle": "default",
+                "conditionalStyles": [],
+                "childStyles": []
+              },
+              "timeline": [],
+              "eventHandlers": [],
+              "identifier": "ConsoleFooter",
+              "leftUnit": "px",
+              "topUnit": "px",
+              "widthUnit": "px",
+              "heightUnit": "px",
+              "children": [
+                {
+                  "objID": "97d81efa-8212-4aa6-89c7-e328a3876b61",
+                  "type": "LVGLLabelWidget",
+                  "left": 0,
+                  "top": 0,
+                  "width": 115,
+                  "height": 20,
+                  "customInputs": [],
+                  "customOutputs": [],
+                  "style": {
+                    "objID": "aa9383c6-b383-415e-b8ba-0a948e4135b2",
+                    "useStyle": "default",
+                    "conditionalStyles": [],
+                    "childStyles": []
+                  },
+                  "timeline": [],
+                  "eventHandlers": [],
+                  "identifier": "ConsoleResolution",
+                  "leftUnit": "px",
+                  "topUnit": "px",
+                  "widthUnit": "content",
+                  "heightUnit": "content",
+                  "children": [],
+                  "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
+                  "hiddenFlagType": "literal",
+                  "clickableFlagType": "literal",
+                  "checkedStateType": "literal",
+                  "disabledStateType": "literal",
+                  "states": "",
+                  "useStyle": "LabelFont16",
+                  "localStyles": {
+                    "objID": "4ddaf654-772f-433d-a9f9-23c3e28ff653",
+                    "definition": {
+                      "MAIN": {
+                        "DEFAULT": {
+                          "text_color": "94A3B8"
+                        }
+                      }
+                    }
+                  },
+                  "groupIndex": 0,
+                  "text": "",
+                  "textType": "literal",
+                  "longMode": "WRAP",
+                  "recolor": false
+                }
+              ],
+              "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
+              "hiddenFlagType": "literal",
+              "clickableFlag": true,
+              "clickableFlagType": "literal",
+              "flagScrollbarMode": "",
+              "flagScrollDirection": "",
+              "scrollSnapX": "",
+              "scrollSnapY": "",
+              "checkedStateType": "literal",
+              "disabledStateType": "literal",
+              "states": "",
+              "useStyle": "FlowRowSpaceBetween",
+              "localStyles": {
+                "objID": "5dadd65f-41da-4a19-a5ee-bb8a0a550468",
+                "definition": {
+                  "MAIN": {
+                    "DEFAULT": {
+                      "pad_left": 44,
+                      "pad_right": 24
+                    }
+                  }
+                }
+              },
+              "group": "",
+              "groupIndex": 0
+            }
+          ],
+          "widgetFlags": "CLICKABLE|PRESS_LOCK|CLICK_FOCUSABLE|GESTURE_BUBBLE|SNAPPABLE|SCROLLABLE|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER",
+          "hiddenFlagType": "literal",
+          "clickableFlag": true,
+          "clickableFlagType": "literal",
+          "checkedStateType": "literal",
+          "disabledStateType": "literal",
+          "states": "",
+          "useStyle": "",
+          "localStyles": {
+            "objID": "b998b674-2edd-476b-9901-85bf52655a4d",
+            "definition": {
+              "MAIN": {
+                "DEFAULT": {
+                  "bg_color": "000000",
+                  "bg_opa": 255
+                }
+              }
+            }
+          },
+          "groupIndex": 0
+        }
+      ],
+      "connectionLines": [],
+      "localVariables": [],
+      "userProperties": [],
+      "name": "ConsoleScreen",
       "left": 0,
       "top": 0,
       "width": 300,

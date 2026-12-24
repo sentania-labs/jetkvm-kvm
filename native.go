@@ -49,6 +49,7 @@ func initNative(systemVersion *semver.Version, appVersion *semver.Version) {
 			nativeLogger.Trace().Str("event", event).Msg("indev event received")
 			wakeDisplay("indev_event")
 			cloudEnrollmentDisplayTouched()
+			consolePage.touched()
 		},
 		OnRpcEvent: func(event string) {
 			nativeCmdLock.Lock()
@@ -69,6 +70,8 @@ func initNative(systemVersion *semver.Version, appVersion *semver.Version) {
 			case "turnOnLocalAccess":
 				nativeLogger.Info().Msg("Turn on local network access via native rpc event")
 				go turnOnLocalAccessOnDisplay()
+			case "openConsolePage":
+				go consolePage.open()
 			default:
 				nativeLogger.Warn().Str("event", event).Msg("unknown rpc event received")
 			}

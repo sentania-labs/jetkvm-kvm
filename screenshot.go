@@ -29,15 +29,68 @@ var (
 	screenshotMu    sync.Mutex
 	screenshotUntil time.Time
 	// screenshotOnce counts the captures of captureScreenshotOnce that hold the video.
-	screenshotOnce int
+	screenshotOnce  int
+	screenshotTimer *time.Timer
 )
 
 func startScreenshotVideo() bool {
 	screenshotMu.Lock()
 	defer screenshotMu.Unlock()
+	return startScreenshotVideoLocked(false)
+}
+
+// startVideoForStill starts the video as a screenshot does, for one frame
+// of the built-in display's console page. The caller runs release when it
+// has the frame. The video then stops at once and not after
+// screenshotVideoHold, unless a screenshot held the video before or has used
+// it since: that hold ends as it always does.
+//
+// It differs from a screenshot in what it leaves alone:
+//   - It does not start the video while a person has paused it, also not
+//     for a hidden tab. The encoder is shared, and its frames would go to
+//     the browser that asked for none.
+//   - It does not start the video while OS Services owns it.
+//   - It does not put off the HDMI sleep. The sleep that was due stays due
+//     at the same time, and a capture chip that slept sleeps again.
+func startVideoForStill() (release func(), ok bool) {
+	screenshotMu.Lock()
+	defer screenshotMu.Unlock()
+	began := screenshotUntil.IsZero()
+	sleepAt, sleepDue := videoSleepModeDeadline()
+	if !startScreenshotVideoLocked(true) {
+		return nil, false
+	}
+	until := screenshotUntil
+	return func() {
+		screenshotMu.Lock()
+		defer screenshotMu.Unlock()
+		if !began || !screenshotUntil.Equal(until) {
+			return
+		}
+		if screenshotTimer != nil {
+			screenshotTimer.Stop()
+		}
+		screenshotUntil = time.Time{}
+		videoPauseMu.Lock()
+		defer videoPauseMu.Unlock()
+		releaseVideoLocked("still_done")
+		if sleepDue {
+			resumeVideoSleepModeTicker(sleepAt)
+		}
+	}, true
+}
+
+// startScreenshotVideoLocked starts the video for a screenshot, or with
+// forStill for the still of the console page.
+func startScreenshotVideoLocked(forStill bool) bool {
 	videoPauseMu.Lock()
 	defer videoPauseMu.Unlock()
-	if videoPausedBy != nil && !videoPauseForHiddenTab {
+	if videoPausedBy != nil && (forStill || !videoPauseForHiddenTab) {
+		return false
+	}
+	// OS Services sets its ownership before it stops the hardware capture
+	// with this lock held: a start after this check is stopped by it.
+	if forStill && osServicesOwnsVideo() {
 		return false
 	}
 
@@ -45,7 +98,7 @@ func startScreenshotVideo() bool {
 	_ = setHostDisplayAdvertised(true, "screenshot", false)
 	_ = nativeInstance.VideoStart()
 	if screenshotUntil.IsZero() {
-		time.AfterFunc(screenshotVideoHold, releaseScreenshotVideo)
+		screenshotTimer = time.AfterFunc(screenshotVideoHold, releaseScreenshotVideo)
 	}
 	screenshotUntil = time.Now().Add(screenshotVideoHold)
 	return true
@@ -64,7 +117,7 @@ func releaseScreenshotVideo() {
 	defer screenshotMu.Unlock()
 
 	if rest := time.Until(screenshotUntil); rest > 0 {
-		time.AfterFunc(rest, releaseScreenshotVideo)
+		screenshotTimer = time.AfterFunc(rest, releaseScreenshotVideo)
 		return
 	}
 	screenshotUntil = time.Time{}

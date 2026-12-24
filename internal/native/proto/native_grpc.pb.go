@@ -35,6 +35,7 @@ const (
 	NativeService_VideoRequestKeyframe_FullMethodName              = "/native.NativeService/VideoRequestKeyframe"
 	NativeService_VideoSnapshot_FullMethodName                     = "/native.NativeService/VideoSnapshot"
 	NativeService_VideoSetJPEGStream_FullMethodName                = "/native.NativeService/VideoSetJPEGStream"
+	NativeService_VideoConsoleStill_FullMethodName                 = "/native.NativeService/VideoConsoleStill"
 	NativeService_GetLVGLVersion_FullMethodName                    = "/native.NativeService/GetLVGLVersion"
 	NativeService_UIObjHide_FullMethodName                         = "/native.NativeService/UIObjHide"
 	NativeService_UIObjShow_FullMethodName                         = "/native.NativeService/UIObjShow"
@@ -54,6 +55,8 @@ const (
 	NativeService_UpdateLabelAndChangeVisibility_FullMethodName    = "/native.NativeService/UpdateLabelAndChangeVisibility"
 	NativeService_SwitchToScreenIf_FullMethodName                  = "/native.NativeService/SwitchToScreenIf"
 	NativeService_SwitchToScreenIfDifferent_FullMethodName         = "/native.NativeService/SwitchToScreenIfDifferent"
+	NativeService_UIGetCurrentScreen_FullMethodName                = "/native.NativeService/UIGetCurrentScreen"
+	NativeService_UIConsoleStillShow_FullMethodName                = "/native.NativeService/UIConsoleStillShow"
 	NativeService_DoNotUseThisIsForCrashTestingOnly_FullMethodName = "/native.NativeService/DoNotUseThisIsForCrashTestingOnly"
 	NativeService_StreamEvents_FullMethodName                      = "/native.NativeService/StreamEvents"
 )
@@ -82,6 +85,7 @@ type NativeServiceClient interface {
 	VideoRequestKeyframe(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*Empty, error)
 	VideoSnapshot(ctx context.Context, in *VideoSnapshotRequest, opts ...grpc.CallOption) (*VideoSnapshotResponse, error)
 	VideoSetJPEGStream(ctx context.Context, in *VideoSetJPEGStreamRequest, opts ...grpc.CallOption) (*Empty, error)
+	VideoConsoleStill(ctx context.Context, in *VideoConsoleStillRequest, opts ...grpc.CallOption) (*VideoConsoleStillResponse, error)
 	// UI methods
 	GetLVGLVersion(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*GetLVGLVersionResponse, error)
 	UIObjHide(ctx context.Context, in *UIObjHideRequest, opts ...grpc.CallOption) (*UIObjHideResponse, error)
@@ -102,6 +106,8 @@ type NativeServiceClient interface {
 	UpdateLabelAndChangeVisibility(ctx context.Context, in *UpdateLabelAndChangeVisibilityRequest, opts ...grpc.CallOption) (*Empty, error)
 	SwitchToScreenIf(ctx context.Context, in *SwitchToScreenIfRequest, opts ...grpc.CallOption) (*Empty, error)
 	SwitchToScreenIfDifferent(ctx context.Context, in *SwitchToScreenIfDifferentRequest, opts ...grpc.CallOption) (*Empty, error)
+	UIGetCurrentScreen(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*UIGetCurrentScreenResponse, error)
+	UIConsoleStillShow(ctx context.Context, in *UIConsoleStillShowRequest, opts ...grpc.CallOption) (*UIConsoleStillShowResponse, error)
 	// Testing
 	DoNotUseThisIsForCrashTestingOnly(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*Empty, error)
 	// Events stream
@@ -270,6 +276,16 @@ func (c *nativeServiceClient) VideoSetJPEGStream(ctx context.Context, in *VideoS
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(Empty)
 	err := c.cc.Invoke(ctx, NativeService_VideoSetJPEGStream_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *nativeServiceClient) VideoConsoleStill(ctx context.Context, in *VideoConsoleStillRequest, opts ...grpc.CallOption) (*VideoConsoleStillResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(VideoConsoleStillResponse)
+	err := c.cc.Invoke(ctx, NativeService_VideoConsoleStill_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -466,6 +482,26 @@ func (c *nativeServiceClient) SwitchToScreenIfDifferent(ctx context.Context, in 
 	return out, nil
 }
 
+func (c *nativeServiceClient) UIGetCurrentScreen(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*UIGetCurrentScreenResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UIGetCurrentScreenResponse)
+	err := c.cc.Invoke(ctx, NativeService_UIGetCurrentScreen_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *nativeServiceClient) UIConsoleStillShow(ctx context.Context, in *UIConsoleStillShowRequest, opts ...grpc.CallOption) (*UIConsoleStillShowResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UIConsoleStillShowResponse)
+	err := c.cc.Invoke(ctx, NativeService_UIConsoleStillShow_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *nativeServiceClient) DoNotUseThisIsForCrashTestingOnly(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*Empty, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(Empty)
@@ -519,6 +555,7 @@ type NativeServiceServer interface {
 	VideoRequestKeyframe(context.Context, *Empty) (*Empty, error)
 	VideoSnapshot(context.Context, *VideoSnapshotRequest) (*VideoSnapshotResponse, error)
 	VideoSetJPEGStream(context.Context, *VideoSetJPEGStreamRequest) (*Empty, error)
+	VideoConsoleStill(context.Context, *VideoConsoleStillRequest) (*VideoConsoleStillResponse, error)
 	// UI methods
 	GetLVGLVersion(context.Context, *Empty) (*GetLVGLVersionResponse, error)
 	UIObjHide(context.Context, *UIObjHideRequest) (*UIObjHideResponse, error)
@@ -539,6 +576,8 @@ type NativeServiceServer interface {
 	UpdateLabelAndChangeVisibility(context.Context, *UpdateLabelAndChangeVisibilityRequest) (*Empty, error)
 	SwitchToScreenIf(context.Context, *SwitchToScreenIfRequest) (*Empty, error)
 	SwitchToScreenIfDifferent(context.Context, *SwitchToScreenIfDifferentRequest) (*Empty, error)
+	UIGetCurrentScreen(context.Context, *Empty) (*UIGetCurrentScreenResponse, error)
+	UIConsoleStillShow(context.Context, *UIConsoleStillShowRequest) (*UIConsoleStillShowResponse, error)
 	// Testing
 	DoNotUseThisIsForCrashTestingOnly(context.Context, *Empty) (*Empty, error)
 	// Events stream
@@ -601,6 +640,9 @@ func (UnimplementedNativeServiceServer) VideoSnapshot(context.Context, *VideoSna
 func (UnimplementedNativeServiceServer) VideoSetJPEGStream(context.Context, *VideoSetJPEGStreamRequest) (*Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method VideoSetJPEGStream not implemented")
 }
+func (UnimplementedNativeServiceServer) VideoConsoleStill(context.Context, *VideoConsoleStillRequest) (*VideoConsoleStillResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method VideoConsoleStill not implemented")
+}
 func (UnimplementedNativeServiceServer) GetLVGLVersion(context.Context, *Empty) (*GetLVGLVersionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetLVGLVersion not implemented")
 }
@@ -657,6 +699,12 @@ func (UnimplementedNativeServiceServer) SwitchToScreenIf(context.Context, *Switc
 }
 func (UnimplementedNativeServiceServer) SwitchToScreenIfDifferent(context.Context, *SwitchToScreenIfDifferentRequest) (*Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method SwitchToScreenIfDifferent not implemented")
+}
+func (UnimplementedNativeServiceServer) UIGetCurrentScreen(context.Context, *Empty) (*UIGetCurrentScreenResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method UIGetCurrentScreen not implemented")
+}
+func (UnimplementedNativeServiceServer) UIConsoleStillShow(context.Context, *UIConsoleStillShowRequest) (*UIConsoleStillShowResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method UIConsoleStillShow not implemented")
 }
 func (UnimplementedNativeServiceServer) DoNotUseThisIsForCrashTestingOnly(context.Context, *Empty) (*Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method DoNotUseThisIsForCrashTestingOnly not implemented")
@@ -969,6 +1017,24 @@ func _NativeService_VideoSetJPEGStream_Handler(srv interface{}, ctx context.Cont
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(NativeServiceServer).VideoSetJPEGStream(ctx, req.(*VideoSetJPEGStreamRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _NativeService_VideoConsoleStill_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(VideoConsoleStillRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(NativeServiceServer).VideoConsoleStill(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: NativeService_VideoConsoleStill_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(NativeServiceServer).VideoConsoleStill(ctx, req.(*VideoConsoleStillRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1315,6 +1381,42 @@ func _NativeService_SwitchToScreenIfDifferent_Handler(srv interface{}, ctx conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _NativeService_UIGetCurrentScreen_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(Empty)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(NativeServiceServer).UIGetCurrentScreen(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: NativeService_UIGetCurrentScreen_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(NativeServiceServer).UIGetCurrentScreen(ctx, req.(*Empty))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _NativeService_UIConsoleStillShow_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UIConsoleStillShowRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(NativeServiceServer).UIConsoleStillShow(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: NativeService_UIConsoleStillShow_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(NativeServiceServer).UIConsoleStillShow(ctx, req.(*UIConsoleStillShowRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _NativeService_DoNotUseThisIsForCrashTestingOnly_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(Empty)
 	if err := dec(in); err != nil {
@@ -1416,6 +1518,10 @@ var NativeService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _NativeService_VideoSetJPEGStream_Handler,
 		},
 		{
+			MethodName: "VideoConsoleStill",
+			Handler:    _NativeService_VideoConsoleStill_Handler,
+		},
+		{
 			MethodName: "GetLVGLVersion",
 			Handler:    _NativeService_GetLVGLVersion_Handler,
 		},
@@ -1490,6 +1596,14 @@ var NativeService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SwitchToScreenIfDifferent",
 			Handler:    _NativeService_SwitchToScreenIfDifferent_Handler,
+		},
+		{
+			MethodName: "UIGetCurrentScreen",
+			Handler:    _NativeService_UIGetCurrentScreen_Handler,
+		},
+		{
+			MethodName: "UIConsoleStillShow",
+			Handler:    _NativeService_UIConsoleStillShow_Handler,
 		},
 		{
 			MethodName: "DoNotUseThisIsForCrashTestingOnly",

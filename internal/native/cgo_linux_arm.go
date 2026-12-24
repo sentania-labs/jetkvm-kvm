@@ -150,6 +150,16 @@ func uiInit(rotation uint16) {
 	C.jetkvm_ui_init(cRotation)
 }
 
+// uiMemory is how much of the memory pool of the display library is free.
+func uiMemory() (free uint32, total uint32) {
+	cgoLock.Lock()
+	defer cgoLock.Unlock()
+
+	var freeC, totalC C.uint32_t
+	C.jetkvm_ui_memory(&freeC, &totalC)
+	return uint32(freeC), uint32(totalC)
+}
+
 func uiTick() uint32 {
 	cgoLock.Lock()
 	defer cgoLock.Unlock()
@@ -252,6 +262,21 @@ func videoSnapshot(opts SnapshotOptions) (*Snapshot, error) {
 		snapshot.JPEG = C.GoBytes(unsafe.Pointer(request.out), C.int(result.len))
 	}
 	return snapshot, nil
+}
+
+func videoConsoleStill(timeout time.Duration) (*ConsoleStill, error) {
+	var id, width, height C.uint32_t
+	if C.jetkvm_video_console_still(C.int(timeout.Milliseconds()), &id, &width, &height) != C.JETKVM_VIDEO_CONSOLE_STILL_OK {
+		return nil, ErrSnapshotNoFrame
+	}
+	return &ConsoleStill{ID: uint32(id), SourceWidth: int(width), SourceHeight: int(height)}, nil
+}
+
+func uiConsoleStillShow(id uint32) (bool, error) {
+	cgoLock.Lock()
+	defer cgoLock.Unlock()
+
+	return C.jetkvm_ui_console_still_show(C.uint32_t(id)) == 0, nil
 }
 
 func videoSetJPEGStream(stream JPEGStream) {
