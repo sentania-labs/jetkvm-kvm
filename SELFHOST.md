@@ -177,7 +177,15 @@ ends the display returns to the main screen. The page is part of the native
 display code, written by hand in the form of the generated files and not
 built with EEZ Studio, and it adds three calls to the native process, so it
 needs the native library rebuilt, which the release build does. Known cost:
-the native process holds about 0.3 MiB more for the still. It was tested with
+the native process holds about 0.3 MiB more for the still. The patch also
+raises the memory pool of the display library from 64 KiB to 128 KiB
+(`CONFIG_LV_MEM_SIZE_KILOBYTES` in `lvgl_defconfig`): every screen lives in
+that pool, the enrollment page of `0005` and this page together left about
+1 KiB of the old one, and the first draw of the home screen then emptied it,
+which halts the display on the boot screen with one thread of the native
+process at full load. The native process now logs at start how much of the
+pool is free and warns under 16 KiB; a later patch that adds a screen should
+check that line. It was tested with
 Go tests against a fake native interface and a fake clock (also changes
 during a capture, and the enrollment page in both directions), tests of the
 sampler on the build machine, and UI unit tests. It has not run on a device:

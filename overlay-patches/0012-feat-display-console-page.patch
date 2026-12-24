@@ -1,4 +1,4 @@
-From 915e31b59d5630677d0542ffc3496e4db9da2955 Mon Sep 17 00:00:00 2001
+From 3cfa2a94994f18a54c3c0158cf74d30897126502 Mon Sep 17 00:00:00 2001
 From: overlay-build <overlay-build@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 16:06:00 -0600
 Subject: [PATCH] feat(display): console page with a still of the connected
@@ -63,7 +63,8 @@ tests. Not tested on a device.
  internal/native/cgo/console_still.h           |   71 +
  internal/native/cgo/ctrl.c                    |   11 +
  internal/native/cgo/ctrl.h                    |   10 +
- internal/native/cgo/screen.c                  |   42 +
+ internal/native/cgo/lvgl_defconfig            |    1 +
+ internal/native/cgo/screen.c                  |   60 +
  internal/native/cgo/screen.h                  |    8 +
  internal/native/cgo/video.c                   |   40 +
  internal/native/cgo_linux_arm.go              |   15 +
@@ -116,7 +117,7 @@ tests. Not tested on a device.
  ui/src/utils/consolePage.ts                   |   41 +
  ui/tests/console-page.mjs                     |  138 ++
  video.go                                      |   36 +
- 64 files changed, 4894 insertions(+), 214 deletions(-)
+ 65 files changed, 4913 insertions(+), 214 deletions(-)
  create mode 100644 console_page.go
  create mode 100644 console_page_enrollment_test.go
  create mode 100644 console_page_test.go
@@ -130,10 +131,10 @@ tests. Not tested on a device.
  create mode 100644 ui/tests/console-page.mjs
 
 diff --git a/API.md b/API.md
-index 48c21287..55916680 100644
+index 43781146..1ecec7e4 100644
 --- a/API.md
 +++ b/API.md
-@@ -349,6 +349,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
+@@ -344,6 +344,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
  | `getCameraState` |  | object |
  | `getCloudEnrollmentState` |  | object |
  | `getCloudState` |  | object |
@@ -141,7 +142,7 @@ index 48c21287..55916680 100644
  | `getDefaultLogLevel` |  | string |
  | `getDevChannelState` |  | boolean |
  | `getDevModeState` |  | object |
-@@ -403,6 +404,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
+@@ -398,6 +399,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
  | `setAutoUpdateState` | `enabled`: boolean | boolean |
  | `setBacklightSettings` | `params`: object |  |
  | `setCloudUrl` | `apiUrl`: string, `appUrl`: string |  |
@@ -2648,8 +2649,18 @@ index 254d939e..52a80c77 100644
  #define JETKVM_VIDEO_JPEG_MAX_BYTES (1920 * 1080)
  
  void jetkvm_video_set_jpeg_stream(bool enabled, uint32_t fps, uint32_t quality);
+diff --git a/internal/native/cgo/lvgl_defconfig b/internal/native/cgo/lvgl_defconfig
+index 753309b9..99d3a94a 100644
+--- a/internal/native/cgo/lvgl_defconfig
++++ b/internal/native/cgo/lvgl_defconfig
+@@ -1,4 +1,5 @@
+ CONFIG_LV_OS_PTHREAD=y
++CONFIG_LV_MEM_SIZE_KILOBYTES=128
+ CONFIG_LV_USE_OBJ_ID=y
+ CONFIG_LV_USE_OBJ_NAME=y
+ CONFIG_LV_USE_OBJ_ID_BUILTIN=y
 diff --git a/internal/native/cgo/screen.c b/internal/native/cgo/screen.c
-index 3b3f6769..caa813d8 100644
+index 3b3f6769..d2fbfa46 100644
 --- a/internal/native/cgo/screen.c
 +++ b/internal/native/cgo/screen.c
 @@ -10,6 +10,7 @@
@@ -2682,11 +2693,36 @@ index 3b3f6769..caa813d8 100644
  static void evdev_discovery_cb(lv_indev_t *indev, lv_evdev_type_t type, void *user_data) {
      LV_UNUSED(user_data);
  
-@@ -100,12 +116,37 @@ void lvgl_init(u_int16_t rotation) {
+@@ -76,6 +92,23 @@ static void evdev_discovery_cb(lv_indev_t *indev, lv_evdev_type_t type, void *us
+     log_info("[C-UI-INIT] touchscreen configured successfully");
+ }
+ 
++// Every screen is built at the start and stays, in a pool of a fixed size
++// (CONFIG_LV_MEM_SIZE_KILOBYTES in lvgl_defconfig). Drawing takes more from it
++// for a moment. When the pool is empty LVGL halts in a silent loop, so say
++// here how much is left.
++#define LVGL_POOL_LOW_BYTES (16 * 1024)
++
++static void log_lvgl_pool(void) {
++    lv_mem_monitor_t mon;
++    lv_mem_monitor(&mon);
++    log_info("lvgl memory after the screens: %u of %u bytes free",
++             (unsigned)mon.free_size, (unsigned)mon.total_size);
++    if (mon.free_size < LVGL_POOL_LOW_BYTES) {
++        log_warn("lvgl memory is low: %u bytes free, raise CONFIG_LV_MEM_SIZE_KILOBYTES",
++                 (unsigned)mon.free_size);
++    }
++}
++
+ void lvgl_init(u_int16_t rotation) {
+     log_trace("initalizing lvgl");
+ 
+@@ -100,12 +133,38 @@ void lvgl_init(u_int16_t rotation) {
      log_trace("initalizing ui");
  
      ui_init();
 +    apply_console_page_padding();
++    log_lvgl_pool();
  
      ui_set_rpc_handler((jetkvm_rpc_handler_t *)jetkvm_call_rpc_handler);
  
@@ -2720,7 +2756,7 @@ index 3b3f6769..caa813d8 100644
  uint32_t lvgl_tick(void) {
      uint32_t wait_ms = lv_timer_handler();
      ui_tick();
-@@ -131,6 +172,7 @@ void lvgl_set_rotation(lv_display_t *disp_ref, u_int16_t rotation) {
+@@ -131,6 +190,7 @@ void lvgl_set_rotation(lv_display_t *disp_ref, u_int16_t rotation) {
  
      current_rotation = rotation;
      apply_touch_calibration();
@@ -6173,10 +6209,10 @@ index f3bb221d..21f92fb8 100644
  	n.videoLock.Lock()
  	defer n.videoLock.Unlock()
 diff --git a/jsonrpc.go b/jsonrpc.go
-index 8d2b1882..ec2a28d3 100644
+index b992677a..d91371f0 100644
 --- a/jsonrpc.go
 +++ b/jsonrpc.go
-@@ -1779,6 +1779,8 @@ var rpcHandlers = map[string]RPCHandler{
+@@ -1755,6 +1755,8 @@ var rpcHandlers = map[string]RPCHandler{
  	"getBacklightSettings":       {Func: rpcGetBacklightSettings},
  	"setDisplaySchedule":         {Func: rpcSetDisplaySchedule, Params: []string{"params"}},
  	"getDisplaySchedule":         {Func: rpcGetDisplaySchedule},
@@ -6340,7 +6376,7 @@ index 4a068638..4e2d784d 100644
          ["getStreamQualityFactor", "setStreamQualityFactor", "factor"],
          ["getKeyboardLayout", "setKeyboardLayout", "layout"],
 diff --git a/ui/localization/messages/cy.json b/ui/localization/messages/cy.json
-index 9abeacaf..a12f2de3 100644
+index fdff34b6..e9e751f7 100644
 --- a/ui/localization/messages/cy.json
 +++ b/ui/localization/messages/cy.json
 @@ -707,6 +707,15 @@
@@ -6360,7 +6396,7 @@ index 9abeacaf..a12f2de3 100644
      "hardware_display_brightness_high": "Uchel",
      "hardware_display_brightness_low": "Isel",
 diff --git a/ui/localization/messages/da.json b/ui/localization/messages/da.json
-index 10340ed2..a284a160 100644
+index 6ec59d23..02f70070 100644
 --- a/ui/localization/messages/da.json
 +++ b/ui/localization/messages/da.json
 @@ -707,6 +707,15 @@
@@ -6380,7 +6416,7 @@ index 10340ed2..a284a160 100644
      "hardware_display_brightness_high": "Høj",
      "hardware_display_brightness_low": "Lav",
 diff --git a/ui/localization/messages/de.json b/ui/localization/messages/de.json
-index 09862130..5d878eed 100644
+index 155babb1..b01500c3 100644
 --- a/ui/localization/messages/de.json
 +++ b/ui/localization/messages/de.json
 @@ -707,6 +707,15 @@
@@ -6400,7 +6436,7 @@ index 09862130..5d878eed 100644
      "hardware_display_brightness_high": "Hoch",
      "hardware_display_brightness_low": "Niedrig",
 diff --git a/ui/localization/messages/en.json b/ui/localization/messages/en.json
-index 1dda74c6..21121eae 100644
+index 01a8227a..edb6bb41 100644
 --- a/ui/localization/messages/en.json
 +++ b/ui/localization/messages/en.json
 @@ -707,6 +707,15 @@
@@ -6420,7 +6456,7 @@ index 1dda74c6..21121eae 100644
      "hardware_display_brightness_high": "High",
      "hardware_display_brightness_low": "Low",
 diff --git a/ui/localization/messages/es.json b/ui/localization/messages/es.json
-index ae31957a..e44aef15 100644
+index 43c72611..441efd3c 100644
 --- a/ui/localization/messages/es.json
 +++ b/ui/localization/messages/es.json
 @@ -707,6 +707,15 @@
@@ -6440,7 +6476,7 @@ index ae31957a..e44aef15 100644
      "hardware_display_brightness_high": "Alto",
      "hardware_display_brightness_low": "Bajo",
 diff --git a/ui/localization/messages/fr.json b/ui/localization/messages/fr.json
-index 6132bb07..5df78a3f 100644
+index 0fbe389b..910bdaad 100644
 --- a/ui/localization/messages/fr.json
 +++ b/ui/localization/messages/fr.json
 @@ -707,6 +707,15 @@
@@ -6460,7 +6496,7 @@ index 6132bb07..5df78a3f 100644
      "hardware_display_brightness_high": "Haut",
      "hardware_display_brightness_low": "Faible",
 diff --git a/ui/localization/messages/it.json b/ui/localization/messages/it.json
-index 1e73c277..8b445d26 100644
+index a8df981c..2c4469fd 100644
 --- a/ui/localization/messages/it.json
 +++ b/ui/localization/messages/it.json
 @@ -707,6 +707,15 @@
@@ -6480,7 +6516,7 @@ index 1e73c277..8b445d26 100644
      "hardware_display_brightness_high": "Alta",
      "hardware_display_brightness_low": "Bassa",
 diff --git a/ui/localization/messages/ja.json b/ui/localization/messages/ja.json
-index e631217d..792caf31 100644
+index 3dfa83a6..308fdadd 100644
 --- a/ui/localization/messages/ja.json
 +++ b/ui/localization/messages/ja.json
 @@ -707,6 +707,15 @@
@@ -6500,7 +6536,7 @@ index e631217d..792caf31 100644
      "hardware_display_brightness_high": "高",
      "hardware_display_brightness_low": "低",
 diff --git a/ui/localization/messages/ko.json b/ui/localization/messages/ko.json
-index 08404c1f..57f675e6 100644
+index c43f6789..70d1ca7a 100644
 --- a/ui/localization/messages/ko.json
 +++ b/ui/localization/messages/ko.json
 @@ -707,6 +707,15 @@
@@ -6520,7 +6556,7 @@ index 08404c1f..57f675e6 100644
      "hardware_display_brightness_high": "높음",
      "hardware_display_brightness_low": "낮음",
 diff --git a/ui/localization/messages/nb.json b/ui/localization/messages/nb.json
-index 3e891af7..c67dce31 100644
+index 95c23197..293cd0eb 100644
 --- a/ui/localization/messages/nb.json
 +++ b/ui/localization/messages/nb.json
 @@ -707,6 +707,15 @@
@@ -6540,7 +6576,7 @@ index 3e891af7..c67dce31 100644
      "hardware_display_brightness_high": "Høy",
      "hardware_display_brightness_low": "Lav",
 diff --git a/ui/localization/messages/pt.json b/ui/localization/messages/pt.json
-index 578329b3..81d2fd86 100644
+index 98e79f23..4632293e 100644
 --- a/ui/localization/messages/pt.json
 +++ b/ui/localization/messages/pt.json
 @@ -707,6 +707,15 @@
@@ -6560,7 +6596,7 @@ index 578329b3..81d2fd86 100644
      "hardware_display_brightness_high": "Alto",
      "hardware_display_brightness_low": "Baixo",
 diff --git a/ui/localization/messages/ru.json b/ui/localization/messages/ru.json
-index 2d364612..cd996368 100644
+index 890c91c1..aaa39022 100644
 --- a/ui/localization/messages/ru.json
 +++ b/ui/localization/messages/ru.json
 @@ -707,6 +707,15 @@
@@ -6580,7 +6616,7 @@ index 2d364612..cd996368 100644
      "hardware_display_brightness_high": "Высокая",
      "hardware_display_brightness_low": "Низкая",
 diff --git a/ui/localization/messages/sk.json b/ui/localization/messages/sk.json
-index f220acd3..58564a68 100644
+index 96fdd615..83b4d78c 100644
 --- a/ui/localization/messages/sk.json
 +++ b/ui/localization/messages/sk.json
 @@ -707,6 +707,15 @@
@@ -6600,7 +6636,7 @@ index f220acd3..58564a68 100644
      "hardware_display_brightness_high": "Vysoký",
      "hardware_display_brightness_low": "Nízky",
 diff --git a/ui/localization/messages/sv.json b/ui/localization/messages/sv.json
-index 6d277208..b9f961ae 100644
+index d8480b7d..650bcce7 100644
 --- a/ui/localization/messages/sv.json
 +++ b/ui/localization/messages/sv.json
 @@ -707,6 +707,15 @@
@@ -6620,7 +6656,7 @@ index 6d277208..b9f961ae 100644
      "hardware_display_brightness_high": "Hög",
      "hardware_display_brightness_low": "Låg",
 diff --git a/ui/localization/messages/tr.json b/ui/localization/messages/tr.json
-index 10544b60..125724fa 100644
+index 9045a200..c5ada828 100644
 --- a/ui/localization/messages/tr.json
 +++ b/ui/localization/messages/tr.json
 @@ -707,6 +707,15 @@
@@ -6640,7 +6676,7 @@ index 10544b60..125724fa 100644
      "hardware_display_brightness_high": "Yüksek",
      "hardware_display_brightness_low": "Düşük",
 diff --git a/ui/localization/messages/uk.json b/ui/localization/messages/uk.json
-index 676bbb46..0e4569d6 100644
+index fd361c61..5fa00525 100644
 --- a/ui/localization/messages/uk.json
 +++ b/ui/localization/messages/uk.json
 @@ -707,6 +707,15 @@
@@ -6660,7 +6696,7 @@ index 676bbb46..0e4569d6 100644
      "hardware_display_brightness_high": "Висока",
      "hardware_display_brightness_low": "Низька",
 diff --git a/ui/localization/messages/zh-tw.json b/ui/localization/messages/zh-tw.json
-index e90eb6b6..57a29946 100644
+index ff430cb0..6248ce40 100644
 --- a/ui/localization/messages/zh-tw.json
 +++ b/ui/localization/messages/zh-tw.json
 @@ -707,6 +707,15 @@
@@ -6680,7 +6716,7 @@ index e90eb6b6..57a29946 100644
      "hardware_display_brightness_high": "高",
      "hardware_display_brightness_low": "低",
 diff --git a/ui/localization/messages/zh.json b/ui/localization/messages/zh.json
-index 747542c3..bc8111fd 100644
+index 899553fc..b6cbd737 100644
 --- a/ui/localization/messages/zh.json
 +++ b/ui/localization/messages/zh.json
 @@ -707,6 +707,15 @@
@@ -6700,7 +6736,7 @@ index 747542c3..bc8111fd 100644
      "hardware_display_brightness_high": "高",
      "hardware_display_brightness_low": "低",
 diff --git a/ui/src/lab/device/state.ts b/ui/src/lab/device/state.ts
-index 8a7c18d1..d754ec1d 100644
+index bcdc3bdb..6f72f053 100644
 --- a/ui/src/lab/device/state.ts
 +++ b/ui/src/lab/device/state.ts
 @@ -118,6 +118,9 @@ export function createDeviceState() {
