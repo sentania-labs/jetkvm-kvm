@@ -49,6 +49,9 @@ const (
 	consoleViewStill
 	consoleViewNoSignal
 	consoleViewUnavailable
+	// consoleViewWaking: the wake action was done and the page has no still
+	// to show until the first one after it.
+	consoleViewWaking
 )
 
 type consoleTimer interface {
@@ -88,7 +91,19 @@ type consolePageState struct {
 	// after the other; a later request replaces one that waits.
 	wanted   uint64
 	wantedAt time.Time
-	working  bool
+	// wantedForced: the request is one of the two stills after a wake
+	// action. It may start the video inside consoleWakeInterval.
+	wantedForced bool
+	working      bool
+
+	// wakeAction is what the page does to wake the computer's screen when
+	// a person opens or touches it. lastWakeAction is when it last did.
+	wakeAction     consoleWakeAction
+	lastWakeAction time.Time
+	wakeTimers     []consoleTimer
+	wakeGeneration uint64
+	// touchTimer runs from a touch to its wake action.
+	touchTimer consoleTimer
 
 	rotateTimer      consoleTimer
 	rotateGeneration uint64
@@ -107,6 +122,11 @@ type consolePageState struct {
 	now        func() time.Time
 	afterFunc  func(time.Duration, func()) consoleTimer
 	run        func(func())
+	// wake does the wake action. wakeBusy and wakeUnready give the reason
+	// not to do it, empty when there is none.
+	wake        func(consoleWakeAction) error
+	wakeBusy    func() string
+	wakeUnready func(consoleWakeAction) string
 }
 
 func newConsolePage() *consolePageState {
@@ -117,7 +137,11 @@ func newConsolePage() *consolePageState {
 		afterFunc: func(d time.Duration, f func()) consoleTimer {
 			return time.AfterFunc(d, f)
 		},
-		run: func(f func()) { go f() },
+		run:         func(f func()) { go f() },
+		wakeAction:  consoleWakeDefault,
+		wake:        performConsoleWake,
+		wakeBusy:    consoleWakeBusy,
+		wakeUnready: consoleWakeUnready,
 	}
 }
 
@@ -225,7 +249,13 @@ func (c *consolePageState) open() {
 	if c.mode == ConsolePageOff || nativeInstance.UIGetCurrentScreen() != consoleHomeScreen {
 		return
 	}
-	c.showLocked(c.now())
+	// A person opened the page: the screen of the computer is woken first,
+	// and the stills are taken after that.
+	now := c.now()
+	wake := c.mayWakeLocked(now)
+	if c.showLocked(now, wake) && wake {
+		c.startWakeLocked(now)
+	}
 	c.armRotationLocked()
 }
 
@@ -237,6 +267,7 @@ func (c *consolePageState) touched() {
 	// A person is at the display. The interval runs from their last touch,
 	// whatever page that touch leaves up.
 	c.startRotationLocked(true)
+	c.touchWakeLocked()
 }
 
 func (c *consolePageState) backlightChanged() {
@@ -259,7 +290,7 @@ func (c *consolePageState) backlightChanged() {
 	c.armRotationLocked()
 	if nativeInstance.UIGetCurrentScreen() == consoleScreen {
 		c.beginShowingLocked(now)
-		c.requestStillLocked(now)
+		c.requestStillLocked(now, false)
 	}
 }
 
@@ -297,7 +328,7 @@ func (c *consolePageState) ownerSettled(showing uint64) {
 	}
 	now := c.now()
 	c.beginShowingLocked(now)
-	c.requestStillLocked(now)
+	c.requestStillLocked(now, false)
 }
 
 // nativeRestarted: the still was in the native process and is gone with it.
@@ -371,7 +402,7 @@ func (c *consolePageState) rotate(generation uint64) {
 	case consoleHomeScreen:
 		if c.homeSeen {
 			consoleLogger.Debug().Msg("rotation: to the console page")
-			c.showLocked(now)
+			c.showLocked(now, false)
 		} else {
 			consoleLogger.Debug().Msg("rotation waits: the home page was not up for an interval")
 		}
@@ -398,18 +429,117 @@ func (c *consolePageState) ageTick(generation uint64) {
 	c.armAgeLocked()
 }
 
-// showLocked brings the page up from the home page. The page has its texts
-// before the switch; it asks for a still only when the switch has happened.
-func (c *consolePageState) showLocked(now time.Time) {
+// showLocked brings the page up from the home page and says if it is up.
+// The page has its texts before the switch; it asks for a still only when
+// the switch has happened, and not with stillLater: the caller asks then.
+func (c *consolePageState) showLocked(now time.Time, stillLater bool) bool {
 	c.beginShowingLocked(now)
 	nativeInstance.SwitchToScreenIf(consoleScreen, []string{consoleHomeScreen})
 	if screen := nativeInstance.UIGetCurrentScreen(); screen != consoleScreen {
 		// Another screen came up meanwhile and the switch did not happen.
 		consoleLogger.Debug().Str("screen", screen).Msg("the console page did not come up")
 		c.endShowingLocked()
+		return false
+	}
+	if !stillLater {
+		c.requestStillLocked(now, false)
+	}
+	return true
+}
+
+// mayWakeLocked: the wake action may be done now.
+func (c *consolePageState) mayWakeLocked(now time.Time) bool {
+	if c.wakeAction == consoleWakeNone || c.mode == ConsolePageOff || !consoleDisplayLit.Load() {
+		return false
+	}
+	reason := ""
+	switch {
+	case !c.lastWakeAction.IsZero() && now.Sub(c.lastWakeAction) < consoleWakeActionInterval:
+		reason = "one was done a moment ago"
+	case c.wakeBusy() != "":
+		reason = c.wakeBusy()
+	default:
+		reason = c.wakeUnready(c.wakeAction)
+	}
+	if reason != "" {
+		consoleLogger.Debug().Str("reason", reason).Msg("no wake action")
+		return false
+	}
+	return true
+}
+
+// startWakeLocked does the wake action for the showing that is up, and asks
+// for a still when the screen had time to wake, and for one more after
+// that. Until the first the page keeps its last still, or says that it
+// waits: a still of now would show the blank screen, or no signal.
+func (c *consolePageState) startWakeLocked(now time.Time) {
+	action := c.wakeAction
+	c.lastWakeAction = now
+	consoleLogger.Debug().Uint64("showing", c.showing).Int("action", int(action)).Msg("wake action")
+	c.run(func() {
+		if err := c.wake(action); err != nil {
+			consoleLogger.Warn().Err(err).Int("action", int(action)).Msg("the wake action failed")
+		}
+	})
+
+	if c.view == consoleViewEmpty || c.view == consoleViewNoSignal {
+		c.view = consoleViewWaking
+	}
+	c.wanted = 0
+	c.agePending = false
+	c.renderLocked(now)
+	c.armAgeLocked()
+
+	c.stopWakeLocked()
+	generation, showing := c.wakeGeneration, c.showing
+	for _, wait := range []time.Duration{consoleWakeSettle, consoleWakeSettle + consoleWakeRefresh} {
+		c.wakeTimers = append(c.wakeTimers, c.afterFunc(wait, func() { c.wakeStill(generation, showing) }))
+	}
+}
+
+func (c *consolePageState) stopWakeLocked() {
+	c.wakeGeneration++
+	for _, timer := range c.wakeTimers {
+		timer.Stop()
+	}
+	c.wakeTimers = nil
+}
+
+// wakeStill asks for one of the stills after a wake action, for the showing
+// that the action was done for.
+func (c *consolePageState) wakeStill(generation, showing uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if generation != c.wakeGeneration || showing != c.showing || !c.shownLocked(c.epoch) {
 		return
 	}
-	c.requestStillLocked(now)
+	c.requestStillLocked(c.now(), true)
+}
+
+// touchWakeLocked: the display was touched. When the console page is still
+// up a moment later, the touch was on it and not a swipe away from it, and
+// the screen of the computer is woken. The display is not asked which
+// screen is up here: this runs for each event of the touch panel.
+func (c *consolePageState) touchWakeLocked() {
+	if c.wakeAction == consoleWakeNone || c.mode == ConsolePageOff || c.touchTimer != nil || !consoleDisplayLit.Load() {
+		return
+	}
+	if !c.lastWakeAction.IsZero() && c.now().Sub(c.lastWakeAction) < consoleWakeActionInterval {
+		return
+	}
+	c.touchTimer = c.afterFunc(consoleTouchSettle, c.touchSettled)
+}
+
+func (c *consolePageState) touchSettled() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.touchTimer = nil
+	if !c.shownLocked(c.epoch) {
+		return
+	}
+	if now := c.now(); c.mayWakeLocked(now) {
+		c.startWakeLocked(now)
+	}
 }
 
 // beginShowingLocked: the page comes up at now, or the backlight has lit it
@@ -421,7 +551,7 @@ func (c *consolePageState) beginShowingLocked(now time.Time) {
 	c.stillForShowing = false
 	if osServicesOwnsVideo() {
 		c.view = consoleViewUnavailable
-	} else if c.view == consoleViewUnavailable {
+	} else if c.view == consoleViewUnavailable || c.view == consoleViewWaking {
 		c.restoreStillLocked()
 	}
 	c.agePending = consoleDisplayLit.Load() && c.view != consoleViewUnavailable
@@ -437,17 +567,23 @@ func (c *consolePageState) endShowingLocked() {
 	c.wanted = 0
 	c.agePending = false
 	c.stopAgeLocked()
+	c.stopWakeLocked()
+	if c.view == consoleViewWaking {
+		c.restoreStillLocked()
+	}
 }
 
-// requestStillLocked asks for a still for the showing that is up.
-func (c *consolePageState) requestStillLocked(now time.Time) {
+// requestStillLocked asks for a still for the showing that is up. forced:
+// it is a still after a wake action.
+func (c *consolePageState) requestStillLocked(now time.Time, forced bool) {
 	if !consoleDisplayLit.Load() || osServicesOwnsVideo() {
 		return
 	}
 	c.armAgeLocked()
 	c.wanted = c.showing
 	c.wantedAt = now
-	consoleLogger.Debug().Uint64("showing", c.showing).Msg("still wanted")
+	c.wantedForced = forced
+	consoleLogger.Debug().Uint64("showing", c.showing).Bool("after_wake_action", forced).Msg("still wanted")
 	if c.working {
 		return
 	}
@@ -474,6 +610,10 @@ type consoleRequest struct {
 	showing uint64
 	epoch   uint64
 	shownAt time.Time
+	// forced: a still after a wake action. A person asked for it, so it
+	// starts the video also inside consoleWakeInterval. The wake action is
+	// done at most once in consoleWakeActionInterval, which bounds these.
+	forced bool
 }
 
 type consoleCapture struct {
@@ -487,8 +627,9 @@ type consoleCapture struct {
 func (c *consolePageState) work() {
 	for {
 		c.mu.Lock()
-		request := consoleRequest{showing: c.wanted, epoch: c.epoch, shownAt: c.wantedAt}
+		request := consoleRequest{showing: c.wanted, epoch: c.epoch, shownAt: c.wantedAt, forced: c.wantedForced}
 		c.wanted = 0
+		c.wantedForced = false
 		if request.showing == 0 {
 			c.working = false
 			c.mu.Unlock()
@@ -542,6 +683,11 @@ func (c *consolePageState) publishLocked(request consoleRequest, result consoleC
 		// it was not made for the showing that is up.
 		c.stillForShowing = current
 	case result.keep:
+		if c.view == consoleViewWaking {
+			// Nothing came of the wait, and nothing is known about the
+			// signal: the page shows what it has.
+			c.restoreStillLocked()
+		}
 	default:
 		// The video was started and no picture came. That is news for the
 		// showing that is up, also when an earlier one asked.
@@ -585,7 +731,7 @@ func (c *consolePageState) takeStill(request consoleRequest) consoleCapture {
 		log.Debug().Msg("no video start: the showing ended")
 		return consoleCapture{keep: true}
 	}
-	if !c.lastWake.IsZero() && request.shownAt.Sub(c.lastWake) < consoleWakeInterval {
+	if !request.forced && !c.lastWake.IsZero() && request.shownAt.Sub(c.lastWake) < consoleWakeInterval {
 		since := request.shownAt.Sub(c.lastWake)
 		c.mu.Unlock()
 		log.Debug().Dur("since_last_start", since).Dur("limit", consoleWakeInterval).
@@ -654,6 +800,8 @@ func (c *consolePageState) renderLocked(now time.Time) {
 		message("No signal")
 	case consoleViewUnavailable:
 		message("Not available")
+	case consoleViewWaking:
+		message("Waking...")
 	case consoleViewStill:
 		_, _ = n.UIObjHide("console_message")
 		_, _ = n.UIObjShow("console_image")
