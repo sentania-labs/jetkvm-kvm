@@ -30,6 +30,10 @@ const (
 // cloudEnrollmentUserCode is the shape of a user code: 8 characters without vowels or look-alikes, with a dash.
 var cloudEnrollmentUserCode = regexp.MustCompile(`^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$`)
 
+// cloudEnrollmentWithdrawTimeout is the longest the device waits for the cloud to take a
+// withdrawal. Tests make it shorter.
+var cloudEnrollmentWithdrawTimeout = 5 * time.Second
+
 // cloudEnrollmentIntervalUnit is the unit of the poll interval the cloud sends. Tests make it shorter.
 var cloudEnrollmentIntervalUnit = time.Second
 
@@ -78,12 +82,15 @@ type cloudEnrollmentManager struct {
 	// started is what the running enrollment answered at start.
 	started CloudEnrollmentStart
 	wg      sync.WaitGroup
+	// withdrawals counts the requests that tell the cloud about a cancelled enrollment.
+	withdrawals sync.WaitGroup
 }
 
 var cloudEnrollment cloudEnrollmentManager
 
-// cloudEnrollmentPost sends one JSON request to the cloud and decodes a 200 answer into out.
-// It returns the status code. The body of an error answer is not read.
+// cloudEnrollmentPost sends one JSON request to the cloud and decodes a 2xx answer into out.
+// It returns the status code. The body of an error answer is not read, and with a nil out no
+// body is read at all.
 func cloudEnrollmentPost(ctx context.Context, cloudURL string, path string, body any, out any) (int, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
@@ -109,7 +116,7 @@ func cloudEnrollmentPost(ctx context.Context, cloudURL string, path string, body
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+	if out == nil || resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return resp.StatusCode, nil
 	}
 	// The text of a bad answer is not reported: it could hold anything.
@@ -268,16 +275,54 @@ func (m *cloudEnrollmentManager) getState() CloudEnrollmentState {
 	return m.snapshot()
 }
 
-// cancel stops the poll and goes back to idle. It does not wait for the poll to end.
+// cancel stops the poll and goes back to idle. It does not wait for the poll to end. When the
+// enrollment was waiting for approval it also tells the cloud, without waiting for that either.
 func (m *cloudEnrollmentManager) cancel() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.current != nil {
-		m.current.cancel()
+	if session := m.current; session != nil {
+		session.cancel()
 		m.current = nil
+		// Only an enrollment that has a code and has not ended is known to the cloud as pending.
+		if m.state.Status == CloudEnrollmentPending && time.Now().Before(session.expiresAt) {
+			m.withdrawals.Add(1)
+			go func() {
+				defer m.withdrawals.Done()
+				withdrawCloudEnrollment(session.cloudURL, session.secret, session.expiresAt)
+			}()
+		}
 	}
 	m.setState(CloudEnrollmentState{Status: CloudEnrollmentIdle})
+}
+
+// withdrawCloudEnrollment tells the cloud that the device has given up a pending enrollment, so
+// nobody can approve a device that no longer polls. It asks once, at the cloud the enrollment
+// was made with. The enrollment is gone on the device whatever the cloud answers, so a failure
+// is only logged, without the cloud's text. An enrollment that has expired by now is gone at
+// the cloud too, so nothing is sent for it.
+func withdrawCloudEnrollment(cloudURL string, secret string, expiresAt time.Time) {
+	if !time.Now().Before(expiresAt) {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), cloudEnrollmentWithdrawTimeout)
+	defer cancel()
+
+	status, err := cloudEnrollmentPost(ctx, cloudURL, "/devices/enrollments/cancel", map[string]string{
+		"deviceId": GetDeviceID(),
+		"secret":   secret,
+	}, nil)
+	switch {
+	case err != nil:
+		// The error is not logged: after a redirect it holds the address the cloud sent.
+		cloudLogger.Info().Bool("timedOut", ctx.Err() != nil).Msg("cloud enrollment was not withdrawn: the cloud could not be reached")
+	case status == http.StatusNoContent:
+		cloudLogger.Info().Msg("cloud enrollment withdrawn")
+	default:
+		// 409: already approved. 404: expired, unknown, or a cloud without this request.
+		cloudLogger.Info().Int("status", status).Msg("cloud enrollment was not withdrawn")
+	}
 }
 
 // finish records how the enrollment ended, unless it was cancelled or replaced.
