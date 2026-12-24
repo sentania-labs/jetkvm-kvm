@@ -29,7 +29,7 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are seven. `0002` needs `0001`, `0003` needs PR 1944 from
+Today there are eight. `0002` needs `0001`, `0003` needs PR 1944 from
 `overlay-prs.txt`, `0004` needs `0003`, `0005` needs `0003` and `0004`,
 `0006` needs `0002`, `0003` and `0004`, and `0007` needs `0006`; apart from
 that each is droppable on its own.
@@ -126,6 +126,45 @@ selected" approves the chosen rows one after another and names the ones that
 failed. The list refreshes every 4 seconds. A row without an image says "No
 video signal", also when the sender chose not to send one. It is in the cloud
 UI tarball only and needs `0006`.
+
+`0008` reconnects a USB gadget that the target computer left stuck before
+"configured". Upstream gives a gadget stuck in `default` one controller rebind
+after 15 seconds, and one in `powered`, `attached` or `addressed` nothing.
+With the patch, after 60 seconds without a break in those four states the app
+cycles the USB pull-up (a soft reconnect). If the computer still does not
+configure the gadget it rebinds the USB controller 1 minute later and once
+more 5 minutes after that, and 30 minutes after the third attempt it gives up.
+It acts only with USB emulation on and while the cable detection reports a
+data host; without an answer from the detection it does nothing. It also does
+nothing while a virtual medium is mounted or its image cannot be read, and
+for 60 seconds after a deliberate USB change. So a gadget stuck in `default`
+now waits 2 minutes for its rebind, not 15 seconds. The limits:
+
+- Three attempts for one stuck period. They come back only after a session
+  that stayed `configured` for 60 seconds, or after the cable detection
+  reported no host for 60 seconds, so a port that flaps gets three in all.
+- Six controller rebinds per rolling hour for all automatic recovery together
+  (this one, the existing `not attached` watchdog, the keyboard write recovery
+  and the broken HID device rebind), because every rebind costs kernel memory
+  until the device restarts (upstream issue 1910). One step that has to rebind
+  twice with one place left can make it seven. Past the limit the watchdog
+  only soft-reconnects. Deliberate changes (USB settings, virtual media mode,
+  the emulation switch) are neither counted nor refused.
+- One recovery at a time: every recovery path takes the same gate, and each
+  step checks USB emulation, the USB state and the medium again under the
+  locks that cover it.
+
+In the log (`usb` scope): `USB enumeration stalled; soft-reconnected gadget`
+and `USB enumeration stalled; rebound USB device controller` at info, each
+with `attempt`; `USB stuck in <state>; automatic reconnect gave up after 3
+attempts` once at warn; `USB controller rebind budget used up; recovery only
+soft-reconnects until it frees` at warn, once each time the limit is reached.
+A step that was refused at the last moment (a medium was mounted, the
+computer got through) logs `USB enumeration recovery not needed or not
+possible now` at debug and costs no attempt. This patch is untested on
+hardware: it is covered by Go tests that run the real poller against a fake
+gadget and a fake clock, and the remote-agent test for it
+(`ra-usb-enumeration-recovery.spec.ts`) was retimed but not run.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the
