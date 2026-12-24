@@ -29,9 +29,10 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are five. `0002` needs `0001`, `0003` needs PR 1944 from
-`overlay-prs.txt`, `0004` needs `0003`, and `0005` needs `0003` and `0004`;
-apart from that each is droppable on its own.
+Today there are six. `0002` needs `0001`, `0003` needs PR 1944 from
+`overlay-prs.txt`, `0004` needs `0003`, `0005` needs `0003` and `0004`, and
+`0006` needs `0002`, `0003` and `0004`; apart from that each is droppable on
+its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -102,6 +103,19 @@ never written to a log. The page is part of the native display code
 (`internal/native/eez`), so it needs the native library rebuilt, which the
 release build does. It is covered by Go tests only: the page has not been
 seen on a device yet. It needs `0003` and `0004`.
+
+`0006` is the web UI for the enrollment. The device's cloud settings page gets
+"Request enrollment" under the sign-in adoption: it shows the code with a
+countdown and Cancel, reads a waiting code back from the device after a
+reload, and reports an approved, rejected, expired or failed request. The
+"Send a still image of the connected screen" box (on by default) is passed to
+`startCloudEnrollment` as `sendScreen`. The cloud devices page gets "Add
+device by code": look the device up by its code, see the image when one was
+sent, and add it with an optional name. That page uses the cloud session, so
+it works with whichever OIDC provider the cloud is set up for, and it needs a
+cloud with the enrollment routes; without them a lookup says so. The device
+part ships in `jetkvm_app`, the cloud part in the cloud UI tarball. It needs
+`0003` and `0004` for the RPCs and `0002` because both change the same page.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the
