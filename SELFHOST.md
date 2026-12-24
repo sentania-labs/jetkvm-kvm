@@ -29,7 +29,8 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are two, each droppable on its own (`0002` needs `0001`).
+Today there are three. `0002` needs `0001`, and `0003` needs PR 1944 from
+`overlay-prs.txt`; apart from that each is droppable on its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -62,6 +63,22 @@ change the trust store. The directory is assumed to be root-controlled; nothing 
 with a writer over SSH beyond the atomic rename. `0002` reshapes the loader in `extra_ca.go` so the page
 and the loader share one parser; that refactor lives inside `0002`, so dropping
 `0002` leaves `0001` as it was.
+
+`0003` lets the device start its own cloud enrollment, without a browser
+session on the device. `startCloudEnrollment` posts the SHA-256 of a random
+in-memory secret to the configured cloud (`POST /devices/enrollments`) and
+returns a user code. A signed-in user claims that code in the cloud, and a
+background poll (`POST /devices/enrollments/poll`, never faster than the
+interval the cloud sent) receives the credential once and stores it as
+adoption does: token, owner identity and the cloud's OIDC issuer
+(`oidcIssuer` in the approved answer, checked as adoption checks it; without
+it the device uses Google). `getCloudEnrollmentState` reports where the
+enrollment stands and `cancelCloudEnrollment` stops it. It also ends on
+rejection, expiry, a change of the cloud URL, deregistration, factory reset
+and an adoption through the browser. The three RPCs need the admin role. It
+needs a cloud that serves the two enrollment endpoints (against one that does
+not, the start fails and nothing changes) and PR 1944 in `overlay-prs.txt`,
+which brings the stored issuer. It adds no page to the device UI.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the
