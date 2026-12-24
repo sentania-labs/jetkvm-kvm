@@ -26,6 +26,25 @@ type consoleNative struct {
 	stills  int
 	starts  int
 	stops   int
+	// stillID is the number of the latest still; shown are the numbers
+	// that came into the picture of the page.
+	stillID uint32
+	shown   []uint32
+	// sleepSupported: the capture chip can sleep. sleeps counts how often
+	// it was told to.
+	sleepSupported bool
+	sleeps         int
+
+	// The hooks run without the lock of this type, where the real calls
+	// take time: a test changes the mode, the backlight, the screen or
+	// the owner of the video in them.
+	//
+	// duringStill runs while the page waits for the frame of its nth
+	// request, afterStill when the frame is there or the wait is over.
+	duringStill func(call int)
+	afterStill  func(call int)
+	// duringSwitch runs between the look at the screen and the switch.
+	duringSwitch func(to string)
 }
 
 func (n *consoleNative) UIGetCurrentScreen() string {
@@ -40,12 +59,28 @@ func (n *consoleNative) setScreen(screen string) {
 	n.screen = screen
 }
 
+// SwitchToScreenIf looks at the screen and switches in two steps, as the
+// native process does.
 func (n *consoleNative) SwitchToScreenIf(screen string, from []string) {
 	n.mu.Lock()
-	defer n.mu.Unlock()
-	if len(from) == 0 || slices.Contains(from, n.screen) {
-		n.screen = screen
+	current := n.screen
+	hook := n.duringSwitch
+	n.mu.Unlock()
+	if current == screen || (len(from) > 0 && !slices.Contains(from, current)) {
+		return
 	}
+	if hook != nil {
+		hook(screen)
+		// The native process looks again under its own lock: a screen
+		// that came up meanwhile stays.
+		n.mu.Lock()
+		current = n.screen
+		n.mu.Unlock()
+		if len(from) > 0 && !slices.Contains(from, current) {
+			return
+		}
+	}
+	n.setScreen(screen)
 }
 
 func (n *consoleNative) UpdateLabelIfChanged(name, text string) {
@@ -70,13 +105,54 @@ func (n *consoleNative) UIObjShow(name string) (bool, error) {
 
 func (n *consoleNative) VideoConsoleStill(timeout time.Duration) (*native.ConsoleStill, error) {
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	n.asks = append(n.asks, timeout)
-	if !n.running || !n.signal {
+	call := len(n.asks)
+	during, after := n.duringStill, n.afterStill
+	n.mu.Unlock()
+	if during != nil {
+		during(call)
+	}
+
+	n.mu.Lock()
+	var still *native.ConsoleStill
+	if n.running && n.signal {
+		n.stills++
+		n.stillID++
+		still = &native.ConsoleStill{ID: n.stillID, SourceWidth: 1920, SourceHeight: 1080}
+	}
+	n.mu.Unlock()
+	if after != nil {
+		after(call)
+	}
+	if still == nil {
 		return nil, native.ErrSnapshotNoFrame
 	}
-	n.stills++
-	return &native.ConsoleStill{SourceWidth: 1920, SourceHeight: 1080}, nil
+	return still, nil
+}
+
+func (n *consoleNative) UIConsoleStillShow(id uint32) (bool, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if id == 0 || id != n.stillID {
+		return false, nil
+	}
+	n.shown = append(n.shown, id)
+	return true, nil
+}
+
+func (n *consoleNative) VideoSleepModeSupported() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.sleepSupported
+}
+
+func (n *consoleNative) VideoSetSleepMode(enabled bool) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if enabled {
+		n.sleeps++
+	}
+	return nil
 }
 
 func (n *consoleNative) VideoStart() error {
@@ -169,6 +245,7 @@ func useConsolePage(t *testing.T, mode string) *consoleTest {
 		hostDisplayAdvertiseLock.Lock()
 		hostDisplayAdvertised = originalAdvertised
 		hostDisplayAdvertiseLock.Unlock()
+		stopVideoSleepModeTicker()
 		consoleDisplayLit.Store(originalLit)
 		consolePage, nativeInstance, config, osServices = originalPage, originalNative, originalConfig, originalServices
 	})
@@ -241,6 +318,33 @@ func (h *consoleTest) expectCounts(stills, starts, stops int) {
 	if gotStills != stills || gotStarts != starts || gotStops != stops {
 		h.t.Fatalf("%d stills, %d video starts, %d video stops; want %d, %d, %d", gotStills, gotStarts, gotStops, stills, starts, stops)
 	}
+}
+
+// expectShown: this many stills came into the picture of the page.
+func (h *consoleTest) expectShown(want int) {
+	h.t.Helper()
+	h.native.mu.Lock()
+	defer h.native.mu.Unlock()
+	if len(h.native.shown) != want {
+		h.t.Fatalf("%d stills came into the picture, want %d", len(h.native.shown), want)
+	}
+}
+
+func (h *consoleTest) asks() int {
+	h.native.mu.Lock()
+	defer h.native.mu.Unlock()
+	return len(h.native.asks)
+}
+
+// ownVideo is OS Services taking the video, or giving it back.
+func (h *consoleTest) ownVideo(owned bool) {
+	if osServices == nil {
+		osServices = &osServicesService{}
+		osServices.video.edid.Store("")
+	}
+	osServices.video.owned.Store(owned)
+	consolePageVideoOwnerChanged()
+	h.drain()
 }
 
 func (h *consoleTest) expectLabel(name, want string) {
@@ -746,5 +850,440 @@ func TestVideoForAStillStopsAtOnceUnlessAScreenshotHoldsIt(t *testing.T) {
 	h.expectCounts(0, 4, 1)
 	if !held() {
 		t.Fatal("the still ended a hold that a screenshot uses")
+	}
+}
+
+// --- Changes while a request for a still is on its way ----------------------
+
+func TestConsolePageTurnedOffBeforeTheCaptureAsksNothing(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.page.touched()
+	h.page.open()
+	h.expectScreen(consoleScreen)
+
+	// The request waits for its worker when the mode goes off.
+	h.page.setMode(ConsolePageOff)
+	h.drain()
+	h.expectScreen(consoleHomeScreen)
+	h.expectCounts(0, 0, 0)
+	if asks := h.asks(); asks != 0 {
+		t.Fatalf("the page asked the capture %d times with the mode off", asks)
+	}
+}
+
+func TestConsolePageLeftBeforeTheCaptureAsksNothing(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.native.running = true
+	h.page.touched()
+	h.page.open()
+	h.expectScreen(consoleScreen)
+
+	// A swipe leaves the page while the request waits for its worker.
+	h.swipeLeft()
+	h.drain()
+	h.expectCounts(0, 0, 0)
+	if asks := h.asks(); asks != 0 {
+		t.Fatalf("the page asked the capture %d times after it was left", asks)
+	}
+}
+
+func TestConsolePageStartsNoVideoForAShowingThatEndedDuringTheFirstWait(t *testing.T) {
+	for name, end := range map[string]func(h *consoleTest){
+		"the mode goes off":       func(h *consoleTest) { h.page.setMode(ConsolePageOff) },
+		"the backlight dims":      func(h *consoleTest) { h.backlight(32) },
+		"the backlight turns off": func(h *consoleTest) { h.backlight(0) },
+		"a swipe leaves the page": func(h *consoleTest) { h.swipeLeft() },
+		"the menu comes up":       func(h *consoleTest) { h.native.setScreen("menu_screen") },
+		"OS Services takes over":  func(h *consoleTest) { h.ownVideo(true) },
+		"the native process restarts": func(h *consoleTest) {
+			h.page.nativeRestarted()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := useConsolePage(t, ConsolePageSwipe)
+			h.native.duringStill = func(call int) {
+				if call == 1 {
+					end(h)
+				}
+			}
+			h.swipeRight()
+			if asks := h.asks(); asks != 1 {
+				t.Fatalf("the page asked the capture %d times, want once", asks)
+			}
+			// The video was stopped and stays stopped.
+			h.expectCounts(0, 0, 0)
+			h.expectShown(0)
+		})
+	}
+}
+
+func TestConsolePageShowsNoStillOfAShowingThatEnded(t *testing.T) {
+	for name, end := range map[string]func(h *consoleTest){
+		"the mode goes off":           func(h *consoleTest) { h.page.setMode(ConsolePageOff) },
+		"the backlight dims":          func(h *consoleTest) { h.backlight(32) },
+		"the menu comes up":           func(h *consoleTest) { h.native.setScreen("menu_screen") },
+		"OS Services takes over":      func(h *consoleTest) { h.ownVideo(true) },
+		"the native process restarts": func(h *consoleTest) { h.page.nativeRestarted() },
+	} {
+		t.Run(name+" while a viewer is connected", func(t *testing.T) {
+			h := useConsolePage(t, ConsolePageSwipe)
+			h.native.running = true
+			h.native.afterStill = func(call int) {
+				if call == 1 {
+					end(h)
+				}
+			}
+			h.swipeRight()
+			// The capture made the still; it does not come into the picture
+			// and the page does not say that it has one.
+			h.expectCounts(1, 0, 0)
+			h.expectShown(0)
+			h.expectLabel("console_resolution", "")
+			h.expectLabel("console_age", "")
+		})
+		t.Run(name+" while the video starts", func(t *testing.T) {
+			h := useConsolePage(t, ConsolePageSwipe)
+			h.native.afterStill = func(call int) {
+				if call == 2 {
+					end(h)
+				}
+			}
+			h.swipeRight()
+			// The video that was started for the still is released.
+			h.expectCounts(1, 1, 1)
+			h.expectShown(0)
+			h.expectLabel("console_resolution", "")
+		})
+	}
+}
+
+func TestConsolePageTakesAStillWhenTheBacklightLightsItAgain(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.native.running = true
+	h.native.duringStill = func(call int) {
+		if call == 1 {
+			h.backlight(32)
+		}
+	}
+	h.swipeRight()
+	h.expectShown(0)
+
+	h.backlight(64)
+	h.expectCounts(2, 0, 0)
+	h.expectShown(1)
+	h.expectPicture()
+	h.expectLabel("console_age", "")
+}
+
+func TestConsolePageAsksNothingWhenAnotherScreenComesUpFirst(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.native.running = true
+	// The menu comes up after the page saw the home page and before the
+	// display switches.
+	h.native.duringSwitch = func(to string) {
+		if to == consoleScreen {
+			h.native.setScreen("menu_screen")
+		}
+	}
+	h.swipeRight()
+	h.expectScreen("menu_screen")
+	h.expectCounts(0, 0, 0)
+	if asks := h.asks(); asks != 0 {
+		t.Fatalf("the page asked the capture %d times for a showing that did not happen", asks)
+	}
+	h.advance(time.Hour)
+	if asks := h.asks(); asks != 0 {
+		t.Fatalf("the page asked the capture %d times from the menu", asks)
+	}
+}
+
+func TestConsolePageAStillOfAnEarlierShowingIsNotFresh(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.native.running = true
+	pause := func(paused bool) {
+		videoPauseMu.Lock()
+		defer videoPauseMu.Unlock()
+		if paused {
+			videoPausedBy, videoPauseForHiddenTab = &Session{}, false
+		} else {
+			videoPausedBy = nil
+		}
+	}
+	t.Cleanup(func() { pause(false) })
+
+	// The page goes away and comes up again while its first request waits
+	// for the frame. Then the video stops, so the second showing gets no
+	// frame of its own.
+	h.native.afterStill = func(call int) {
+		if call != 1 {
+			return
+		}
+		h.swipeLeft()
+		h.page.open()
+		h.native.mu.Lock()
+		h.native.running = false
+		h.native.mu.Unlock()
+		pause(true)
+	}
+	h.swipeRight()
+	h.expectScreen(consoleScreen)
+
+	// The second showing asked for itself, and the still of the first
+	// showing is up as the last still, with its age.
+	if asks := h.asks(); asks != 2 {
+		t.Fatalf("the page asked the capture %d times, want once for each showing", asks)
+	}
+	h.expectCounts(1, 0, 0)
+	h.expectShown(1)
+	h.expectPicture()
+	h.expectLabel("console_age", "1 s ago")
+}
+
+func TestConsolePageEachShowingGetsItsOwnStill(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.native.running = true
+	h.native.afterStill = func(call int) {
+		if call == 1 {
+			h.swipeLeft()
+			h.page.open()
+		}
+	}
+	h.swipeRight()
+	h.expectCounts(2, 0, 0)
+	h.expectShown(2)
+	h.expectPicture()
+	h.expectLabel("console_age", "")
+}
+
+func TestConsolePageFollowsTheOwnerOfTheVideoWhileItIsUp(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.native.running = true
+	h.swipeRight()
+	h.expectPicture()
+	h.advance(10 * time.Second)
+
+	// OS Services takes the video while the picture is up.
+	h.ownVideo(true)
+	h.expectMessage("Not available", "OS Services is using the video")
+	h.advance(time.Minute)
+	h.expectMessage("Not available", "OS Services is using the video")
+	h.expectCounts(1, 0, 0)
+
+	// It gives the video back: the last still is up with its age, and a
+	// new one comes when the computer has had its time.
+	h.ownVideo(false)
+	h.expectPicture()
+	h.expectLabel("console_age", "1 min ago")
+	h.expectCounts(1, 0, 0)
+	h.advance(hardwareCaptureRestartDelay)
+	h.expectCounts(2, 0, 0)
+	h.expectShown(2)
+	h.expectPicture()
+	h.expectLabel("console_age", "")
+}
+
+func TestConsolePageThatCameUpWithoutTheVideoGetsItsStillLater(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.native.running = true
+	h.ownVideo(true)
+	h.swipeRight()
+	h.expectMessage("Not available", "OS Services is using the video")
+
+	h.ownVideo(false)
+	h.advance(hardwareCaptureRestartDelay)
+	h.expectCounts(1, 0, 0)
+	h.expectPicture()
+
+	// A takeover that ends before the time is over starts no capture.
+	h.ownVideo(true)
+	h.ownVideo(false)
+	h.ownVideo(true)
+	h.advance(time.Minute)
+	h.expectCounts(1, 0, 0)
+	h.expectMessage("Not available", "OS Services is using the video")
+}
+
+func TestConsolePageADeniedVideoStartUsesNoWakeInterval(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+	videoPauseMu.Lock()
+	videoPausedBy, videoPauseForHiddenTab = &Session{}, false
+	videoPauseMu.Unlock()
+	t.Cleanup(func() {
+		videoPauseMu.Lock()
+		videoPausedBy = nil
+		videoPauseMu.Unlock()
+	})
+
+	h.swipeRight()
+	h.expectCounts(0, 0, 0)
+	h.swipeLeft()
+
+	// The upload is over five seconds later. The page never started the
+	// video, so it may start it now.
+	videoPauseMu.Lock()
+	videoPausedBy = nil
+	videoPauseMu.Unlock()
+	h.advance(5 * time.Second)
+	h.swipeRight()
+	h.expectCounts(1, 1, 1)
+	h.expectPicture()
+	h.expectLabel("console_age", "")
+}
+
+func TestConsolePageSettingIsSavedAndAppliedInOneStep(t *testing.T) {
+	h := useConsolePage(t, ConsolePageOff)
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	originalSave := consolePageSave
+	t.Cleanup(func() { consolePageSave = originalSave })
+	// The change to rotate is held after its save and before it is applied.
+	consolePageSave = func() error {
+		if config.ConsolePage == ConsolePageRotate {
+			close(entered)
+			<-proceed
+		}
+		return nil
+	}
+
+	first := make(chan error, 1)
+	go func() { first <- rpcSetConsolePage(ConsolePageSettings{Mode: ConsolePageRotate}) }()
+	<-entered
+	second := make(chan error, 1)
+	go func() { second <- rpcSetConsolePage(ConsolePageSettings{Mode: ConsolePageOff}) }()
+	select {
+	case <-second:
+		t.Fatal("a second change went through while the first was saved and not yet applied")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(proceed)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-second; err != nil {
+		t.Fatal(err)
+	}
+
+	settings, err := rpcGetConsolePage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.page.mu.Lock()
+	applied := h.page.mode
+	h.page.mu.Unlock()
+	if settings.Mode != ConsolePageOff || applied != ConsolePageOff {
+		t.Fatalf("the setting reads %q and the display has %q; want off for both", settings.Mode, applied)
+	}
+}
+
+func TestVideoForAStillIsNotStartedAgainstAPauseOrOSServices(t *testing.T) {
+	h := useConsolePage(t, ConsolePageOff)
+	pause := func(session *Session, hiddenTab bool) {
+		videoPauseMu.Lock()
+		defer videoPauseMu.Unlock()
+		videoPausedBy, videoPauseForHiddenTab = session, hiddenTab
+	}
+	t.Cleanup(func() { pause(nil, false) })
+
+	// A browser paused the video for a hidden tab. A screenshot may start
+	// it; a still of the display must not, because the encoder's frames
+	// go to that browser.
+	pause(&Session{}, true)
+	if _, ok := startVideoForStill(); ok {
+		t.Fatal("the video started for a still against the pause of a hidden tab")
+	}
+	h.expectCounts(0, 0, 0)
+	if !startScreenshotVideo() {
+		t.Fatal("the video did not start for a screenshot during the pause of a hidden tab")
+	}
+	screenshotMu.Lock()
+	screenshotTimer.Stop()
+	screenshotUntil = time.Time{}
+	screenshotMu.Unlock()
+	h.expectCounts(0, 1, 0)
+
+	pause(&Session{}, false)
+	if _, ok := startVideoForStill(); ok {
+		t.Fatal("the video started for a still against a pause")
+	}
+
+	pause(nil, false)
+	osServices = &osServicesService{}
+	osServices.video.edid.Store("")
+	osServices.video.owned.Store(true)
+	if _, ok := startVideoForStill(); ok {
+		t.Fatal("the video started for a still while OS Services owns it")
+	}
+	h.expectCounts(0, 1, 0)
+}
+
+func TestVideoForAStillDoesNotPutOffTheHDMISleep(t *testing.T) {
+	h := useConsolePage(t, ConsolePageOff)
+	h.native.sleepSupported = true
+	config.VideoSleepAfterSec = 3600
+
+	// The sleep is due in an hour. A still in between leaves it there.
+	startVideoSleepModeTicker()
+	due, running := videoSleepModeDeadline()
+	if !running {
+		t.Fatal("the sleep ticker does not run")
+	}
+	time.Sleep(5 * time.Millisecond)
+	release, ok := startVideoForStill()
+	if !ok {
+		t.Fatal("the video did not start for a still")
+	}
+	release()
+	h.expectCounts(0, 1, 1)
+	if after, running := videoSleepModeDeadline(); !running || !after.Equal(due) {
+		t.Fatalf("the sleep is due at %v (running %v) after a still, it was due at %v", after, running, due)
+	}
+
+	// A screenshot is a use of the video by a person: the time starts again.
+	time.Sleep(5 * time.Millisecond)
+	if !startScreenshotVideo() {
+		t.Fatal("the video did not start for a screenshot")
+	}
+	// The hold of the screenshot ends now, as its timer would end it.
+	screenshotMu.Lock()
+	screenshotTimer.Stop()
+	screenshotUntil = time.Now()
+	screenshotMu.Unlock()
+	releaseScreenshotVideo()
+	if after, running := videoSleepModeDeadline(); !running || !after.After(due) {
+		t.Fatalf("the sleep is due at %v (running %v) after a screenshot, want later than %v", after, running, due)
+	}
+
+	// The chip has slept for a minute. A still wakes it, and it sleeps
+	// again at once.
+	videoSleepModeLock.Lock()
+	videoSleepModeAt = time.Now().Add(-time.Minute)
+	videoSleepModeLock.Unlock()
+	release, _ = startVideoForStill()
+	release()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		h.native.mu.Lock()
+		sleeps := h.native.sleeps
+		h.native.mu.Unlock()
+		if sleeps == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the chip was told to sleep %d times after the still, want once", sleeps)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestVideoForAStillStartsNoSleepTickerWhereNoneRan(t *testing.T) {
+	h := useConsolePage(t, ConsolePageOff)
+	h.native.sleepSupported = true
+	// The sleep is turned off in the settings.
+	release, ok := startVideoForStill()
+	if !ok {
+		t.Fatal("the video did not start for a still")
+	}
+	release()
+	if at, running := videoSleepModeDeadline(); running {
+		t.Fatalf("a sleep is due at %v after a still, with the sleep turned off", at)
 	}
 }

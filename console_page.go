@@ -71,13 +71,29 @@ type consolePageState struct {
 	// new still. The header shows no age meanwhile.
 	agePending bool
 	// lastWake is the showing that last started a stopped capture.
-	lastWake  time.Time
-	capturing bool
+	lastWake time.Time
+
+	// showing numbers the showings of the page. It changes each time the
+	// page comes up, and each time it stops to be shown lit: the mode goes
+	// off, the backlight dims, the rotation leaves the page. A request for
+	// a still carries the number, so that an old request does nothing for
+	// a later showing.
+	showing uint64
+	// epoch numbers the native processes. A still lives in the native
+	// process that made it.
+	epoch uint64
+	// wanted is the showing that waits for a still, 0 when none does, and
+	// wantedAt is when it came up. One worker serves the requests, one
+	// after the other; a later request replaces one that waits.
+	wanted   uint64
+	wantedAt time.Time
+	working  bool
 
 	rotateTimer      consoleTimer
 	rotateGeneration uint64
 	ageTimer         consoleTimer
 	ageGeneration    uint64
+	ownerTimer       consoleTimer
 
 	// Tests replace these.
 	mainScreen func() string
@@ -103,6 +119,12 @@ var (
 	// consoleDisplayLit: the backlight is at its full level, neither dimmed
 	// nor off. Nothing rotates and no still is made otherwise.
 	consoleDisplayLit atomic.Bool
+
+	// consolePageSettingLock makes a change of the setting one step: the
+	// mode that is saved last is the mode that is applied last.
+	consolePageSettingLock sync.Mutex
+	// consolePageSave saves the config. Tests replace it.
+	consolePageSave = SaveConfig
 )
 
 func consolePageMode(mode string) string {
@@ -118,6 +140,8 @@ type ConsolePageSettings struct {
 }
 
 func rpcGetConsolePage() (*ConsolePageSettings, error) {
+	consolePageSettingLock.Lock()
+	defer consolePageSettingLock.Unlock()
 	return &ConsolePageSettings{Mode: consolePageMode(config.ConsolePage)}, nil
 }
 
@@ -125,14 +149,24 @@ func rpcSetConsolePage(params ConsolePageSettings) error {
 	if consolePageMode(params.Mode) != params.Mode {
 		return fmt.Errorf("the console page mode must be %q, %q or %q", ConsolePageOff, ConsolePageSwipe, ConsolePageRotate)
 	}
+	consolePageSettingLock.Lock()
+	defer consolePageSettingLock.Unlock()
 	previous := config.ConsolePage
 	config.ConsolePage = params.Mode
-	if err := SaveConfig(); err != nil {
+	if err := consolePageSave(); err != nil {
 		config.ConsolePage = previous
 		return fmt.Errorf("failed to save config: %w", err)
 	}
 	consolePage.setMode(params.Mode)
 	return nil
+}
+
+// applyConsolePageConfig gives the page the mode of the config when the
+// display starts.
+func applyConsolePageConfig() {
+	consolePageSettingLock.Lock()
+	defer consolePageSettingLock.Unlock()
+	consolePage.setMode(config.ConsolePage)
 }
 
 // mainScreenName is the screen that the display shows by itself, and the
@@ -152,6 +186,11 @@ func consolePageBacklight(level, maxBrightness int) {
 	}
 }
 
+// consolePageVideoOwnerChanged: OS Services took the video, or gave it back.
+func consolePageVideoOwnerChanged() {
+	consolePage.run(consolePage.videoOwnerChanged)
+}
+
 func (c *consolePageState) setMode(mode string) {
 	mode = consolePageMode(mode)
 	c.mu.Lock()
@@ -162,7 +201,7 @@ func (c *consolePageState) setMode(mode string) {
 	c.stopRotationLocked()
 	switch mode {
 	case ConsolePageOff:
-		c.stopAgeLocked()
+		c.endShowingLocked()
 		if previous != ConsolePageOff {
 			nativeInstance.SwitchToScreenIf(c.mainScreen(), []string{consoleScreen})
 		}
@@ -198,23 +237,65 @@ func (c *consolePageState) backlightChanged() {
 	}
 	if !consoleDisplayLit.Load() {
 		c.stopRotationLocked()
-		c.stopAgeLocked()
+		c.endShowingLocked()
 		return
 	}
 	now := c.now()
 	c.armRotationLocked()
 	if nativeInstance.UIGetCurrentScreen() == consoleScreen {
 		c.beginShowingLocked(now)
+		c.requestStillLocked(now)
 	}
+}
+
+// videoOwnerChanged puts the page that is up in step with the owner of the
+// video: the message while OS Services has it, a new still after that.
+func (c *consolePageState) videoOwnerChanged() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ownerTimer != nil {
+		c.ownerTimer.Stop()
+		c.ownerTimer = nil
+	}
+	if c.mode == ConsolePageOff || nativeInstance.UIGetCurrentScreen() != consoleScreen {
+		return
+	}
+	now := c.now()
+	c.beginShowingLocked(now)
+	if osServicesOwnsVideo() {
+		return
+	}
+	// The computer needs time to set its output for the hardware capture
+	// again; the capture of a viewer waits as long. The last still is up
+	// with its age meanwhile.
+	c.agePending = false
+	c.renderLocked(now)
+	showing := c.showing
+	c.ownerTimer = c.afterFunc(hardwareCaptureRestartDelay, func() { c.ownerSettled(showing) })
+}
+
+func (c *consolePageState) ownerSettled(showing uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if showing != c.showing || c.mode == ConsolePageOff || nativeInstance.UIGetCurrentScreen() != consoleScreen {
+		return
+	}
+	now := c.now()
+	c.beginShowingLocked(now)
+	c.requestStillLocked(now)
 }
 
 // nativeRestarted: the still was in the native process and is gone with it.
 func (c *consolePageState) nativeRestarted() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.epoch++
+	c.showing++
+	c.wanted = 0
 	c.view = consoleViewEmpty
 	c.haveStill = false
 	c.stillForShowing = false
+	c.agePending = false
 	c.lastWake = time.Time{}
 }
 
@@ -262,7 +343,7 @@ func (c *consolePageState) rotate(generation uint64) {
 	case consoleHomeScreen:
 		c.showLocked(now)
 	case consoleScreen:
-		c.stopAgeLocked()
+		c.endShowingLocked()
 		nativeInstance.SwitchToScreenIf(c.mainScreen(), []string{consoleScreen})
 	}
 	c.armRotationLocked()
@@ -281,33 +362,57 @@ func (c *consolePageState) ageTick(generation uint64) {
 	c.armAgeLocked()
 }
 
+// showLocked brings the page up from the home page. The page has its texts
+// before the switch; it asks for a still only when the switch has happened.
 func (c *consolePageState) showLocked(now time.Time) {
 	c.beginShowingLocked(now)
 	nativeInstance.SwitchToScreenIf(consoleScreen, []string{consoleHomeScreen})
+	if nativeInstance.UIGetCurrentScreen() != consoleScreen {
+		// Another screen came up meanwhile and the switch did not happen.
+		c.endShowingLocked()
+		return
+	}
+	c.requestStillLocked(now)
 }
 
 // beginShowingLocked: the page comes up at now, or the backlight has lit it
-// again. The page shows what it showed last until the new still is there.
+// again, or the owner of the video changed. This is a new showing. The page
+// shows what it showed last until a new still is there.
 func (c *consolePageState) beginShowingLocked(now time.Time) {
+	c.showing++
+	c.wanted = 0
 	c.stillForShowing = false
 	if osServicesOwnsVideo() {
 		c.view = consoleViewUnavailable
 	} else if c.view == consoleViewUnavailable {
 		c.restoreStillLocked()
 	}
-	if !consoleDisplayLit.Load() {
-		c.agePending = false
-		c.renderLocked(now)
-		return
-	}
-	c.agePending = true
+	c.agePending = consoleDisplayLit.Load() && c.view != consoleViewUnavailable
 	c.renderLocked(now)
-	c.armAgeLocked()
-	if c.capturing {
+}
+
+// endShowingLocked: the page is no longer shown lit. A request that waits
+// is dropped, and one that the worker has taken finds that it is old.
+func (c *consolePageState) endShowingLocked() {
+	c.showing++
+	c.wanted = 0
+	c.agePending = false
+	c.stopAgeLocked()
+}
+
+// requestStillLocked asks for a still for the showing that is up.
+func (c *consolePageState) requestStillLocked(now time.Time) {
+	if !consoleDisplayLit.Load() || osServicesOwnsVideo() {
 		return
 	}
-	c.capturing = true
-	c.run(func() { c.capture(now) })
+	c.armAgeLocked()
+	c.wanted = c.showing
+	c.wantedAt = now
+	if c.working {
+		return
+	}
+	c.working = true
+	c.run(c.work)
 }
 
 func (c *consolePageState) restoreStillLocked() {
@@ -317,6 +422,20 @@ func (c *consolePageState) restoreStillLocked() {
 	}
 }
 
+// shownLocked: the page is up and lit, with the mode on, in the native
+// process that has the number epoch. The worker asks this, with the lock
+// held, before each step that has an effect outside of it.
+func (c *consolePageState) shownLocked(epoch uint64) bool {
+	return c.epoch == epoch && c.mode != ConsolePageOff && consoleDisplayLit.Load() &&
+		nativeInstance.UIGetCurrentScreen() == consoleScreen
+}
+
+type consoleRequest struct {
+	showing uint64
+	epoch   uint64
+	shownAt time.Time
+}
+
 type consoleCapture struct {
 	view  consoleView
 	still *native.ConsoleStill
@@ -324,37 +443,81 @@ type consoleCapture struct {
 	keep bool
 }
 
-func (c *consolePageState) capture(shownAt time.Time) {
-	result := c.takeStill(shownAt)
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	now := c.now()
-	c.capturing = false
-	c.agePending = false
-	switch {
-	case result.keep:
-		if c.view == consoleViewUnavailable {
-			c.restoreStillLocked()
+// work serves the requests for a still until none waits.
+func (c *consolePageState) work() {
+	for {
+		c.mu.Lock()
+		request := consoleRequest{showing: c.wanted, epoch: c.epoch, shownAt: c.wantedAt}
+		c.wanted = 0
+		if request.showing == 0 {
+			c.working = false
+			c.mu.Unlock()
+			return
 		}
+		c.mu.Unlock()
+
+		result := c.takeStill(request)
+
+		c.mu.Lock()
+		c.publishLocked(request, result)
+		c.mu.Unlock()
+	}
+}
+
+// currentLocked: the request is for the showing that is up.
+func (c *consolePageState) currentLocked(request consoleRequest) bool {
+	return request.showing == c.showing && c.shownLocked(request.epoch)
+}
+
+func (c *consolePageState) publishLocked(request consoleRequest, result consoleCapture) {
+	// The page went away, the backlight dimmed, the mode went off or the
+	// native process is another one: the result is for nobody. A still
+	// that was made stays in the native process and never comes up.
+	if !c.shownLocked(request.epoch) {
+		return
+	}
+	now := c.now()
+	current := request.showing == c.showing
+	owned := osServicesOwnsVideo()
+	switch {
+	case owned:
+		// The message is up, and the hardware capture's frame is not for
+		// the page while OS Services has the video.
 	case result.still != nil:
+		shown, err := nativeInstance.UIConsoleStillShow(result.still.ID)
+		if err != nil || !shown {
+			displayLogger.Warn().Err(err).Uint32("id", result.still.ID).Msg("console page: the still is gone")
+			break
+		}
 		c.view = consoleViewStill
 		c.haveStill = true
 		c.stillAt = now
 		c.stillWidth = result.still.SourceWidth
 		c.stillHeight = result.still.SourceHeight
-		c.stillForShowing = true
+		// A still of an earlier showing is the last still, with its age:
+		// it was not made for the showing that is up.
+		c.stillForShowing = current
+	case result.keep:
 	default:
+		// The video was started and no picture came. That is news for the
+		// showing that is up, also when an earlier one asked.
 		c.view = result.view
+	}
+	if current {
+		c.agePending = false
 	}
 	c.renderLocked(now)
 }
 
-func (c *consolePageState) takeStill(shownAt time.Time) consoleCapture {
-	if osServicesOwnsVideo() {
-		return consoleCapture{view: consoleViewUnavailable}
+func (c *consolePageState) takeStill(request consoleRequest) consoleCapture {
+	c.mu.Lock()
+	current := c.currentLocked(request)
+	c.mu.Unlock()
+	if !current || osServicesOwnsVideo() {
+		return consoleCapture{keep: true}
 	}
 
+	// This starts nothing: a frame comes only while the video runs.
 	still, err := nativeInstance.VideoConsoleStill(screenshotFrameTimeout)
 	if err == nil {
 		return consoleCapture{still: still}
@@ -365,21 +528,30 @@ func (c *consolePageState) takeStill(shownAt time.Time) consoleCapture {
 	}
 
 	// No frame: the video is stopped, or the computer sends no picture.
+	// The lock is held from the check to the start of the video, so the
+	// video does not start for a page that went away, for a dim display or
+	// with the mode off.
 	c.mu.Lock()
-	if !c.lastWake.IsZero() && shownAt.Sub(c.lastWake) < consoleWakeInterval {
+	if !c.currentLocked(request) {
 		c.mu.Unlock()
 		return consoleCapture{keep: true}
 	}
-	c.lastWake = shownAt
+	if !c.lastWake.IsZero() && request.shownAt.Sub(c.lastWake) < consoleWakeInterval {
+		c.mu.Unlock()
+		return consoleCapture{keep: true}
+	}
+	release, ok := startVideoForStill()
+	if !ok {
+		// The video was not started: the next showing may try again.
+		c.mu.Unlock()
+		return consoleCapture{keep: true}
+	}
+	c.lastWake = request.shownAt
 	// The last still stays up with its age while the capture starts.
 	c.agePending = false
 	c.renderLocked(c.now())
 	c.mu.Unlock()
 
-	release, ok := startVideoForStill()
-	if !ok {
-		return consoleCapture{keep: true}
-	}
 	still, err = nativeInstance.VideoConsoleStill(screenshotStartTimeout)
 	release()
 	switch {
@@ -427,14 +599,14 @@ func (c *consolePageState) renderLocked(now time.Time) {
 		message("No signal", "The computer is sending no picture")
 	case consoleViewUnavailable:
 		message("Not available", "OS Services is using the video")
-	default:
-		resolution := ""
-		if c.view == consoleViewStill {
-			resolution = fmt.Sprintf("%d x %d", c.stillWidth, c.stillHeight)
-		}
+	case consoleViewStill:
 		_, _ = n.UIObjHide("console_message")
 		_, _ = n.UIObjShow("console_image")
-		n.UpdateLabelIfChanged("console_resolution", resolution)
+		n.UpdateLabelIfChanged("console_resolution", fmt.Sprintf("%d x %d", c.stillWidth, c.stillHeight))
+	default:
+		_, _ = n.UIObjHide("console_message")
+		_, _ = n.UIObjHide("console_image")
+		n.UpdateLabelIfChanged("console_resolution", "")
 	}
 	n.UpdateLabelIfChanged("console_age", c.ageTextLocked(now))
 }

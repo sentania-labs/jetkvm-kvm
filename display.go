@@ -370,7 +370,7 @@ func initDisplay() {
 		updateDisplayUsbState()
 		displayInited = true
 		displayLogger.Info().Msg("display inited")
-		consolePage.setMode(config.ConsolePage)
+		applyConsolePageConfig()
 		startBacklight()
 		requestDisplayUpdate(true, "init_display")
 	}()

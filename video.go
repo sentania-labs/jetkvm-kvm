@@ -14,6 +14,9 @@ var (
 	videoSleepModeLock   sync.Mutex
 	videoSleepModeCtx    context.Context
 	videoSleepModeCancel context.CancelFunc
+	// videoSleepModeAt is when the ticker that runs enters, or has entered,
+	// HDMI sleep mode. It is zero while no ticker runs.
+	videoSleepModeAt time.Time
 )
 
 const (
@@ -189,6 +192,27 @@ func stopVideoSleepModeTickerLocked() {
 		videoSleepModeCancel = nil
 		videoSleepModeCtx = nil
 	}
+	videoSleepModeAt = time.Time{}
+}
+
+// videoSleepModeDeadline tells when the ticker that runs enters, or has
+// entered, HDMI sleep mode; due is false when no ticker runs.
+func videoSleepModeDeadline() (at time.Time, due bool) {
+	videoSleepModeLock.Lock()
+	defer videoSleepModeLock.Unlock()
+	return videoSleepModeAt, !videoSleepModeAt.IsZero()
+}
+
+// resumeVideoSleepModeTicker moves the sleep of the ticker that runs back to
+// at, the time that an earlier ticker had: a short use of the video between
+// the two does not put the sleep off. It does nothing when no ticker runs.
+func resumeVideoSleepModeTicker(at time.Time) {
+	videoSleepModeLock.Lock()
+	defer videoSleepModeLock.Unlock()
+	if videoSleepModeCancel == nil || at.IsZero() {
+		return
+	}
+	startVideoSleepModeTickerLocked(at)
 }
 
 func startVideoSleepModeTicker() {
@@ -198,7 +222,12 @@ func startVideoSleepModeTicker() {
 
 	videoSleepModeLock.Lock()
 	defer videoSleepModeLock.Unlock()
+	startVideoSleepModeTickerLocked(time.Time{})
+}
 
+// startVideoSleepModeTickerLocked starts the ticker. The sleep comes after
+// the time of the setting, or at the time at when that is not zero.
+func startVideoSleepModeTickerLocked(at time.Time) {
 	var duration time.Duration
 
 	if config.VideoSleepAfterSec == 0 {
@@ -212,6 +241,13 @@ func startVideoSleepModeTicker() {
 
 	// Stop any existing timer and goroutine
 	stopVideoSleepModeTickerLocked()
+
+	if at.IsZero() {
+		at = time.Now().Add(duration)
+	} else {
+		duration = max(time.Until(at), 0)
+	}
+	videoSleepModeAt = at
 
 	// Create new context for this ticker
 	videoSleepModeCtx, videoSleepModeCancel = context.WithCancel(context.Background())
