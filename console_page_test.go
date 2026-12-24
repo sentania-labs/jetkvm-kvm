@@ -469,18 +469,74 @@ func TestConsolePageStopsWhileTheBacklightIsDimOrOff(t *testing.T) {
 			h.expectScreen(consoleScreen)
 			h.expectCounts(1, 0, 0)
 
-			// On the console page nothing is captured either.
+			// The display does not rest on the console page: it goes back
+			// to the home page, and nothing is captured.
+			h.advance(5 * time.Second)
 			h.backlight(level)
+			h.expectScreen(consoleHomeScreen)
 			h.advance(10 * time.Minute)
-			h.expectScreen(consoleScreen)
+			h.expectScreen(consoleHomeScreen)
 			h.expectCounts(1, 0, 0)
 
-			// The page is lit again: it takes a fresh still.
+			// Lit again it starts on the home page, with a whole interval.
 			h.backlight(64)
+			h.expectScreen(consoleHomeScreen)
+			h.expectCounts(1, 0, 0)
+			h.advance(consoleRotateInterval - time.Second)
+			h.expectScreen(consoleHomeScreen)
+			h.advance(time.Second)
+			h.expectScreen(consoleScreen)
 			h.expectCounts(2, 0, 0)
 			h.expectLabel("console_age", "")
 		})
 	}
+}
+
+// In swipe mode too a display that dims leaves the console page, and it
+// stays on the home page when it is lit again.
+func TestConsolePageOpenedByASwipeGoesHomeWhenTheBacklightDims(t *testing.T) {
+	for name, level := range map[string]int{"dim": 32, "off": 0} {
+		t.Run(name, func(t *testing.T) {
+			h := useConsolePage(t, ConsolePageSwipe)
+			h.native.running = true
+			h.swipeRight()
+			h.expectScreen(consoleScreen)
+			h.expectCounts(1, 0, 0)
+
+			h.advance(time.Minute)
+			h.backlight(level)
+			h.expectScreen(consoleHomeScreen)
+
+			h.backlight(64)
+			h.advance(10 * time.Minute)
+			h.expectScreen(consoleHomeScreen)
+			h.expectCounts(1, 0, 0)
+
+			// The next swipe is a new showing with a new still.
+			h.swipeRight()
+			h.expectScreen(consoleScreen)
+			h.expectCounts(2, 0, 0)
+			h.expectLabel("console_age", "")
+		})
+	}
+}
+
+// The main screen is the page without a network when the network is down.
+func TestConsolePageGoesToTheMainScreenWhenTheBacklightDims(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.native.running = true
+	h.swipeRight()
+	h.page.mainScreen = func() string { return "no_network_screen" }
+	h.backlight(32)
+	h.expectScreen("no_network_screen")
+}
+
+// Another screen is left alone when the backlight dims.
+func TestConsolePageLeavesOtherScreensAloneWhenTheBacklightDims(t *testing.T) {
+	h := useConsolePage(t, ConsolePageRotate)
+	h.native.setScreen("menu_screen")
+	h.backlight(32)
+	h.expectScreen("menu_screen")
 }
 
 func TestConsolePageDoesNothingOnADimDisplay(t *testing.T) {
@@ -967,7 +1023,9 @@ func TestConsolePageShowsNoStillOfAShowingThatEnded(t *testing.T) {
 	}
 }
 
-func TestConsolePageTakesAStillWhenTheBacklightLightsItAgain(t *testing.T) {
+// The backlight dims while the frame is on its way: the page is left, and
+// the frame comes into no picture, also when the display is lit again.
+func TestConsolePageDropsTheStillWhenTheBacklightDimsDuringTheCapture(t *testing.T) {
 	h := useConsolePage(t, ConsolePageSwipe)
 	h.native.running = true
 	h.native.duringStill = func(call int) {
@@ -977,9 +1035,30 @@ func TestConsolePageTakesAStillWhenTheBacklightLightsItAgain(t *testing.T) {
 	}
 	h.swipeRight()
 	h.expectShown(0)
+	h.expectScreen(consoleHomeScreen)
 
 	h.backlight(64)
-	h.expectCounts(2, 0, 0)
+	h.advance(time.Minute)
+	h.expectShown(0)
+	h.expectScreen(consoleHomeScreen)
+	if asks := h.asks(); asks != 1 {
+		t.Fatalf("the page asked for %d stills, want 1", asks)
+	}
+}
+
+// A page that is up on a display that is lit again takes a still. The page
+// leaves when the display dims, so this is a page that came up while dim.
+func TestConsolePageTakesAStillWhenTheBacklightLightsItAgain(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.native.running = true
+	h.backlight(32)
+	h.page.open()
+	h.drain()
+	h.expectScreen(consoleScreen)
+	h.expectShown(0)
+
+	h.backlight(64)
+	h.expectCounts(1, 0, 0)
 	h.expectShown(1)
 	h.expectPicture()
 	h.expectLabel("console_age", "")

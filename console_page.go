@@ -75,7 +75,8 @@ type consolePageState struct {
 
 	// showing numbers the showings of the page. It changes each time the
 	// page comes up, and each time it stops to be shown lit: the mode goes
-	// off, the backlight dims, the rotation leaves the page. A request for
+	// off, the backlight dims (which also leaves the page), the rotation
+	// leaves the page. A request for
 	// a still carries the number, so that an old request does nothing for
 	// a later showing.
 	showing uint64
@@ -245,9 +246,12 @@ func (c *consolePageState) backlightChanged() {
 		return
 	}
 	if !consoleDisplayLit.Load() {
-		consoleLogger.Debug().Msg("the backlight is dim or off: no rotation, no still")
+		// The display does not rest on the console page: a dim display
+		// shows the main screen, and when it is lit again it starts there.
+		consoleLogger.Debug().Msg("the backlight is dim or off: no rotation, no still, back to the main screen")
 		c.stopRotationLocked()
 		c.endShowingLocked()
+		nativeInstance.SwitchToScreenIf(c.mainScreen(), []string{consoleScreen})
 		return
 	}
 	consoleLogger.Debug().Msg("the backlight is lit")
