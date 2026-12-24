@@ -29,13 +29,14 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are eight: `0001` to `0007` and `0011`. The numbers `0008` to
-`0010` were three USB reconnect patches, taken out again until there is more
-data on the fault they were written for; the numbers are not reused. `0002`
-needs `0001`, `0003` needs PR 1944 from `overlay-prs.txt`, `0004` needs
-`0003`, `0005` needs `0003` and `0004`, `0006` needs `0002`, `0003` and
-`0004`, `0007` needs `0006`, and `0011` needs `0003`, `0004` and `0005`;
-apart from that each is droppable on its own.
+Today there are nine: `0001` to `0007`, `0011` and `0012`. The numbers `0008`
+to `0010` were three USB reconnect patches, taken out again until there is
+more data on the fault they were written for; the numbers are not reused.
+`0002` needs `0001`, `0003` needs PR 1944 from `overlay-prs.txt`, `0004`
+needs `0003`, `0005` needs `0003` and `0004`, `0006` needs `0002`, `0003` and
+`0004`, `0007` needs `0006`, `0011` needs `0003`, `0004` and `0005`, and
+`0012` needs `0003`, `0004` and `0005`; apart from that each is droppable on
+its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -150,6 +151,40 @@ cloud without it answers 404, which is logged like any other refusal and
 changes nothing: the enrollment then stays pending there until it expires, as
 before the patch. It is covered by Go tests only. It needs `0003`, `0004` and
 `0005`.
+
+`0012` adds a second page to the built-in display, the console page: a still
+of the connected computer's screen, 300 by 168 pixels, with the source
+resolution under it and the age of the still above it when the still is not
+fresh. The setting is "Console page" in the hardware settings, next to the
+other display settings (`getConsolePage`, `setConsolePage`, stored as
+`console_page`), and it is off by default: then the page does not exist. With
+"Show on swipe" a swipe to the right on the home page opens it and a swipe to
+the left returns. With "Rotate with the home page" the display alternates
+between the two, 15 seconds each, only while the backlight is at its full
+level; the rotation waits on every other screen and does not keep the
+backlight awake. Anyone at the device sees the picture without signing in.
+The page takes one still each time it comes up and does not follow the screen
+while it stays up. With a viewer connected that is a frame of the running
+video. With nobody connected the page starts the video as a screenshot does,
+takes one frame and stops it again, at most once in 30 seconds; in between it
+shows the last still with its age. It does not start the video while a
+browser has paused it or while OS Services owns it, and it leaves the HDMI
+sleep due when it was due. It says "No signal" when no picture comes and "Not
+available" while OS Services has the video. The enrollment page of `0005`
+takes the display from the console page when an enrollment starts, and while
+the code shows nothing rotates and no still is taken; when the enrollment
+ends the display returns to the main screen. The page is part of the native
+display code, written by hand in the form of the generated files and not
+built with EEZ Studio, and it adds three calls to the native process, so it
+needs the native library rebuilt, which the release build does. Known cost:
+the native process holds about 0.3 MiB more for the still. It was tested with
+Go tests against a fake native interface and a fake clock (also changes
+during a capture, and the enrollment page in both directions), tests of the
+sampler on the build machine, and UI unit tests. It has not run on a device:
+nobody has seen the page, and the still is 300 pixels wide where the other
+pages suggest that about 20 pixels of the panel's long side are hidden. It
+needs `0005` for the enrollment page it yields to, and `0003` and `0004`,
+whose code and tests it changes next to.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the
