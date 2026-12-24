@@ -155,6 +155,12 @@ func (n *Native) SwitchToScreenIf(screenName string, shouldSwitch []string) {
 	uiSwitchToScreen(screenName)
 }
 
+// UIConsoleStillShow puts the still with this ID into the picture of the
+// console page. It returns false when a later still has replaced it.
+func (n *Native) UIConsoleStillShow(id uint32) (bool, error) {
+	return uiConsoleStillShow(id)
+}
+
 // UIGetCurrentScreen returns the name of the screen that is shown
 func (n *Native) UIGetCurrentScreen() string {
 	return uiGetCurrentScreen()

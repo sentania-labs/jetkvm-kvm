@@ -255,11 +255,18 @@ func videoSnapshot(opts SnapshotOptions) (*Snapshot, error) {
 }
 
 func videoConsoleStill(timeout time.Duration) (*ConsoleStill, error) {
-	var width, height C.uint32_t
-	if C.jetkvm_video_console_still(C.int(timeout.Milliseconds()), &width, &height) != C.JETKVM_VIDEO_CONSOLE_STILL_OK {
+	var id, width, height C.uint32_t
+	if C.jetkvm_video_console_still(C.int(timeout.Milliseconds()), &id, &width, &height) != C.JETKVM_VIDEO_CONSOLE_STILL_OK {
 		return nil, ErrSnapshotNoFrame
 	}
-	return &ConsoleStill{SourceWidth: int(width), SourceHeight: int(height)}, nil
+	return &ConsoleStill{ID: uint32(id), SourceWidth: int(width), SourceHeight: int(height)}, nil
+}
+
+func uiConsoleStillShow(id uint32) (bool, error) {
+	cgoLock.Lock()
+	defer cgoLock.Unlock()
+
+	return C.jetkvm_ui_console_still_show(C.uint32_t(id)) == 0, nil
 }
 
 func videoSetJPEGStream(stream JPEGStream) {

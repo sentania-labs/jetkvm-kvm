@@ -40,6 +40,7 @@ type NativeInterface interface {
 	UpdateLabelAndChangeVisibility(objName string, newText string)
 	SwitchToScreenIf(screenName string, shouldSwitch []string)
 	SwitchToScreenIfDifferent(screenName string)
+	UIConsoleStillShow(id uint32) (bool, error)
 	UIGetCurrentScreen() string
 	DoNotUseThisIsForCrashTestingOnly()
 }

@@ -34,9 +34,11 @@ var (
 	ErrSnapshotNoFrame = errors.New("the video capture has no frame")
 )
 
-// ConsoleStill is a still that the capture put on the console page of the
-// built-in display. The pixels stay in the native process.
+// ConsoleStill is a still that the capture made for the console page of the
+// built-in display. The pixels stay in the native process, and they are not
+// on the display until UIConsoleStillShow is called with the ID.
 type ConsoleStill struct {
+	ID           uint32
 	SourceWidth  int
 	SourceHeight int
 }

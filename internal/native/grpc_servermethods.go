@@ -141,6 +141,7 @@ func (s *grpcServer) VideoConsoleStill(ctx context.Context, req *pb.VideoConsole
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return &pb.VideoConsoleStillResponse{
+		Id:           still.ID,
 		SourceWidth:  int32(still.SourceWidth),
 		SourceHeight: int32(still.SourceHeight),
 	}, nil
@@ -286,6 +287,14 @@ func (s *grpcServer) SwitchToScreenIf(ctx context.Context, req *pb.SwitchToScree
 func (s *grpcServer) SwitchToScreenIfDifferent(ctx context.Context, req *pb.SwitchToScreenIfDifferentRequest) (*pb.Empty, error) {
 	s.native.SwitchToScreenIfDifferent(req.ScreenName)
 	return &pb.Empty{}, nil
+}
+
+func (s *grpcServer) UIConsoleStillShow(ctx context.Context, req *pb.UIConsoleStillShowRequest) (*pb.UIConsoleStillShowResponse, error) {
+	shown, err := s.native.UIConsoleStillShow(req.Id)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &pb.UIConsoleStillShowResponse{Shown: shown}, nil
 }
 
 func (s *grpcServer) UIGetCurrentScreen(ctx context.Context, req *pb.Empty) (*pb.UIGetCurrentScreenResponse, error) {

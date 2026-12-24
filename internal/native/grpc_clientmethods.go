@@ -138,6 +138,7 @@ func (c *GRPCClient) VideoConsoleStill(timeout time.Duration) (*ConsoleStill, er
 		return nil, err
 	}
 	return &ConsoleStill{
+		ID:           resp.Id,
 		SourceWidth:  int(resp.SourceWidth),
 		SourceHeight: int(resp.SourceHeight),
 	}, nil
@@ -279,6 +280,14 @@ func (c *GRPCClient) SwitchToScreenIf(screenName string, shouldSwitch []string) 
 
 func (c *GRPCClient) SwitchToScreenIfDifferent(screenName string) {
 	_, _ = c.client.SwitchToScreenIfDifferent(context.Background(), &pb.SwitchToScreenIfDifferentRequest{ScreenName: screenName})
+}
+
+func (c *GRPCClient) UIConsoleStillShow(id uint32) (bool, error) {
+	resp, err := c.client.UIConsoleStillShow(context.Background(), &pb.UIConsoleStillShowRequest{Id: id})
+	if err != nil {
+		return false, err
+	}
+	return resp.Shown, nil
 }
 
 func (c *GRPCClient) UIGetCurrentScreen() string {

@@ -927,7 +927,11 @@ static void snapshot_serve(int fd, const VIDEO_FRAME_INFO_S *source, uint32_t wi
 
 // The still of the console page: sampled here from the capture buffer, with
 // no copy of the frame and no encoder.
-static void console_still_serve(int fd, const VIDEO_FRAME_INFO_S *source, uint32_t width, uint32_t height)
+//
+// plane is the plane that the driver gave back for this frame: the still
+// reads only the bytes that it says hold the picture, and a frame whose rows
+// do not fit in them gives no still.
+static void console_still_serve(const struct v4l2_plane *plane, const VIDEO_FRAME_INFO_S *source, uint32_t width, uint32_t height)
 {
     if (!console_still_wanted())
         return;
@@ -936,9 +940,25 @@ static void console_still_serve(int fd, const VIDEO_FRAME_INFO_S *source, uint32
         return;
     uint32_t src_stride = (capture_stride_px >= width ? capture_stride_px : width) * 2;
 
+    // bytesused counts from the start of the plane, and so does data_offset.
+    size_t end = plane->bytesused < input_buffer_size ? plane->bytesused : input_buffer_size;
+    size_t offset = plane->data_offset;
+    if (offset >= end)
+    {
+        log_warn("console still: a frame of %u bytes with its data at %u has no picture", plane->bytesused, plane->data_offset);
+        return;
+    }
+    size_t size = end - offset;
+    if ((uint64_t)(height - 1) * src_stride + (uint64_t)width * 2 > size)
+    {
+        log_warn("console still: a %ux%u frame at %u bytes per line does not fit in %zu bytes", width, height, src_stride, size);
+        return;
+    }
+
+    int fd = plane->m.fd;
     struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
     ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
-    console_still_offer(src, src_stride, width, height);
+    console_still_offer(src + offset, size, src_stride, width, height);
     sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
     ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
 }
@@ -1851,7 +1871,7 @@ static void *run_video_stream_body(void *arg)
             }
             snapshot_serve(tmp_plane.m.fd, &stFrame, width, height);
             jpeg_stream_serve(&stFrame, width, height);
-            console_still_serve(tmp_plane.m.fd, &stFrame, width, height);
+            console_still_serve(&tmp_plane, &stFrame, width, height);
 
             if (ioctl(video_dev_fd, VIDIOC_QBUF, &buf) < 0)
                 log_error("failure VIDIOC_QBUF: %s", strerror(errno));

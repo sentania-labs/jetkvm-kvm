@@ -119,6 +119,10 @@ func videoConsoleStill(timeout time.Duration) (*ConsoleStill, error) {
 	return nil, errNotSupported
 }
 
+func uiConsoleStillShow(id uint32) (bool, error) {
+	return false, errNotSupported
+}
+
 func videoSetJPEGStream(stream JPEGStream) {}
 
 func videoLogStatus() string {

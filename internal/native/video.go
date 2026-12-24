@@ -218,8 +218,9 @@ func (n *Native) VideoSetJPEGStream(stream JPEGStream) error {
 	return nil
 }
 
-// VideoConsoleStill samples the next captured frame into the picture of the
-// console page. It returns ErrSnapshotNoFrame when no frame comes in time.
+// VideoConsoleStill samples the next captured frame to the size of the
+// console page's picture. It returns ErrSnapshotNoFrame when no frame comes
+// in time. UIConsoleStillShow puts the still on the page.
 func (n *Native) VideoConsoleStill(timeout time.Duration) (*ConsoleStill, error) {
 	start := time.Now()
 	still, err := videoConsoleStill(timeout)

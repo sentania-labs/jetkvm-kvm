@@ -56,6 +56,7 @@ const (
 	NativeService_SwitchToScreenIf_FullMethodName                  = "/native.NativeService/SwitchToScreenIf"
 	NativeService_SwitchToScreenIfDifferent_FullMethodName         = "/native.NativeService/SwitchToScreenIfDifferent"
 	NativeService_UIGetCurrentScreen_FullMethodName                = "/native.NativeService/UIGetCurrentScreen"
+	NativeService_UIConsoleStillShow_FullMethodName                = "/native.NativeService/UIConsoleStillShow"
 	NativeService_DoNotUseThisIsForCrashTestingOnly_FullMethodName = "/native.NativeService/DoNotUseThisIsForCrashTestingOnly"
 	NativeService_StreamEvents_FullMethodName                      = "/native.NativeService/StreamEvents"
 )
@@ -106,6 +107,7 @@ type NativeServiceClient interface {
 	SwitchToScreenIf(ctx context.Context, in *SwitchToScreenIfRequest, opts ...grpc.CallOption) (*Empty, error)
 	SwitchToScreenIfDifferent(ctx context.Context, in *SwitchToScreenIfDifferentRequest, opts ...grpc.CallOption) (*Empty, error)
 	UIGetCurrentScreen(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*UIGetCurrentScreenResponse, error)
+	UIConsoleStillShow(ctx context.Context, in *UIConsoleStillShowRequest, opts ...grpc.CallOption) (*UIConsoleStillShowResponse, error)
 	// Testing
 	DoNotUseThisIsForCrashTestingOnly(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*Empty, error)
 	// Events stream
@@ -490,6 +492,16 @@ func (c *nativeServiceClient) UIGetCurrentScreen(ctx context.Context, in *Empty,
 	return out, nil
 }
 
+func (c *nativeServiceClient) UIConsoleStillShow(ctx context.Context, in *UIConsoleStillShowRequest, opts ...grpc.CallOption) (*UIConsoleStillShowResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UIConsoleStillShowResponse)
+	err := c.cc.Invoke(ctx, NativeService_UIConsoleStillShow_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *nativeServiceClient) DoNotUseThisIsForCrashTestingOnly(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*Empty, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(Empty)
@@ -565,6 +577,7 @@ type NativeServiceServer interface {
 	SwitchToScreenIf(context.Context, *SwitchToScreenIfRequest) (*Empty, error)
 	SwitchToScreenIfDifferent(context.Context, *SwitchToScreenIfDifferentRequest) (*Empty, error)
 	UIGetCurrentScreen(context.Context, *Empty) (*UIGetCurrentScreenResponse, error)
+	UIConsoleStillShow(context.Context, *UIConsoleStillShowRequest) (*UIConsoleStillShowResponse, error)
 	// Testing
 	DoNotUseThisIsForCrashTestingOnly(context.Context, *Empty) (*Empty, error)
 	// Events stream
@@ -689,6 +702,9 @@ func (UnimplementedNativeServiceServer) SwitchToScreenIfDifferent(context.Contex
 }
 func (UnimplementedNativeServiceServer) UIGetCurrentScreen(context.Context, *Empty) (*UIGetCurrentScreenResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method UIGetCurrentScreen not implemented")
+}
+func (UnimplementedNativeServiceServer) UIConsoleStillShow(context.Context, *UIConsoleStillShowRequest) (*UIConsoleStillShowResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method UIConsoleStillShow not implemented")
 }
 func (UnimplementedNativeServiceServer) DoNotUseThisIsForCrashTestingOnly(context.Context, *Empty) (*Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method DoNotUseThisIsForCrashTestingOnly not implemented")
@@ -1383,6 +1399,24 @@ func _NativeService_UIGetCurrentScreen_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _NativeService_UIConsoleStillShow_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UIConsoleStillShowRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(NativeServiceServer).UIConsoleStillShow(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: NativeService_UIConsoleStillShow_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(NativeServiceServer).UIConsoleStillShow(ctx, req.(*UIConsoleStillShowRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _NativeService_DoNotUseThisIsForCrashTestingOnly_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(Empty)
 	if err := dec(in); err != nil {
@@ -1566,6 +1600,10 @@ var NativeService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "UIGetCurrentScreen",
 			Handler:    _NativeService_UIGetCurrentScreen_Handler,
+		},
+		{
+			MethodName: "UIConsoleStillShow",
+			Handler:    _NativeService_UIConsoleStillShow_Handler,
 		},
 		{
 			MethodName: "DoNotUseThisIsForCrashTestingOnly",

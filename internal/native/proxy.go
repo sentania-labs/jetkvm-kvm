@@ -897,6 +897,12 @@ func (p *NativeProxy) SwitchToScreenIfDifferent(screenName string) {
 	})
 }
 
+func (p *NativeProxy) UIConsoleStillShow(id uint32) (bool, error) {
+	return nativeProxyClientExec[bool](p, func(client *GRPCClient) (bool, error) {
+		return client.UIConsoleStillShow(id)
+	})
+}
+
 func (p *NativeProxy) UIGetCurrentScreen() string {
 	screen, _ := nativeProxyClientExec[string](p, func(client *GRPCClient) (string, error) {
 		return client.UIGetCurrentScreen(), nil

@@ -48,6 +48,7 @@ service NativeService {
   rpc SwitchToScreenIf(SwitchToScreenIfRequest) returns (Empty);
   rpc SwitchToScreenIfDifferent(SwitchToScreenIfDifferentRequest) returns (Empty);
   rpc UIGetCurrentScreen(Empty) returns (UIGetCurrentScreenResponse);
+  rpc UIConsoleStillShow(UIConsoleStillShowRequest) returns (UIConsoleStillShowResponse);
 
   // Testing
   rpc DoNotUseThisIsForCrashTestingOnly(Empty) returns (Empty);
@@ -146,6 +147,7 @@ message VideoConsoleStillRequest {
 message VideoConsoleStillResponse {
   int32 source_width = 1;
   int32 source_height = 2;
+  uint32 id = 3;
 }
 
 message GetLVGLVersionResponse {
@@ -175,6 +177,14 @@ message UISetVarRequest {
 
 message UIGetCurrentScreenResponse {
   string screen = 1;
+}
+
+message UIConsoleStillShowRequest {
+  uint32 id = 1;
+}
+
+message UIConsoleStillShowResponse {
+  bool shown = 1;
 }
 
 message UIGetVarRequest {

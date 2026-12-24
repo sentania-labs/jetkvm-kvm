@@ -137,6 +137,10 @@ func (e *EmptyNativeInterface) SwitchToScreenIf(screenName string, shouldSwitch 
 
 func (e *EmptyNativeInterface) SwitchToScreenIfDifferent(screenName string) {}
 
+func (e *EmptyNativeInterface) UIConsoleStillShow(id uint32) (bool, error) {
+	return false, errors.New("the display is not available")
+}
+
 func (e *EmptyNativeInterface) UIGetCurrentScreen() string { return "" }
 
 func (e *EmptyNativeInterface) DoNotUseThisIsForCrashTestingOnly() {}

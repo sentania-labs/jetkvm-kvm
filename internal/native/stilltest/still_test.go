@@ -148,12 +148,57 @@ func TestStillOfAFrameBelow720LinesUsesBT601(t *testing.T) {
 }
 
 func TestStillOfAnOddWidthStaysInsideTheFrame(t *testing.T) {
-	// The last pixel of an odd width has half a pixel pair; the bytes
-	// after it are white and must not color it.
-	still := sample(picture(1365, 768, 1365*2, uniform(black)), 1365*2, 1365, 768)
-	for i, pixel := range still {
-		if pixel != 0 {
-			t.Fatalf("pixel %d,%d is %#04x, want black", i%stillWidth, i/stillWidth, pixel)
+	// The last pixel of an odd width has half a pixel pair. Each row
+	// begins with red, so a read past the end of a row would color the
+	// right edge, and the frame ends where memory cannot be read, so a
+	// read past the last row stops the test.
+	const width, height = 1365, 768
+	frame := picture(width, height, width*2, func(x, _ int) yuv {
+		if x < 2 {
+			return red709
+		}
+		return black
+	})
+	still, ok := sampleGuarded(frame, width*2, width, height)
+	if !ok {
+		t.Fatal("the sampler refused a frame that fits")
+	}
+	for y := range stillHeight {
+		if pixel := still[y*stillWidth+stillWidth-1]; pixel != 0 {
+			t.Fatalf("pixel %d,%d is %#04x, want black", stillWidth-1, y, pixel)
+		}
+	}
+	if pixel := still[84*stillWidth]; rgb(pixel)[0] == 0 {
+		t.Fatalf("pixel 0,84 is %#04x, want some red", pixel)
+	}
+}
+
+func TestStillReadsNoByteAfterTheLastPixel(t *testing.T) {
+	// The capture buffer has rows of 1928 pixels for a width of 1920; the
+	// last row ends with its last pixel.
+	const width, height, stride = 1920, 1080, 1928 * 2
+	whole := picture(width, height, stride, uniform(white))
+	fits := whole[:(height-1)*stride+width*2]
+	still, ok := sampleGuarded(fits, stride, width, height)
+	if !ok {
+		t.Fatal("the sampler refused a frame that fits")
+	}
+	expectPixel(t, still, 299, 167, rgbWhite)
+
+	for name, short := range map[string][]byte{
+		"one byte short":   fits[:len(fits)-1],
+		"one row short":    fits[:len(fits)-stride],
+		"half the picture": fits[:len(fits)/2],
+		"one byte":         fits[:1],
+	} {
+		still, ok := sampleGuarded(short, stride, width, height)
+		if ok {
+			t.Errorf("%s: the sampler took a frame that does not fit", name)
+		}
+		for _, pixel := range still {
+			if pixel != 0 {
+				t.Fatalf("%s: the still is not black", name)
+			}
 		}
 	}
 }
@@ -179,47 +224,121 @@ func TestStillIsBlackForAFrameItCannotRead(t *testing.T) {
 	}
 }
 
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out: %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestStillGoesFromTheCaptureToTheCallerAndThenToTheDisplay(t *testing.T) {
 	frame := picture(1280, 720, 1280*2, uniform(white))
 
-	if _, _, ok := take(20); ok {
+	if got := take(20); got.ok {
 		t.Fatal("a still came without a frame")
 	}
 	if wanted() {
 		t.Fatal("a still is wanted after the caller gave up")
 	}
-	offer(frame, 1280*2, 1280, 720)
-	if _, ok := fetch(); ok {
-		t.Fatal("the display got a still that nobody asked for")
-	}
 
-	type taken struct {
-		width, height int
-		ok            bool
-	}
 	done := make(chan taken, 1)
-	go func() {
-		width, height, ok := take(5000)
-		done <- taken{width, height, ok}
-	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for !wanted() {
-		if time.Now().After(deadline) {
-			t.Fatal("the caller never asked for a still")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	go func() { done <- take(5000) }()
+	waitFor(t, "the caller never asked for a still", wanted)
 	offer(frame, 1280*2, 1280, 720)
-	if got := <-done; got != (taken{1280, 720, true}) {
-		t.Fatalf("the caller got %+v, want a still of 1280x720", got)
+	first := <-done
+	if !first.ok || first.id == 0 || first.width != 1280 || first.height != 720 {
+		t.Fatalf("the caller got %+v, want a still of 1280x720 with a number", first)
 	}
 
-	still, ok := fetch()
+	// A frame that nobody asked for makes no still.
+	offer(picture(1280, 720, 1280*2, uniform(red709)), 1280*2, 1280, 720)
+	if _, ok := show(0); ok {
+		t.Fatal("the display got a still without a number")
+	}
+	still, ok := show(first.id)
 	if !ok {
 		t.Fatal("the display got no still")
 	}
 	expectPixel(t, still, 150, 84, rgbWhite)
-	if _, ok := fetch(); ok {
-		t.Fatal("the display got the same still twice")
+
+	// A later still replaces it: the display cannot show the old number.
+	go func() { done <- take(5000) }()
+	waitFor(t, "the caller never asked for a second still", wanted)
+	offer(picture(1280, 720, 1280*2, uniform(red709)), 1280*2, 1280, 720)
+	second := <-done
+	if !second.ok || second.id == first.id {
+		t.Fatalf("the second still is %+v, the first was %+v", second, first)
 	}
+	if _, ok := show(first.id); ok {
+		t.Fatal("the display showed a still that a later one has replaced")
+	}
+	still, ok = show(second.id)
+	if !ok {
+		t.Fatal("the display got no second still")
+	}
+	expectPixel(t, still, 150, 84, rgbRed)
+}
+
+func TestStillOfAFrameThatDoesNotFitIsNotHandedOver(t *testing.T) {
+	frame := picture(1280, 720, 1280*2, uniform(white))
+	done := make(chan taken, 1)
+	go func() { done <- take(300) }()
+	waitFor(t, "the caller never asked for a still", wanted)
+	offer(frame[:len(frame)-1], 1280*2, 1280, 720)
+	if got := <-done; got.ok {
+		t.Fatalf("the caller got %+v from a frame that does not fit", got)
+	}
+}
+
+func TestStillIsForTheCallerThatWaitedWhenTheSamplingBegan(t *testing.T) {
+	white720 := picture(1280, 720, 1280*2, uniform(white))
+	red720 := picture(1280, 720, 1280*2, uniform(red709))
+
+	// The capture thread samples a frame for a first caller and is held
+	// before the hand-over. The first caller gives up meanwhile.
+	holdOffers(true)
+	t.Cleanup(func() { holdOffers(false) })
+	first := make(chan taken, 1)
+	go func() { first <- take(200) }()
+	waitFor(t, "the first caller never asked for a still", wanted)
+	offered := make(chan struct{})
+	go func() {
+		offer(white720, 1280*2, 1280, 720)
+		close(offered)
+	}()
+	waitFor(t, "the capture never sampled", offerIsHeld)
+	if got := <-first; got.ok {
+		t.Fatalf("the first caller got %+v while the capture was held", got)
+	}
+
+	// A second caller comes. The frame that was sampled for the first
+	// caller is older than its request and must not answer it.
+	second := make(chan taken, 1)
+	go func() { second <- take(5000) }()
+	waitFor(t, "the second caller never asked for a still", wanted)
+	holdOffers(false)
+	<-offered
+	select {
+	case got := <-second:
+		t.Fatalf("the second caller got %+v from the frame of the first", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if !wanted() {
+		t.Fatal("the second caller no longer waits for a still")
+	}
+
+	offer(red720, 1280*2, 1280, 720)
+	got := <-second
+	if !got.ok {
+		t.Fatal("the second caller got no still from the next frame")
+	}
+	still, ok := show(got.id)
+	if !ok {
+		t.Fatal("the display got no still")
+	}
+	expectPixel(t, still, 150, 84, rgbRed)
 }

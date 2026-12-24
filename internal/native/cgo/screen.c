@@ -123,8 +123,9 @@ void lvgl_init(u_int16_t rotation) {
     log_info("ui initalized");
 }
 
-// The picture of the console page. The capture thread makes a still and
-// this thread, which is the one that runs LVGL, puts it into the image.
+// The picture of the console page. The capture thread makes a still. It
+// comes into the image only when the app asks for it by its number, in a
+// call that is serialized with the other calls into LVGL.
 static uint16_t console_still_pixels[CONSOLE_STILL_PIXELS];
 static const lv_image_dsc_t console_still_image = {
     .header.magic = LV_IMAGE_HEADER_MAGIC,
@@ -137,16 +138,16 @@ static const lv_image_dsc_t console_still_image = {
     .data = (const uint8_t *)console_still_pixels,
 };
 
-static void console_still_tick(void) {
-    if (objects.console_image == NULL || !console_still_fetch(console_still_pixels)) {
-        return;
+bool lvgl_console_still_show(uint32_t id) {
+    if (objects.console_image == NULL || !console_still_copy(id, console_still_pixels)) {
+        return false;
     }
     lv_image_set_src(objects.console_image, &console_still_image);
     lv_obj_invalidate(objects.console_image);
+    return true;
 }
 
 uint32_t lvgl_tick(void) {
-    console_still_tick();
     uint32_t wait_ms = lv_timer_handler();
     ui_tick();
     return wait_ms;

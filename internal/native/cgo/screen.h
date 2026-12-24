@@ -10,6 +10,14 @@ void lvgl_set_indev_handler(indev_handler_t *handler);
 void lvgl_init(u_int16_t rotation);
 uint32_t lvgl_tick(void);
 
+/**
+ * @brief Put a still of the capture into the picture of the console page
+ *
+ * @param id The number of the still, as console_still_take gave it
+ * @return true if the picture holds the still; false if a later still has replaced it
+ */
+bool lvgl_console_still_show(uint32_t id);
+
 void lvgl_set_rotation(lv_display_t *disp, u_int16_t rotation);
 
 /**
