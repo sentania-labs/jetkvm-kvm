@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include "video.h"
 #include "video_ring.h"
+#include "console_still.h"
 #include "screen.h"
 #include "edid.h"
 #include "ctrl.h"
@@ -449,6 +450,12 @@ char *jetkvm_video_log_status() {
 
 int jetkvm_video_snapshot(const jetkvm_video_snapshot_request_t *request, jetkvm_video_snapshot_result_t *result) {
     return video_snapshot(request, result);
+}
+
+int jetkvm_video_console_still(int timeout_ms, uint32_t *source_width, uint32_t *source_height) {
+    return console_still_take(timeout_ms, source_width, source_height) == CONSOLE_STILL_OK
+        ? JETKVM_VIDEO_CONSOLE_STILL_OK
+        : JETKVM_VIDEO_CONSOLE_STILL_NO_FRAME;
 }
 
 void jetkvm_video_set_jpeg_stream(bool enabled, uint32_t fps, uint32_t quality) {

@@ -34,6 +34,13 @@ var (
 	ErrSnapshotNoFrame = errors.New("the video capture has no frame")
 )
 
+// ConsoleStill is a still that the capture put on the console page of the
+// built-in display. The pixels stay in the native process.
+type ConsoleStill struct {
+	SourceWidth  int
+	SourceHeight int
+}
+
 type JPEGStream struct {
 	Enabled bool
 	FPS     int

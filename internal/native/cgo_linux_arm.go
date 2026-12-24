@@ -254,6 +254,14 @@ func videoSnapshot(opts SnapshotOptions) (*Snapshot, error) {
 	return snapshot, nil
 }
 
+func videoConsoleStill(timeout time.Duration) (*ConsoleStill, error) {
+	var width, height C.uint32_t
+	if C.jetkvm_video_console_still(C.int(timeout.Milliseconds()), &width, &height) != C.JETKVM_VIDEO_CONSOLE_STILL_OK {
+		return nil, ErrSnapshotNoFrame
+	}
+	return &ConsoleStill{SourceWidth: int(width), SourceHeight: int(height)}, nil
+}
+
 func videoSetJPEGStream(stream JPEGStream) {
 	C.jetkvm_video_set_jpeg_stream(C.bool(stream.Enabled), C.uint32_t(stream.FPS), C.uint32_t(stream.Quality))
 }

@@ -1,6 +1,9 @@
 package native
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 type EmptyNativeInterface struct {
 }
@@ -60,6 +63,10 @@ func (e *EmptyNativeInterface) VideoStart() error {
 }
 
 func (e *EmptyNativeInterface) VideoSnapshot(opts SnapshotOptions) (*Snapshot, error) {
+	return nil, errors.New("video is not available")
+}
+
+func (e *EmptyNativeInterface) VideoConsoleStill(timeout time.Duration) (*ConsoleStill, error) {
 	return nil, errors.New("video is not available")
 }
 
@@ -129,5 +136,7 @@ func (e *EmptyNativeInterface) UpdateLabelAndChangeVisibility(objName string, ne
 func (e *EmptyNativeInterface) SwitchToScreenIf(screenName string, shouldSwitch []string) {}
 
 func (e *EmptyNativeInterface) SwitchToScreenIfDifferent(screenName string) {}
+
+func (e *EmptyNativeInterface) UIGetCurrentScreen() string { return "" }
 
 func (e *EmptyNativeInterface) DoNotUseThisIsForCrashTestingOnly() {}

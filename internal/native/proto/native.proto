@@ -25,6 +25,7 @@ service NativeService {
   rpc VideoRequestKeyframe(Empty) returns (Empty);
   rpc VideoSnapshot(VideoSnapshotRequest) returns (VideoSnapshotResponse);
   rpc VideoSetJPEGStream(VideoSetJPEGStreamRequest) returns (Empty);
+  rpc VideoConsoleStill(VideoConsoleStillRequest) returns (VideoConsoleStillResponse);
 
   // UI methods
   rpc GetLVGLVersion(Empty) returns (GetLVGLVersionResponse);
@@ -46,6 +47,7 @@ service NativeService {
   rpc UpdateLabelAndChangeVisibility(UpdateLabelAndChangeVisibilityRequest) returns (Empty);
   rpc SwitchToScreenIf(SwitchToScreenIfRequest) returns (Empty);
   rpc SwitchToScreenIfDifferent(SwitchToScreenIfDifferentRequest) returns (Empty);
+  rpc UIGetCurrentScreen(Empty) returns (UIGetCurrentScreenResponse);
 
   // Testing
   rpc DoNotUseThisIsForCrashTestingOnly(Empty) returns (Empty);
@@ -137,6 +139,15 @@ message VideoSetJPEGStreamRequest {
   int32 quality = 3;
 }
 
+message VideoConsoleStillRequest {
+  int32 timeout_ms = 1;
+}
+
+message VideoConsoleStillResponse {
+  int32 source_width = 1;
+  int32 source_height = 2;
+}
+
 message GetLVGLVersionResponse {
   string version = 1;
 }
@@ -160,6 +171,10 @@ message UIObjShowResponse {
 message UISetVarRequest {
   string name = 1;
   string value = 2;
+}
+
+message UIGetCurrentScreenResponse {
+  string screen = 1;
 }
 
 message UIGetVarRequest {

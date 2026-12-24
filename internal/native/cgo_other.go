@@ -4,6 +4,7 @@ package native
 
 import (
 	"errors"
+	"time"
 )
 
 var errNotSupported = errors.New("native: the C bridge is available only on linux/arm")
@@ -111,6 +112,10 @@ func videoGetStreamingStatus() VideoStreamingStatus {
 }
 
 func videoSnapshot(opts SnapshotOptions) (*Snapshot, error) {
+	return nil, errNotSupported
+}
+
+func videoConsoleStill(timeout time.Duration) (*ConsoleStill, error) {
 	return nil, errNotSupported
 }
 

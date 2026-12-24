@@ -73,7 +73,23 @@ void action_reset_config_screen_gesture(lv_event_t * e) {
 }
 
 void action_home_screen_gesture(lv_event_t * e) {
-    handle_gesture_screen_switch(e, LV_DIR_LEFT, SCREEN_ID_MENU_SCREEN);
+    if (handle_gesture_screen_switch(e, LV_DIR_LEFT, SCREEN_ID_MENU_SCREEN)) {
+        return;
+    }
+    if (lv_event_get_code(e) != LV_EVENT_GESTURE || lv_indev_get_gesture_dir(lv_indev_get_act()) != LV_DIR_RIGHT) {
+        return;
+    }
+    // The app knows if the console page is turned on, and opens it.
+    lv_indev_wait_release(lv_indev_get_act());
+    ui_call_rpc_handler("openConsolePage", NULL);
+}
+
+void action_console_screen_gesture(lv_event_t * e) {
+    if (lv_event_get_code(e) != LV_EVENT_GESTURE || lv_indev_get_gesture_dir(lv_indev_get_act()) != LV_DIR_LEFT) {
+        return;
+    }
+    lv_indev_wait_release(lv_indev_get_act());
+    handle_gesture_main_screen_switch(e, LV_DIR_LEFT);
 }
 
 void action_about_screen_gesture(lv_event_t * e) {

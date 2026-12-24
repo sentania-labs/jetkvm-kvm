@@ -10,6 +10,7 @@
 #include "ui/ui.h"
 #include "ui_index.h"
 #include "ctrl.h"
+#include "console_still.h"
 
 // #define DISP_BUF_SIZE (300 * 240 * 2)
 // static lv_color_t buf[DISP_BUF_SIZE];
@@ -57,6 +58,21 @@ static void apply_touch_calibration(void) {
     }
 }
 
+// The header, the message and the footer of the console page keep the side
+// padding of the other pages; the still between them takes the whole width.
+static void apply_console_page_padding(void) {
+    lv_obj_t *padded[] = {objects.console_header, objects.console_message, objects.console_footer};
+    int32_t left = current_rotation == 90 ? 24 : 44;
+    int32_t right = current_rotation == 90 ? 44 : 24;
+    for (size_t i = 0; i < sizeof(padded) / sizeof(padded[0]); i++) {
+        if (padded[i] == NULL) {
+            continue;
+        }
+        lv_obj_set_style_pad_left(padded[i], left, LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_set_style_pad_right(padded[i], right, LV_PART_MAIN | LV_STATE_DEFAULT);
+    }
+}
+
 static void evdev_discovery_cb(lv_indev_t *indev, lv_evdev_type_t type, void *user_data) {
     LV_UNUSED(user_data);
 
@@ -100,13 +116,37 @@ void lvgl_init(u_int16_t rotation) {
     log_trace("initalizing ui");
 
     ui_init();
+    apply_console_page_padding();
 
     ui_set_rpc_handler((jetkvm_rpc_handler_t *)jetkvm_call_rpc_handler);
 
     log_info("ui initalized");
 }
 
+// The picture of the console page. The capture thread makes a still and
+// this thread, which is the one that runs LVGL, puts it into the image.
+static uint16_t console_still_pixels[CONSOLE_STILL_PIXELS];
+static const lv_image_dsc_t console_still_image = {
+    .header.magic = LV_IMAGE_HEADER_MAGIC,
+    .header.cf = LV_COLOR_FORMAT_RGB565,
+    .header.flags = 0,
+    .header.w = CONSOLE_STILL_WIDTH,
+    .header.h = CONSOLE_STILL_HEIGHT,
+    .header.stride = CONSOLE_STILL_WIDTH * 2,
+    .data_size = sizeof(console_still_pixels),
+    .data = (const uint8_t *)console_still_pixels,
+};
+
+static void console_still_tick(void) {
+    if (objects.console_image == NULL || !console_still_fetch(console_still_pixels)) {
+        return;
+    }
+    lv_image_set_src(objects.console_image, &console_still_image);
+    lv_obj_invalidate(objects.console_image);
+}
+
 uint32_t lvgl_tick(void) {
+    console_still_tick();
     uint32_t wait_ms = lv_timer_handler();
     ui_tick();
     return wait_ms;
@@ -131,6 +171,7 @@ void lvgl_set_rotation(lv_display_t *disp_ref, u_int16_t rotation) {
 
     current_rotation = rotation;
     apply_touch_calibration();
+    apply_console_page_padding();
 
     lv_style_t *flex_screen_style = ui_get_style("flex_screen");
     if (flex_screen_style == NULL) {

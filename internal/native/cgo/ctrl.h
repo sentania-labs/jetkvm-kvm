@@ -95,6 +95,11 @@ typedef struct
 
 int jetkvm_video_snapshot(const jetkvm_video_snapshot_request_t *request, jetkvm_video_snapshot_result_t *result);
 
+#define JETKVM_VIDEO_CONSOLE_STILL_OK 0
+#define JETKVM_VIDEO_CONSOLE_STILL_NO_FRAME -1
+
+int jetkvm_video_console_still(int timeout_ms, uint32_t *source_width, uint32_t *source_height);
+
 #define JETKVM_VIDEO_JPEG_MAX_BYTES (1920 * 1080)
 
 void jetkvm_video_set_jpeg_stream(bool enabled, uint32_t fps, uint32_t quality);

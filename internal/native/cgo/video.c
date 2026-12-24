@@ -30,6 +30,7 @@
 #include <sys/socket.h>
 #include "video.h"
 #include "video_ring.h"
+#include "console_still.h"
 #include "ctrl.h"
 #include "log.h"
 
@@ -922,6 +923,24 @@ static void snapshot_serve(int fd, const VIDEO_FRAME_INFO_S *source, uint32_t wi
         pthread_cond_signal(&snapshot_cond);
     }
     pthread_mutex_unlock(&snapshot_mutex);
+}
+
+// The still of the console page: sampled here from the capture buffer, with
+// no copy of the frame and no encoder.
+static void console_still_serve(int fd, const VIDEO_FRAME_INFO_S *source, uint32_t width, uint32_t height)
+{
+    if (!console_still_wanted())
+        return;
+    const uint8_t *src = RK_MPI_MB_Handle2VirAddr(source->stVFrame.pMbBlk);
+    if (src == NULL)
+        return;
+    uint32_t src_stride = (capture_stride_px >= width ? capture_stride_px : width) * 2;
+
+    struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+    ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+    console_still_offer(src, src_stride, width, height);
+    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+    ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
 }
 
 int video_snapshot(const jetkvm_video_snapshot_request_t *request, jetkvm_video_snapshot_result_t *result)
@@ -1832,6 +1851,7 @@ static void *run_video_stream_body(void *arg)
             }
             snapshot_serve(tmp_plane.m.fd, &stFrame, width, height);
             jpeg_stream_serve(&stFrame, width, height);
+            console_still_serve(tmp_plane.m.fd, &stFrame, width, height);
 
             if (ioctl(video_dev_fd, VIDIOC_QBUF, &buf) < 0)
                 log_error("failure VIDIOC_QBUF: %s", strerror(errno));

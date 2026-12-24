@@ -650,12 +650,12 @@ func (p *NativeProxy) Stop() error {
 	return nil
 }
 
-func zeroValue[V string | bool | float64 | int | *Snapshot]() V {
+func zeroValue[V string | bool | float64 | int | *Snapshot | *ConsoleStill]() V {
 	var v V
 	return v
 }
 
-func nativeProxyClientExec[K comparable, V string | bool | float64 | int | *Snapshot](p *NativeProxy, fn func(*GRPCClient) (V, error)) (V, error) {
+func nativeProxyClientExec[K comparable, V string | bool | float64 | int | *Snapshot | *ConsoleStill](p *NativeProxy, fn func(*GRPCClient) (V, error)) (V, error) {
 	p.clientMu.RLock()
 	defer p.clientMu.RUnlock()
 
@@ -766,6 +766,12 @@ func (p *NativeProxy) VideoStart() error {
 func (p *NativeProxy) VideoSnapshot(opts SnapshotOptions) (*Snapshot, error) {
 	return nativeProxyClientExec[*Snapshot](p, func(client *GRPCClient) (*Snapshot, error) {
 		return client.VideoSnapshot(opts)
+	})
+}
+
+func (p *NativeProxy) VideoConsoleStill(timeout time.Duration) (*ConsoleStill, error) {
+	return nativeProxyClientExec[*ConsoleStill](p, func(client *GRPCClient) (*ConsoleStill, error) {
+		return client.VideoConsoleStill(timeout)
 	})
 }
 
@@ -889,6 +895,13 @@ func (p *NativeProxy) SwitchToScreenIfDifferent(screenName string) {
 		client.SwitchToScreenIfDifferent(screenName)
 		return nil
 	})
+}
+
+func (p *NativeProxy) UIGetCurrentScreen() string {
+	screen, _ := nativeProxyClientExec[string](p, func(client *GRPCClient) (string, error) {
+		return client.UIGetCurrentScreen(), nil
+	})
+	return screen
 }
 
 func (p *NativeProxy) DoNotUseThisIsForCrashTestingOnly() {

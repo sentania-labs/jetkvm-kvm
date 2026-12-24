@@ -155,6 +155,11 @@ func (n *Native) SwitchToScreenIf(screenName string, shouldSwitch []string) {
 	uiSwitchToScreen(screenName)
 }
 
+// UIGetCurrentScreen returns the name of the screen that is shown
+func (n *Native) UIGetCurrentScreen() string {
+	return uiGetCurrentScreen()
+}
+
 // SwitchToScreenIfDifferent switches to the screen if the screen name is different from the current screen
 func (n *Native) SwitchToScreenIfDifferent(screenName string) {
 	n.SwitchToScreenIf(screenName, []string{})
