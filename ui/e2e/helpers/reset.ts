@@ -30,6 +30,7 @@ export function registerResetCleanup(): void {
         ["getBacklightSettings", "setBacklightSettings", "params"],
         ["getDisplaySchedule", "setDisplaySchedule", "params"],
         ["getDisplayRotation", "setDisplayRotation", "params"],
+        ["getConsolePage", "setConsolePage", "params"],
         ["getVideoCodecPreference", "setVideoCodecPreference", "codec"],
         ["getStreamQualityFactor", "setStreamQualityFactor", "factor"],
         ["getKeyboardLayout", "setKeyboardLayout", "layout"],
