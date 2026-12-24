@@ -29,10 +29,10 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are eight. `0002` needs `0001`, `0003` needs PR 1944 from
+Today there are nine. `0002` needs `0001`, `0003` needs PR 1944 from
 `overlay-prs.txt`, `0004` needs `0003`, `0005` needs `0003` and `0004`,
-`0006` needs `0002`, `0003` and `0004`, and `0007` needs `0006`; apart from
-that each is droppable on its own.
+`0006` needs `0002`, `0003` and `0004`, `0007` needs `0006`, and `0009` needs
+`0008`; apart from that each is droppable on its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -165,6 +165,48 @@ possible now` at debug and costs no attempt. This patch is untested on
 hardware: it is covered by Go tests that run the real poller against a fake
 gadget and a fake clock, and the remote-agent test for it
 (`ra-usb-enumeration-recovery.spec.ts`) was retimed but not run.
+
+`0009` rebinds the USB controller when a soft reconnect leaves the pull-up
+off, and when the cable reads as a charger for a while. In `not attached` the
+watchdog cycles the pull-up every 5 seconds. The controller can fail to start
+(`failed to enable ep0out` in the kernel log) while the kernel accepts the
+request, and upstream's rebinds need the cable detection to report a data
+host, so a device whose detection reads a charger (DCP) with a computer on
+the cable was never rebound and stayed invisible to it. With the patch every
+soft reconnect reads the pull-up (DCTL bit 31 in the controller's debugfs
+register dump) 100 ms after the connect, and the watchdog rebinds when it is
+still off. A cable that reads as a charger on every poll for 60 seconds in
+`not attached` gets a rebind too. A register dump that cannot be read changes
+nothing. The limits:
+
+- For these rebinds without a confirmed host: one per 5 minutes and three
+  controller rebinds in total, then one warning and no more. A step that has
+  to rebind twice counts two, and a bind that fails counts. They come back
+  when the gadget stayed `configured` for 60 seconds, or when a cable reading
+  that differs from the last steady one has held for 60 seconds. A cable read
+  that fails or flickers restores nothing.
+- Each of them also counts against the six per hour of `0008`, from the same
+  count of what the controller did, and is cut to what the smaller of the two
+  limits has left. With the hourly limit used up none is made.
+- None is made while a virtual medium is mounted or cannot be read, with USB
+  emulation off, once a host has begun to enumerate the gadget, or when a
+  deliberate USB change started after the attempt was admitted. These are
+  checked under the locks that cover the rebind, by the same guard as in
+  `0008`. No full reconfigure follows such a rebind.
+- The watchdog's rebinds for a confirmed data host are as upstream and under
+  the hourly limit only. A soft reconnect of the stuck recovery (`0008`) that
+  leaves the pull-up off goes straight to that recovery's rebind.
+
+In the log: `no USB host session; rebound USB device controller` at info, with
+`reason` (`pull-up is still off after soft reconnect` or `no session while the
+cable reads as a charger`) and `rebinds`; `USB is still not attached after the
+permitted controller rebinds; no more until USB stays configured or the cable
+state changes` once at warn; `failed to rebind USB device controller` at warn;
+`not rebinding USB device controller` at debug, with what stopped it. The
+cable detection is now read on every 500 ms poll, and every soft reconnect
+takes 100 ms longer. This patch is untested on hardware. In particular nobody
+has confirmed on a device that the pull-up bit reads off after an `ep0out`
+failure, or that a rebind then brings the computer back.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the

@@ -1,0 +1,1981 @@
+From 6d6e54942f60ee35e158edc1ede7a1ee7c5f76ee Mon Sep 17 00:00:00 2001
+From: overlay-build <overlay-build@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:14:41 -0600
+Subject: [PATCH] fix(usb): rebind when a soft reconnect leaves the pull-up off
+
+While the gadget is "not attached", the poller cycles the pull-up every 5 seconds. The controller can fail to start ("failed to enable ep0out" in the kernel log) while the soft_connect write succeeds, so the fallback to a controller rebind never ran. The rebinds that exist need extcon to report a data host; a device whose extcon read DCP with a computer on the cable was therefore never rebound and stayed invisible to the host.
+
+A soft reconnect now reads the pull-up (DCTL bit 31) 100 ms after the connect and returns ErrPullupDown when it is still off. A register dump that cannot be read changes nothing. A cable that reads as a charger on every poll for 60 seconds in "not attached" also counts as a possible host. The cable is read once per poll, for this rule and for the stuck rule, and on the polls that find the recovery gate taken too.
+
+Both cases share one limit for rebinds without a confirmed host, because every dwc3 rebind costs kernel memory (#1910): one rebind per 5 minutes and 3 controller rebinds in total, then one warning. They come back when the gadget has stayed configured for 60 seconds, or when a cable reading that differs from the last steady one has held for 60 seconds. A cable read that fails or flickers restores nothing.
+
+These rebinds go through the same step as every other recovery rebind, so there is one count of what the controller really did, including the second rebind after a missing HID chardev and binds that failed. Each of them is charged to the limit above and to the rebind budget of all recovery paths, and is cut to what the smaller of the two has left. No full reconfigure follows such a rebind. The watchdog's rebinds for a confirmed host stay under the rebind budget alone.
+
+The step's guard gains one check and is used as before: the USB state and the mounted medium are read under the lock that covers the rebind, and USB emulation and the recovery timer under the lock that a disable request and a deliberate reconfiguration take. A gadget that a host has started to enumerate, a mounted or unreadable medium, USB emulation that is off and a reconfiguration that started after the attempt was admitted all stop the rebind. The watchdog's other steps in "not attached" check the timer the same way.
+---
+ internal/usbgadget/consts.go                  |  11 +-
+ internal/usbgadget/host_present.go            |  63 ++-
+ internal/usbgadget/host_present_test.go       |  61 +++
+ internal/usbgadget/recovery.go                | 145 +++++++
+ internal/usbgadget/recovery_guard_test.go     |  15 +-
+ internal/usbgadget/udc.go                     | 103 +++--
+ internal/usbgadget/udc_test.go                | 246 +++++++++++-
+ .../unverified_host_recovery_test.go          | 234 +++++++++++
+ usb.go                                        | 159 ++++++--
+ usb_recovery_test.go                          |  95 ++++-
+ usb_unverified_host_test.go                   | 369 ++++++++++++++++++
+ 11 files changed, 1436 insertions(+), 65 deletions(-)
+ create mode 100644 internal/usbgadget/unverified_host_recovery_test.go
+ create mode 100644 usb_unverified_host_test.go
+
+diff --git a/internal/usbgadget/consts.go b/internal/usbgadget/consts.go
+index 90541197..bca372e3 100644
+--- a/internal/usbgadget/consts.go
++++ b/internal/usbgadget/consts.go
+@@ -2,9 +2,16 @@ package usbgadget
+ 
+ import "time"
+ 
+-const dwc3Path = "/sys/bus/platform/drivers/dwc3"
++// Variables so that tests can point them at a temporary directory.
++var (
++	dwc3Path     = "/sys/bus/platform/drivers/dwc3"
++	udcClassPath = "/sys/class/udc"
++	usbDebugPath = "/sys/kernel/debug/usb"
++	// hidgDevicePath is the chardev used to verify HID function health after rebind.
++	hidgDevicePath = "/dev/hidg0"
+ 
+-const udcClassPath = "/sys/class/udc"
++	udcSleep = time.Sleep
++)
+ 
+ // Leave room for host polling and scheduler delays while the previous HID
+ // report is pending. A 10 ms deadline drops reports during ordinary bursts.
+diff --git a/internal/usbgadget/host_present.go b/internal/usbgadget/host_present.go
+index 7f15c8fc..e0d572b9 100644
+--- a/internal/usbgadget/host_present.go
++++ b/internal/usbgadget/host_present.go
+@@ -31,9 +31,42 @@ func readSysfsSmall(filePath string, buf []byte) (int, error) {
+ }
+ 
+ func (u *UsbGadget) IsUsbHostPresent() (present bool, known bool) {
++	payload, ok := readUsbPhyExtconState()
++	if !ok {
++		return false, false
++	}
++	return extconHostState(payload)
++}
++
++// USBCableReading is what the PHY reports about the cable at one moment.
++type USBCableReading struct {
++	// Known is false when the read failed or named no cable type.
++	Known       bool
++	HostPresent bool
++	// Charger: the PHY classified the cable as a dedicated charger. It has
++	// been seen to report this with a computer on the cable, so it does not
++	// prove that no host is there.
++	Charger bool
++}
++
++// UsbCable classifies the cable from a single read.
++func (u *UsbGadget) UsbCable() USBCableReading {
++	payload, ok := readUsbPhyExtconState()
++	if !ok {
++		return USBCableReading{}
++	}
++	return extconCableReading(payload)
++}
++
++func extconCableReading(payload string) USBCableReading {
++	hostPresent, known := extconHostState(payload)
++	return USBCableReading{Known: known, HostPresent: hostPresent, Charger: extconChargerState(payload)}
++}
++
++func readUsbPhyExtconState() (string, bool) {
+ 	statePath := findUsbPhyExtconStatePath()
+ 	if statePath == "" {
+-		return false, false
++		return "", false
+ 	}
+ 
+ 	var buf [256]byte
+@@ -46,10 +79,34 @@ func (u *UsbGadget) IsUsbHostPresent() (present bool, known bool) {
+ 			extconCachedPath = ""
+ 		}
+ 		extconCacheMu.Unlock()
+-		return false, false
++		return "", false
+ 	}
+ 
+-	return extconHostState(string(buf[:n]))
++	return string(buf[:n]), true
++}
++
++// extconChargerState reports a DCP reading without a data host cable. The
++// PHY detects the charger type when VBUS appears, so DCP=1 also means that
++// the cable supplies power.
++func extconChargerState(payload string) bool {
++	charger := false
++	for line := range strings.SplitSeq(payload, "\n") {
++		key, val, ok := strings.Cut(strings.TrimSpace(line), "=")
++		if !ok {
++			continue
++		}
++		enabled, err := strconv.Atoi(strings.TrimSpace(val))
++		if err != nil || enabled == 0 {
++			continue
++		}
++		switch key {
++		case "USB-HOST", "SDP", "CDP":
++			return false
++		case "DCP":
++			charger = true
++		}
++	}
++	return charger
+ }
+ 
+ func extconHostState(payload string) (hostPresent bool, known bool) {
+diff --git a/internal/usbgadget/host_present_test.go b/internal/usbgadget/host_present_test.go
+index 3370e2c8..b807954f 100644
+--- a/internal/usbgadget/host_present_test.go
++++ b/internal/usbgadget/host_present_test.go
+@@ -88,6 +88,29 @@ func TestExtconHostState(t *testing.T) {
+ 	}
+ }
+ 
++func TestExtconChargerState(t *testing.T) {
++	tests := []struct {
++		name    string
++		payload string
++		want    bool
++	}{
++		{"charger", "USB=1\nUSB-HOST=0\nUSB_VBUS_EN=1\nSDP=0\nCDP=0\nDCP=1\nSLOW-CHARGER=0\n", true},
++		{"data host", "USB=1\nUSB-HOST=0\nUSB_VBUS_EN=1\nSDP=1\nCDP=0\nDCP=0\nSLOW-CHARGER=0\n", false},
++		{"charger and data host", "USB-HOST=1\nSDP=0\nDCP=1\n", false},
++		{"slow charger", "USB=1\nSDP=0\nDCP=0\nSLOW-CHARGER=1\n", false},
++		{"no cable", "USB=0\nUSB-HOST=0\nSDP=0\nCDP=0\nDCP=0\n", false},
++		{"malformed value", "DCP=notanumber\n", false},
++		{"empty payload", "", false},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			if got := extconChargerState(tt.payload); got != tt.want {
++				t.Fatalf("extconChargerState(%q) = %v, want %v", tt.payload, got, tt.want)
++			}
++		})
++	}
++}
++
+ func writeExtconFixture(t *testing.T, root string, device string, name string, state string) {
+ 	t.Helper()
+ 	dir := filepath.Join(root, device)
+@@ -128,6 +151,20 @@ func TestIsUsbHostPresent(t *testing.T) {
+ 		}
+ 	})
+ 
++	t.Run("charger", func(t *testing.T) {
++		root := t.TempDir()
++		writeExtconFixture(t, root, "extcon0", "ff3e0000.usb2-phy", "USB=1\nUSB-HOST=0\nSDP=0\nDCP=1\n")
++		extconClassPath = root
++
++		gadget := &UsbGadget{}
++		if present, known := gadget.IsUsbHostPresent(); !known || present {
++			t.Fatalf("IsUsbHostPresent() = (%v, %v), want (false, true)", present, known)
++		}
++		if got, want := gadget.UsbCable(), (USBCableReading{Known: true, Charger: true}); got != want {
++			t.Fatalf("UsbCable() = %+v, want %+v", got, want)
++		}
++	})
++
+ 	t.Run("no extcon class", func(t *testing.T) {
+ 		extconClassPath = filepath.Join(t.TempDir(), "does-not-exist")
+ 
+@@ -135,6 +172,9 @@ func TestIsUsbHostPresent(t *testing.T) {
+ 		if known || present {
+ 			t.Fatalf("IsUsbHostPresent() = (%v, %v), want (false, false)", present, known)
+ 		}
++		if got := (&UsbGadget{}).UsbCable(); got != (USBCableReading{}) {
++			t.Fatalf("UsbCable() = %+v, want the zero reading", got)
++		}
+ 	})
+ 
+ 	t.Run("unrelated extcon devices are ignored", func(t *testing.T) {
+@@ -148,3 +188,24 @@ func TestIsUsbHostPresent(t *testing.T) {
+ 		}
+ 	})
+ }
++
++func TestExtconCableReading(t *testing.T) {
++	tests := []struct {
++		name    string
++		payload string
++		want    USBCableReading
++	}{
++		{"data host", "USB=1\nUSB-HOST=0\nSDP=1\nCDP=0\nDCP=0\n", USBCableReading{Known: true, HostPresent: true}},
++		{"charger", "USB=1\nUSB-HOST=0\nSDP=0\nCDP=0\nDCP=1\n", USBCableReading{Known: true, Charger: true}},
++		{"charger and data host", "USB-HOST=1\nSDP=0\nDCP=1\n", USBCableReading{Known: true, HostPresent: true}},
++		{"no cable", "USB=0\nUSB-HOST=0\nSDP=0\nCDP=0\nDCP=0\n", USBCableReading{Known: true}},
++		{"empty payload", "", USBCableReading{}},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			if got := extconCableReading(tt.payload); got != tt.want {
++				t.Fatalf("extconCableReading(%q) = %+v, want %+v", tt.payload, got, tt.want)
++			}
++		})
++	}
++}
+diff --git a/internal/usbgadget/recovery.go b/internal/usbgadget/recovery.go
+index 44944856..d007bd4c 100644
+--- a/internal/usbgadget/recovery.go
++++ b/internal/usbgadget/recovery.go
+@@ -143,6 +143,143 @@ func ShouldAttemptUSBRecovery(state string, desired bool, lastAttempt time.Time,
+ 	return lastAttempt.IsZero() || now.Sub(lastAttempt) >= USBRecoveryRetryInterval
+ }
+ 
++// Every controller rebind costs kernel memory, so the rebinds that
++// UnverifiedHostRecovery permits are few and far apart.
++const (
++	USBUnverifiedHostRebindInterval = 5 * time.Minute
++	USBUnverifiedHostRebindLimit    = 3
++	USBChargerHostGracePeriod       = 60 * time.Second
++	// USBRebindRestorePeriod is how long the gadget must stay configured, or
++	// a new cable reading must hold, before the rebinds are restored.
++	USBRebindRestorePeriod = 60 * time.Second
++	// usbObservationMaxGap is the longest pause between two polls that still
++	// counts as continuous observation.
++	usbObservationMaxGap = 5 * time.Second
++)
++
++const (
++	USBRebindReasonPullupDown = "pull-up is still off after soft reconnect"
++	USBRebindReasonCharger    = "no session while the cable reads as a charger"
++)
++
++// UnverifiedHostRecovery permits controller rebinds while the gadget is not
++// attached and no data host is confirmed: after a soft reconnect that left
++// the pull-up off, and after the cable has read as a charger for
++// USBChargerHostGracePeriod, because that reading can hide a computer.
++//
++// It permits one rebind attempt per USBUnverifiedHostRebindInterval and
++// USBUnverifiedHostRebindLimit controller binds in total, then gives up. The
++// binds are restored when the gadget has been configured for
++// USBRebindRestorePeriod, or when a cable reading that differs from the last
++// steady one has held for that long. A read that fails or flickers restores
++// nothing.
++//
++// It is the stricter of two limits. Its rebinds also count against
++// RebindBudget, which bounds every recovery path together.
++type UnverifiedHostRecovery struct {
++	lastObserved    time.Time
++	configuredSince time.Time
++	cable           USBCableReading // the last readable one
++	cableSince      time.Time
++	steadyCable     USBCableReading // the last one that held for USBRebindRestorePeriod
++	chargerSince    time.Time
++	lastRebind      time.Time
++	binds           int
++	gaveUp          bool
++}
++
++// heldFor starts the timer at now unless it is running, and returns how long
++// it has run.
++func heldFor(since *time.Time, now time.Time) time.Duration {
++	if since.IsZero() {
++		*since = now
++	}
++	return now.Sub(*since)
++}
++
++// Observe takes the state and the cable reading of every poll. The charger
++// grace period runs only while every poll sees a charger, the "not attached"
++// state and USB emulation on.
++func (r *UnverifiedHostRecovery) Observe(state string, desired bool, cable USBCableReading, now time.Time) {
++	if !r.lastObserved.IsZero() && now.Sub(r.lastObserved) > usbObservationMaxGap {
++		// Nothing is known about the time in between.
++		r.configuredSince, r.cableSince, r.chargerSince = time.Time{}, time.Time{}, time.Time{}
++	}
++	r.lastObserved = now
++
++	if state != USBStateConfigured {
++		r.configuredSince = time.Time{}
++	} else if heldFor(&r.configuredSince, now) >= USBRebindRestorePeriod {
++		r.restore()
++	}
++
++	if !cable.Known {
++		r.cableSince = time.Time{}
++	} else {
++		if cable != r.cable {
++			r.cable = cable
++			r.cableSince = time.Time{}
++		}
++		if heldFor(&r.cableSince, now) >= USBRebindRestorePeriod && cable != r.steadyCable {
++			// The first steady reading is not a change.
++			if r.steadyCable.Known {
++				r.restore()
++			}
++			r.steadyCable = cable
++		}
++	}
++
++	if state == USBStateNotAttached && desired && cable.Charger {
++		heldFor(&r.chargerSince, now)
++	} else {
++		r.chargerSince = time.Time{}
++	}
++}
++
++// restore keeps lastRebind, so that no event can make rebinds more frequent.
++func (r *UnverifiedHostRecovery) restore() {
++	r.binds = 0
++	r.gaveUp = false
++}
++
++// ShouldRebind is called after each soft reconnect that left the gadget "not
++// attached". binds is how many controller binds the caller may make now, 0
++// for none. gaveUp is true once, when the limit first withholds a rebind.
++func (r *UnverifiedHostRecovery) ShouldRebind(pullupDown, mediumMounted bool, now time.Time) (reason string, binds int, gaveUp bool) {
++	if mediumMounted {
++		r.chargerSince = time.Time{}
++		return "", 0, false
++	}
++
++	switch {
++	case pullupDown:
++		reason = USBRebindReasonPullupDown
++	case !r.chargerSince.IsZero() && now.Sub(r.chargerSince) >= USBChargerHostGracePeriod:
++		reason = USBRebindReasonCharger
++	default:
++		return "", 0, false
++	}
++	if r.gaveUp || (!r.lastRebind.IsZero() && now.Sub(r.lastRebind) < USBUnverifiedHostRebindInterval) {
++		return "", 0, false
++	}
++	if r.binds >= USBUnverifiedHostRebindLimit {
++		r.gaveUp = true
++		return reason, 0, true
++	}
++	return reason, USBUnverifiedHostRebindLimit - r.binds, false
++}
++
++// RecordBinds charges the controller binds that a permitted rebind made,
++// failed ones included.
++func (r *UnverifiedHostRecovery) RecordBinds(binds int, now time.Time) {
++	if binds < 1 {
++		return
++	}
++	r.binds += binds
++	r.lastRebind = now
++	r.chargerSince = time.Time{}
++}
++
+ const USBStateConfigured = "configured"
+ 
+ const HidWriteTimeoutEscalationThreshold = 3
+@@ -219,6 +356,14 @@ func (b *RebindBudget) Allow(now time.Time) bool {
+ 	return len(b.times) < USBRebindBudget
+ }
+ 
++// Left is how many more rebinds fit.
++func (b *RebindBudget) Left(now time.Time) int {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	b.expire(now)
++	return max(USBRebindBudget-len(b.times), 0)
++}
++
+ // Record counts rebinds that happened, however many one call made.
+ func (b *RebindBudget) Record(now time.Time, rebinds int) {
+ 	b.mu.Lock()
+diff --git a/internal/usbgadget/recovery_guard_test.go b/internal/usbgadget/recovery_guard_test.go
+index 558bf9e2..0258b73c 100644
+--- a/internal/usbgadget/recovery_guard_test.go
++++ b/internal/usbgadget/recovery_guard_test.go
+@@ -17,11 +17,14 @@ func TestRebindControllerCountsEveryRebind(t *testing.T) {
+ 		bindErrs     []error
+ 		healthy      bool
+ 		ignoreUnbind bool
+-		want         int
+-		wantErr      bool
++		// maxRebinds is how many rebinds the call may make. 0 is the usual two.
++		maxRebinds int
++		want       int
++		wantErr    bool
+ 	}{
+ 		{name: "a healthy chardev needs one rebind", healthy: true, want: 1},
+ 		{name: "a broken chardev costs a second rebind", want: 2},
++		{name: "a broken chardev gets no second rebind when one is allowed", maxRebinds: 1, want: 1},
+ 		{name: "a controller that was not bound is still bound once", unbindErr: refused, ignoreUnbind: true, healthy: true, want: 1},
+ 		{name: "a refused unbind rebinds nothing", unbindErr: refused, wantErr: true},
+ 		{name: "a refused bind was still a rebind", bindErrs: []error{refused}, want: 1, wantErr: true},
+@@ -36,9 +39,13 @@ func TestRebindControllerCountsEveryRebind(t *testing.T) {
+ 				}
+ 				return nil
+ 			}
++			maxRebinds := tc.maxRebinds
++			if maxRebinds == 0 {
++				maxRebinds = MaxControllerBinds
++			}
+ 			got, err := rebindControllerWith(
+ 				func() error { return tc.unbindErr }, bind,
+-				func() bool { return tc.healthy }, func() {}, tc.ignoreUnbind,
++				func() bool { return tc.healthy }, func() {}, tc.ignoreUnbind, maxRebinds,
+ 			)
+ 			if got != tc.want || (err != nil) != tc.wantErr {
+ 				t.Errorf("rebinds = %d, err = %v; want %d, error %v", got, err, tc.want, tc.wantErr)
+@@ -132,7 +139,7 @@ func TestRecoveryStepsDecideOnTheViewUnderTheirLock(t *testing.T) {
+ 	if err := os.MkdirAll(filepath.Join(lun, "file"), 0o755); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if rebinds, err := u.RebindUsbIf(refuse); !errors.Is(err, refused) || rebinds != 0 {
++	if rebinds, err := u.RebindUsbIf(refuse, MaxControllerBinds); !errors.Is(err, refused) || rebinds != 0 {
+ 		t.Errorf("rebind: %d rebinds, err = %v; want none and the refusal", rebinds, err)
+ 	}
+ 	if !view.MediumMounted {
+diff --git a/internal/usbgadget/udc.go b/internal/usbgadget/udc.go
+index de03cf3e..2e4bf437 100644
+--- a/internal/usbgadget/udc.go
++++ b/internal/usbgadget/udc.go
+@@ -1,6 +1,7 @@
+ package usbgadget
+ 
+ import (
++	"errors"
+ 	"fmt"
+ 	"os"
+ 	"path"
+@@ -32,26 +33,33 @@ func (u *UsbGadget) WakeHost() error {
+ }
+ 
+ func (u *UsbGadget) IsBusSuspended() bool {
+-	link, err := os.ReadFile(path.Join("/sys/kernel/debug/usb", u.udc, "link_state"))
++	link, err := os.ReadFile(path.Join(usbDebugPath, u.udc, "link_state"))
+ 	return err == nil && strings.HasSuffix(strings.TrimSpace(string(link)), "Suspend")
+ }
+ 
+-// hidgDevicePath is the chardev used to verify HID function health after rebind.
+-const hidgDevicePath = "/dev/hidg0"
++// MaxControllerBinds is the most rebinds one call makes: the rebind and one
++// retry.
++const MaxControllerBinds = 2
+ 
+ func (u *UsbGadget) rebindController(ignoreUnbindError bool) error {
++	return u.rebindControllerWithin(ignoreUnbindError, MaxControllerBinds)
++}
++
++// rebindControllerWithin rebinds the controller at most maxRebinds times.
++func (u *UsbGadget) rebindControllerWithin(ignoreUnbindError bool, maxRebinds int) error {
+ 	_ = softDisconnect(u.udc)
+ 
+ 	unbind := func() error { return os.WriteFile(path.Join(dwc3Path, "unbind"), []byte(u.udc), 0644) }
+-	pause := func() { time.Sleep(100 * time.Millisecond) }
+-	rebinds, err := rebindControllerWith(unbind, u.bindController, isHidgChardevHealthy, pause, ignoreUnbindError)
++	pause := func() { udcSleep(100 * time.Millisecond) }
++	rebinds, err := rebindControllerWith(unbind, u.bindController, isHidgChardevHealthy, pause, ignoreUnbindError, maxRebinds)
+ 	u.controllerRebinds += rebinds
+ 	return err
+ }
+ 
+-// rebindControllerWith reports how many times it rebound the controller. One
+-// call can rebind twice, and each rebind leaks kernel memory.
+-func rebindControllerWith(unbind, bind func() error, hidgHealthy func() bool, pause func(), ignoreUnbindError bool) (int, error) {
++// rebindControllerWith reports how many times it rebound the controller,
++// failed binds included. One call can rebind twice, unless maxRebinds leaves
++// room for one only, and each rebind leaks kernel memory.
++func rebindControllerWith(unbind, bind func() error, hidgHealthy func() bool, pause func(), ignoreUnbindError bool, maxRebinds int) (int, error) {
+ 	err := unbind()
+ 	if err != nil && !ignoreUnbindError {
+ 		return 0, err
+@@ -65,7 +73,7 @@ func rebindControllerWith(unbind, bind func() error, hidgHealthy func() bool, pa
+ 	// returning ENXIO even though the sysfs entry and device node exist.
+ 	// Verify the chardev is functional; if not, rebind once more with a
+ 	// brief pause to allow the kernel to finish cleanup.
+-	if !hidgHealthy() {
++	if maxRebinds > 1 && !hidgHealthy() {
+ 		_ = unbind()
+ 		pause()
+ 		if err := bind(); err != nil {
+@@ -102,7 +110,7 @@ func softConnectPath(udc string) string {
+ // dwc3RegdumpPath is the controller register dump debugfs exposes. JetKVM
+ // mounts debugfs from fstab.
+ func dwc3RegdumpPath(udc string) string {
+-	return path.Join("/sys/kernel/debug/usb", udc, "regdump")
++	return path.Join(usbDebugPath, udc, "regdump")
+ }
+ 
+ // dwc3RunStop reads DCTL.RUN_STOP from a register dump. The bit is the
+@@ -123,22 +131,47 @@ func dwc3RunStop(regdump []byte) (bool, error) {
+ 	return false, fmt.Errorf("DCTL not found in register dump")
+ }
+ 
++// pullupState reads the pull-up from the controller register dump. Without a
++// readable dump the state is not known.
++func pullupState(udc string) (on bool, known bool) {
++	regdump, err := os.ReadFile(dwc3RegdumpPath(udc))
++	if err != nil {
++		return false, false
++	}
++	on, err = dwc3RunStop(regdump)
++	return on, err == nil
++}
++
+ // isPullupEnabled reports whether the controller presents the gadget to the
+ // host. Without a readable register dump it reports false, which makes the
+ // caller rebind as it always did before adoption existed.
+ func isPullupEnabled(udc string) bool {
+-	regdump, err := os.ReadFile(dwc3RegdumpPath(udc))
+-	if err != nil {
+-		return false
++	on, _ := pullupState(udc)
++	return on
++}
++
++// ErrPullupDown reports a soft connect that the kernel accepted while the
++// pull-up stayed off, so the host still sees no device.
++var ErrPullupDown = errors.New("pull-up is still off after soft connect")
++
++// pullupSettleTime is the wait between the soft connect and the check.
++const pullupSettleTime = 100 * time.Millisecond
++
++// verifyPullup checks that a soft connect took effect. The controller can
++// fail to start ("failed to enable ep0out" in the kernel log) while the
++// soft_connect write still succeeds. An unreadable pull-up is not an error.
++func verifyPullup(read func() (on bool, known bool), settle func()) error {
++	settle()
++	if on, known := read(); known && !on {
++		return ErrPullupDown
+ 	}
+-	on, err := dwc3RunStop(regdump)
+-	return err == nil && on
++	return nil
+ }
+ 
+ func softDisconnect(udc string) error {
+ 	err := os.WriteFile(softConnectPath(udc), []byte("disconnect"), 0644)
+ 	if err == nil {
+-		time.Sleep(100 * time.Millisecond)
++		udcSleep(100 * time.Millisecond)
+ 	}
+ 	return err
+ }
+@@ -154,14 +187,21 @@ func (u *UsbGadget) SoftReconnect() error {
+ 	return u.softReconnect()
+ }
+ 
+-// softReconnect requires configLock.
++// softReconnect requires configLock. It returns ErrPullupDown when the
++// kernel took the connect and the pull-up is still off.
+ func (u *UsbGadget) softReconnect() error {
+ 	if err := softDisconnect(u.udc); err != nil {
+ 		return err
+ 	}
+ 	// The host re-enumerates on reconnect, the same as after a rebind.
+ 	u.resetHidHandover()
+-	return softConnect(u.udc)
++	if err := softConnect(u.udc); err != nil {
++		return err
++	}
++	return verifyPullup(
++		func() (bool, bool) { return pullupState(u.udc) },
++		func() { udcSleep(pullupSettleTime) },
++	)
+ }
+ 
+ // RecoveryView is what a recovery step decides on. It is read under the lock
+@@ -178,6 +218,15 @@ func (u *UsbGadget) recoveryView() RecoveryView {
+ 	return RecoveryView{State: u.GetUsbState(), MediumMounted: mediumMounted(u.GetMassStorageImage())}
+ }
+ 
++// ReadRecoveryView is the view for a decision that comes before a step. The
++// step reads it again under its own lock.
++func (u *UsbGadget) ReadRecoveryView() RecoveryView {
++	u.configLock.Lock()
++	defer u.configLock.Unlock()
++
++	return u.recoveryView()
++}
++
+ // SoftReconnectIf cycles the pull-up unless admit refuses the current view.
+ func (u *UsbGadget) SoftReconnectIf(admit func(RecoveryView) error) error {
+ 	u.configLock.Lock()
+@@ -190,10 +239,14 @@ func (u *UsbGadget) SoftReconnectIf(admit func(RecoveryView) error) error {
+ }
+ 
+ // RebindUsbIf rebinds the controller unless admit refuses the current view.
+-// It reports how many times the controller was rebound.
+-func (u *UsbGadget) RebindUsbIf(admit func(RecoveryView) error) (int, error) {
++// It rebinds at most maxRebinds times, not at all below 1, and reports how
++// many times the controller was rebound, failed binds included.
++func (u *UsbGadget) RebindUsbIf(admit func(RecoveryView) error, maxRebinds int) (int, error) {
+ 	return u.countRebinds(admit, func() error {
+-		return u.withHIDRebind(func() error { return u.rebindUsb(true) })
++		if maxRebinds < 1 {
++			return nil
++		}
++		return u.withHIDRebind(func() error { return u.rebindUsbWithin(true, maxRebinds) })
+ 	})
+ }
+ 
+@@ -226,6 +279,10 @@ func isHidgChardevHealthy() bool {
+ }
+ 
+ func (u *UsbGadget) rebindUsb(ignoreUnbindError bool) error {
++	return u.rebindUsbWithin(ignoreUnbindError, MaxControllerBinds)
++}
++
++func (u *UsbGadget) rebindUsbWithin(ignoreUnbindError bool, maxRebinds int) error {
+ 	if !u.hasFunction() {
+ 		return nil
+ 	}
+@@ -234,11 +291,11 @@ func (u *UsbGadget) rebindUsb(ignoreUnbindError bool) error {
+ 	// from the previous bind would drop the fresh refcount to zero when they
+ 	// are finally closed, and every open after that fails with ENXIO.
+ 	u.ResetHIDFiles()
+-	if err := u.rebindController(ignoreUnbindError); err != nil {
++	if err := u.rebindControllerWithin(ignoreUnbindError, maxRebinds); err != nil {
+ 		return err
+ 	}
+ 	u.resetHidHandover()
+-	time.Sleep(100 * time.Millisecond)
++	udcSleep(100 * time.Millisecond)
+ 	if !u.IsGadgetAttachedToUDC() {
+ 		return u.attachGadget()
+ 	}
+diff --git a/internal/usbgadget/udc_test.go b/internal/usbgadget/udc_test.go
+index c6d5466b..38ea418c 100644
+--- a/internal/usbgadget/udc_test.go
++++ b/internal/usbgadget/udc_test.go
+@@ -1,6 +1,13 @@
+ package usbgadget
+ 
+-import "testing"
++import (
++	"errors"
++	"os"
++	"path/filepath"
++	"slices"
++	"testing"
++	"time"
++)
+ 
+ // Register dumps taken on an RV1106 (kernel 5.10) with the host attached.
+ const (
+@@ -29,3 +36,240 @@ func TestDwc3RunStop(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestVerifyPullup(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		on      bool
++		known   bool
++		wantErr error
++	}{
++		{"pull-up on", true, true, nil},
++		{"pull-up still off", false, true, ErrPullupDown},
++		{"debugfs unreadable", false, false, nil},
++	} {
++		var calls []string
++		err := verifyPullup(
++			func() (bool, bool) { calls = append(calls, "read"); return tc.on, tc.known },
++			func() { calls = append(calls, "settle") },
++		)
++		if !errors.Is(err, tc.wantErr) {
++			t.Errorf("%s: err = %v, want %v", tc.name, err, tc.wantErr)
++		}
++		if len(calls) != 2 || calls[0] != "settle" || calls[1] != "read" {
++			t.Errorf("%s: calls = %v, want one read after the settle time", tc.name, calls)
++		}
++	}
++}
++
++func TestPullupState(t *testing.T) {
++	// No register dump exists for this name, as on a system without debugfs.
++	if on, known := pullupState("no-such-udc"); on || known {
++		t.Fatalf("pullupState() = (%v, %v), want (false, false)", on, known)
++	}
++}
++
++// fakeController points the gadget at a controller made of plain files and
++// replaces the waits, so that no test sleeps. It returns the gadget and the
++// waits that were asked for.
++func fakeController(t *testing.T) (*UsbGadget, *[]time.Duration) {
++	t.Helper()
++	root := t.TempDir()
++	origDwc3, origUdcClass, origDebug, origHidg, origSleep := dwc3Path, udcClassPath, usbDebugPath, hidgDevicePath, udcSleep
++	t.Cleanup(func() {
++		dwc3Path, udcClassPath, usbDebugPath, hidgDevicePath, udcSleep = origDwc3, origUdcClass, origDebug, origHidg, origSleep
++	})
++	dwc3Path = filepath.Join(root, "dwc3")
++	udcClassPath = filepath.Join(root, "udc")
++	usbDebugPath = filepath.Join(root, "debug")
++	hidgDevicePath = filepath.Join(root, "hidg0")
++	var slept []time.Duration
++	udcSleep = func(d time.Duration) { slept = append(slept, d) }
++
++	u := &UsbGadget{
++		udc:              "test-udc",
++		kvmGadgetPath:    filepath.Join(root, "gadget"),
++		configC1Path:     filepath.Join(root, "gadget", "configs", "c.1"),
++		configMap:        deepCopyConfigMap(defaultGadgetConfig),
++		effectiveDevices: Devices{Keyboard: true, MassStorage: true},
++		log:              defaultLogger,
++	}
++	for file, content := range map[string]string{
++		filepath.Join(dwc3Path, "bind"):                    "",
++		filepath.Join(dwc3Path, "unbind"):                  "",
++		filepath.Join(udcClassPath, u.udc, "soft_connect"): "",
++		filepath.Join(udcClassPath, u.udc, "state"):        USBStateNotAttached + "\n",
++		dwc3RegdumpPath(u.udc):                             regdumpConnected,
++		hidgDevicePath:                                     "",
++		filepath.Join(u.kvmGadgetPath, "UDC"):              u.udc + "\n",
++		filepath.Join(fakeLunPath(u), "file"):              "\n",
++	} {
++		writeFixture(t, file, content)
++	}
++	return u, &slept
++}
++
++func fakeLunPath(u *UsbGadget) string {
++	return filepath.Join(u.kvmGadgetPath, "functions", "mass_storage.usb0", "lun.0")
++}
++
++func writeFixture(t *testing.T, file string, content string) {
++	t.Helper()
++	if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(file, []byte(content), 0644); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func readFixture(t *testing.T, file string) string {
++	t.Helper()
++	content, err := os.ReadFile(file)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return string(content)
++}
++
++// The poller only learns of a controller that failed to start through this
++// error, so SoftReconnect itself must make the check.
++func TestSoftReconnectVerifiesPullup(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		regdump string
++		wantErr error
++	}{
++		{"pull-up on", regdumpConnected, nil},
++		{"pull-up still off", regdumpDisconnected, ErrPullupDown},
++		{"register dump without DCTL", "DCFG = 0x00080804\n", nil},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			u, slept := fakeController(t)
++			writeFixture(t, dwc3RegdumpPath(u.udc), tc.regdump)
++
++			if err := u.SoftReconnect(); !errors.Is(err, tc.wantErr) {
++				t.Fatalf("SoftReconnect() = %v, want %v", err, tc.wantErr)
++			}
++			if got := readFixture(t, softConnectPath(u.udc)); got != "connect" {
++				t.Errorf("soft_connect = %q, want %q", got, "connect")
++			}
++			if !slices.Contains(*slept, pullupSettleTime) {
++				t.Errorf("waits = %v, want the settle time before the pull-up is read", *slept)
++			}
++		})
++	}
++}
++
++// The guarded rebind, driven through the controller's files. What may be
++// rebound is the caller's rule; this one is the rule of a rebind without a
++// confirmed host: the gadget is still "not attached" and no medium is mounted.
++func TestRebindUsbIfReadsTheViewAndKeepsToTheLimit(t *testing.T) {
++	errInUse := errors.New("in use")
++	idle := func(view RecoveryView) error {
++		if view.State != USBStateNotAttached || view.MediumMounted {
++			return errInUse
++		}
++		return nil
++	}
++	removeHidg := func(t *testing.T, _ *UsbGadget) {
++		if err := os.Remove(hidgDevicePath); err != nil {
++			t.Fatal(err)
++		}
++	}
++	removeLun := func(t *testing.T, u *UsbGadget) {
++		if err := os.Remove(filepath.Join(fakeLunPath(u), "file")); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for _, tc := range []struct {
++		name       string
++		prepare    func(t *testing.T, u *UsbGadget)
++		maxRebinds int
++		want       int
++		wantInUse  bool
++		wantErr    bool
++	}{
++		{name: "not attached and no medium", maxRebinds: 3, want: 1},
++		{name: "missing HID chardev", prepare: removeHidg, maxRebinds: 3, want: 2},
++		{name: "missing HID chardev with one rebind left", prepare: removeHidg, maxRebinds: 1, want: 1},
++		{name: "no rebind left", maxRebinds: 0, want: 0},
++		{name: "a failed bind counts", prepare: func(t *testing.T, _ *UsbGadget) {
++			// A directory cannot be written like the bind file.
++			bind := filepath.Join(dwc3Path, "bind")
++			if err := os.Remove(bind); err != nil {
++				t.Fatal(err)
++			}
++			if err := os.Mkdir(bind, 0755); err != nil {
++				t.Fatal(err)
++			}
++		}, maxRebinds: 3, want: 1, wantErr: true},
++		{name: "host configured the gadget", prepare: func(t *testing.T, u *UsbGadget) {
++			writeFixture(t, filepath.Join(udcClassPath, u.udc, "state"), USBStateConfigured+"\n")
++		}, maxRebinds: 3, wantInUse: true},
++		{name: "host is enumerating", prepare: func(t *testing.T, u *UsbGadget) {
++			writeFixture(t, filepath.Join(udcClassPath, u.udc, "state"), USBStateDefault+"\n")
++		}, maxRebinds: 3, wantInUse: true},
++		{name: "medium mounted", prepare: func(t *testing.T, u *UsbGadget) {
++			writeFixture(t, filepath.Join(fakeLunPath(u), "file"), "/images/boot.iso\n")
++		}, maxRebinds: 3, wantInUse: true},
++		{name: "medium unreadable", prepare: func(t *testing.T, u *UsbGadget) {
++			// A directory in place of the LUN file cannot be read as an image.
++			removeLun(t, u)
++			if err := os.Mkdir(filepath.Join(fakeLunPath(u), "file"), 0755); err != nil {
++				t.Fatal(err)
++			}
++		}, maxRebinds: 3, wantInUse: true},
++		{name: "mass storage turned off", prepare: func(t *testing.T, u *UsbGadget) {
++			u.effectiveDevices.MassStorage = false
++			removeLun(t, u)
++		}, maxRebinds: 3, want: 1},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			u, _ := fakeController(t)
++			if tc.prepare != nil {
++				tc.prepare(t, u)
++			}
++
++			rebinds, err := u.RebindUsbIf(idle, tc.maxRebinds)
++			if rebinds != tc.want || errors.Is(err, errInUse) != tc.wantInUse || (err != nil) != (tc.wantInUse || tc.wantErr) {
++				t.Fatalf("RebindUsbIf(%d) = (%d, %v), want (%d, in use=%v, error=%v)",
++					tc.maxRebinds, rebinds, err, tc.want, tc.wantInUse, tc.wantErr)
++			}
++			wantUnbind := ""
++			if tc.want > 0 {
++				wantUnbind = u.udc
++			}
++			if got := readFixture(t, filepath.Join(dwc3Path, "unbind")); got != wantUnbind {
++				t.Errorf("unbind = %q, want %q", got, wantUnbind)
++			}
++		})
++	}
++}
++
++// Run with -race: the view reads the configuration map that a gadget
++// configuration writes under configLock.
++func TestReadRecoveryViewTakesConfigLock(t *testing.T) {
++	u, _ := fakeController(t)
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		for range 200 {
++			u.configLock.Lock()
++			u.configurePointerItem()
++			u.configLock.Unlock()
++		}
++	}()
++	for range 200 {
++		if u.ReadRecoveryView().MediumMounted {
++			t.Error("a medium counts as mounted without one")
++			break
++		}
++	}
++	<-done
++
++	writeFixture(t, filepath.Join(fakeLunPath(u), "file"), "/images/boot.iso\n")
++	if !u.ReadRecoveryView().MediumMounted {
++		t.Error("a mounted medium does not count as mounted")
++	}
++}
+diff --git a/internal/usbgadget/unverified_host_recovery_test.go b/internal/usbgadget/unverified_host_recovery_test.go
+new file mode 100644
+index 00000000..e89fbc4c
+--- /dev/null
++++ b/internal/usbgadget/unverified_host_recovery_test.go
+@@ -0,0 +1,234 @@
++package usbgadget
++
++import (
++	"testing"
++	"time"
++)
++
++func TestUnverifiedHostRecovery(t *testing.T) {
++	start := time.Unix(1000, 0)
++	const (
++		noCable = iota
++		charger
++		host
++		unreadable
++	)
++	readings := map[int]USBCableReading{
++		noCable:    {Known: true},
++		charger:    {Known: true, Charger: true},
++		host:       {Known: true, HostPresent: true},
++		unreadable: {},
++	}
++	// The poller is simulated at one poll per second. A step sets what the
++	// polls see from its second on. As in the poller, a step asks for a
++	// rebind only in the "not attached" state (the default here) with USB
++	// emulation on, and a permitted rebind makes one bind unless the step
++	// says otherwise.
++	type step struct {
++		second     int
++		state      string
++		cable      int
++		disabled   bool
++		pullupDown bool
++		mounted    bool
++		paused     bool // no polls since the previous step
++		binds      int  // binds the permitted rebind makes; -1 for none
++		want       string
++		wantBinds  int
++		wantGaveUp bool
++	}
++	// Three single-bind rebinds, 5 minutes apart, and the warning.
++	exhaust := func(cable int) []step {
++		return []step{
++			{second: 0, cable: cable, pullupDown: true, want: USBRebindReasonPullupDown, wantBinds: 3},
++			{second: 300, cable: cable, pullupDown: true, want: USBRebindReasonPullupDown, wantBinds: 2},
++			{second: 600, cable: cable, pullupDown: true, want: USBRebindReasonPullupDown, wantBinds: 1},
++			{second: 900, cable: cable, pullupDown: true, want: USBRebindReasonPullupDown, wantGaveUp: true},
++		}
++	}
++	tests := []struct {
++		name  string
++		steps []step
++	}{
++		{"pull-up up and no charger never rebinds", []step{
++			{second: 0},
++			{second: 3600},
++			{second: 7200, cable: host},
++			{second: 9000, cable: unreadable},
++		}},
++		{"pull-up down rebinds at once, every 5 minutes, 3 times, then warns once", append(exhaust(noCable),
++			step{second: 905, pullupDown: true},
++			step{second: 86400, pullupDown: true},
++		)},
++		{"pull-up down rebinds with a data host and with an unreadable cable", []step{
++			{second: 0, cable: host, pullupDown: true, want: USBRebindReasonPullupDown, wantBinds: 3},
++			{second: 5, cable: host, pullupDown: true},
++			{second: 299, cable: host, pullupDown: true},
++			{second: 300, cable: unreadable, pullupDown: true, want: USBRebindReasonPullupDown, wantBinds: 2},
++		}},
++		{"the limit counts binds, not rebinds", []step{
++			{second: 0, pullupDown: true, binds: 2, want: USBRebindReasonPullupDown, wantBinds: 3},
++			{second: 300, pullupDown: true, want: USBRebindReasonPullupDown, wantBinds: 1},
++			{second: 600, pullupDown: true, want: USBRebindReasonPullupDown, wantGaveUp: true},
++			{second: 900, pullupDown: true},
++		}},
++		{"a rebind that was withheld costs nothing", []step{
++			{second: 0, pullupDown: true, binds: -1, want: USBRebindReasonPullupDown, wantBinds: 3},
++			{second: 5, pullupDown: true, want: USBRebindReasonPullupDown, wantBinds: 3},
++			{second: 10, pullupDown: true},
++		}},
++		{"charger reading rebinds after 60 s, 3 times, then warns once", []step{
++			{second: 0, cable: charger},
++			{second: 59, cable: charger},
++			{second: 60, cable: charger, want: USBRebindReasonCharger, wantBinds: 3},
++			{second: 65, cable: charger},
++			{second: 359, cable: charger},
++			{second: 360, cable: charger, want: USBRebindReasonCharger, wantBinds: 2},
++			{second: 660, cable: charger, want: USBRebindReasonCharger, wantBinds: 1},
++			{second: 960, cable: charger, want: USBRebindReasonCharger, wantGaveUp: true},
++			{second: 965, cable: charger},
++			{second: 86400, cable: charger},
++		}},
++		{"both reasons share the limit", []step{
++			{second: 0, cable: charger, pullupDown: true, want: USBRebindReasonPullupDown, wantBinds: 3},
++			{second: 300, cable: charger, want: USBRebindReasonCharger, wantBinds: 2},
++			{second: 600, cable: charger, pullupDown: true, want: USBRebindReasonPullupDown, wantBinds: 1},
++			{second: 900, cable: charger, want: USBRebindReasonCharger, wantGaveUp: true},
++			{second: 1200, cable: charger, pullupDown: true},
++		}},
++		{"configured for 60 s restores the binds", append(exhaust(noCable),
++			step{second: 1000, state: USBStateConfigured},
++			step{second: 1059, pullupDown: true},
++			step{second: 1100, state: USBStateConfigured},
++			step{second: 1160, state: USBStateConfigured},
++			step{second: 1161, pullupDown: true, want: USBRebindReasonPullupDown, wantBinds: 3},
++		)},
++		{"other states do not restore the binds", append(exhaust(noCable),
++			step{second: 1000, state: USBStateDefault},
++			step{second: 1100, state: "addressed"},
++			step{second: 1200, state: USBStateUnknown},
++			step{second: 1300, pullupDown: true},
++		)},
++		{"a new cable reading restores the binds once it has held for 60 s", append(exhaust(charger),
++			step{second: 1000, cable: noCable, pullupDown: true},
++			step{second: 1059, cable: noCable, pullupDown: true},
++			step{second: 1060, cable: noCable, pullupDown: true, want: USBRebindReasonPullupDown, wantBinds: 3},
++		)},
++		{"a cable reading that flickers restores nothing", append(exhaust(noCable),
++			step{second: 1000, cable: charger, pullupDown: true},
++			step{second: 1001, cable: noCable, pullupDown: true},
++			step{second: 1100, cable: noCable, pullupDown: true},
++			step{second: 1130, cable: host, pullupDown: true},
++			step{second: 1160, cable: noCable, pullupDown: true},
++			step{second: 1190, cable: host, pullupDown: true},
++			step{second: 1220, cable: noCable, pullupDown: true},
++			step{second: 86400, cable: noCable, pullupDown: true},
++		)},
++		{"a cable read that fails restores nothing", append(exhaust(noCable),
++			step{second: 1000, cable: unreadable, pullupDown: true},
++			step{second: 1001, cable: noCable, pullupDown: true},
++			step{second: 1100, cable: unreadable, pullupDown: true},
++			step{second: 1300, cable: unreadable, pullupDown: true},
++			step{second: 1301, cable: noCable, pullupDown: true},
++			step{second: 86400, cable: noCable, pullupDown: true},
++		)},
++		{"a cable read that fails restarts the 60 s of a new reading", append(exhaust(charger),
++			step{second: 1000, cable: noCable, pullupDown: true},
++			step{second: 1030, cable: unreadable, pullupDown: true},
++			step{second: 1031, cable: noCable, pullupDown: true},
++			step{second: 1060, cable: noCable, pullupDown: true},
++			step{second: 1090, cable: noCable, pullupDown: true},
++			step{second: 1091, cable: noCable, pullupDown: true, want: USBRebindReasonPullupDown, wantBinds: 3},
++		)},
++		{"a restore does not shorten the 5 minutes between rebinds", []step{
++			{second: 0, cable: charger, pullupDown: true, want: USBRebindReasonPullupDown, wantBinds: 3},
++			{second: 100, cable: noCable, pullupDown: true},
++			{second: 160, cable: noCable, pullupDown: true},
++			{second: 299, cable: noCable, pullupDown: true},
++			{second: 300, cable: noCable, pullupDown: true, want: USBRebindReasonPullupDown, wantBinds: 3},
++		}},
++		{"one poll without the charger reading restarts the grace period", []step{
++			{second: 0, cable: charger},
++			{second: 30, cable: noCable},
++			{second: 31, cable: charger},
++			{second: 60, cable: charger},
++			{second: 90, cable: charger},
++			{second: 91, cable: charger, want: USBRebindReasonCharger, wantBinds: 3},
++		}},
++		{"one failed cable read restarts the grace period", []step{
++			{second: 0, cable: charger},
++			{second: 30, cable: unreadable},
++			{second: 31, cable: charger},
++			{second: 90, cable: charger},
++			{second: 91, cable: charger, want: USBRebindReasonCharger, wantBinds: 3},
++		}},
++		{"a pause in polling restarts the grace period", []step{
++			{second: 0, cable: charger},
++			{second: 50, cable: charger},
++			{second: 70, cable: charger, paused: true},
++			{second: 129, cable: charger},
++			{second: 130, cable: charger, want: USBRebindReasonCharger, wantBinds: 3},
++		}},
++		{"leaving not attached restarts the grace period", []step{
++			{second: 0, cable: charger},
++			{second: 50, state: USBStateDefault, cable: charger},
++			{second: 55, cable: charger},
++			{second: 114, cable: charger},
++			{second: 115, cable: charger, want: USBRebindReasonCharger, wantBinds: 3},
++		}},
++		{"nothing while USB emulation is off", []step{
++			{second: 0, cable: charger},
++			{second: 30, cable: charger, disabled: true},
++			{second: 3600, cable: charger, pullupDown: true, disabled: true},
++			{second: 3605, cable: charger},
++			{second: 3664, cable: charger},
++			{second: 3665, cable: charger, want: USBRebindReasonCharger, wantBinds: 3},
++		}},
++		{"nothing while a virtual medium is mounted", []step{
++			{second: 0, cable: charger, mounted: true},
++			{second: 3600, cable: charger, pullupDown: true, mounted: true},
++			{second: 3605, cable: charger},
++			{second: 3660, cable: charger},
++			{second: 3661, cable: charger, want: USBRebindReasonCharger, wantBinds: 3},
++			{second: 4000, cable: charger, pullupDown: true, mounted: true},
++			{second: 4005, cable: charger, pullupDown: true, want: USBRebindReasonPullupDown, wantBinds: 2},
++		}},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			var recovery UnverifiedHostRecovery
++			var prev step
++			for i, step := range tt.steps {
++				if step.state == "" {
++					step.state = USBStateNotAttached
++				}
++				if i > 0 && !step.paused {
++					for second := prev.second + 1; second < step.second; second++ {
++						recovery.Observe(prev.state, !prev.disabled, readings[prev.cable], start.Add(time.Duration(second)*time.Second))
++					}
++				}
++				prev = step
++				now := start.Add(time.Duration(step.second) * time.Second)
++				recovery.Observe(step.state, !step.disabled, readings[step.cable], now)
++				if step.state != USBStateNotAttached || step.disabled {
++					if step.want != "" || step.wantGaveUp {
++						t.Fatalf("step %d: no decision is made in state %q, disabled=%v", i, step.state, step.disabled)
++					}
++					continue
++				}
++				reason, binds, gaveUp := recovery.ShouldRebind(step.pullupDown, step.mounted, now)
++				if reason != step.want || binds != step.wantBinds || gaveUp != step.wantGaveUp {
++					t.Fatalf("step %d (%ds): got (%q, binds=%d, gaveUp=%v), want (%q, binds=%d, gaveUp=%v)",
++						i, step.second, reason, binds, gaveUp, step.want, step.wantBinds, step.wantGaveUp)
++				}
++				if binds > 0 {
++					made := step.binds
++					if made == 0 {
++						made = 1
++					}
++					recovery.RecordBinds(max(made, 0), now)
++				}
++			}
++		})
++	}
++}
+diff --git a/usb.go b/usb.go
+index ce2d8e93..8a4ffa99 100644
+--- a/usb.go
++++ b/usb.go
+@@ -234,9 +234,10 @@ type usbRecoveryGadget interface {
+ 	HasKeyboard() bool
+ 	IsUDCBound() (bool, error)
+ 	IsGadgetAttachedToUDC() bool
+-	IsUsbHostPresent() (present bool, known bool)
++	UsbCable() usbgadget.USBCableReading
++	ReadRecoveryView() usbgadget.RecoveryView
+ 	SoftReconnectIf(admit func(usbgadget.RecoveryView) error) error
+-	RebindUsbIf(admit func(usbgadget.RecoveryView) error) (int, error)
++	RebindUsbIf(admit func(usbgadget.RecoveryView) error, maxRebinds int) (int, error)
+ 	UpdateGadgetConfigIf(admit func(usbgadget.RecoveryView) error) (int, error)
+ 	ResetHIDFiles()
+ 	OpenKeyboardHidFile() error
+@@ -269,10 +270,16 @@ var (
+ 	usbRebindBudgetWarned bool
+ )
+ 
++// unverifiedHostRecovery is the stricter limit for the rebinds that the
++// watchdog makes without a confirmed host. Every one of them counts against
++// usbRebindBudget too. Guarded by usbStateLock.
++var unverifiedHostRecovery usbgadget.UnverifiedHostRecovery
++
+ var (
+ 	errUSBEmulationOff  = errors.New("USB emulation is turned off")
+ 	errUSBMediumMounted = errors.New("virtual media is mounted")
+ 	errUSBStateChanged  = errors.New("the USB state no longer calls for this step")
++	errUSBReconfigured  = errors.New("USB was reconfigured after this recovery was admitted")
+ 	errUSBRebindBudget  = errors.New("too many USB controller rebinds in the last hour")
+ )
+ 
+@@ -280,7 +287,8 @@ var (
+ // gadget.
+ func usbStepRefused(err error) bool {
+ 	return errors.Is(err, errUSBEmulationOff) || errors.Is(err, errUSBMediumMounted) ||
+-		errors.Is(err, errUSBStateChanged) || errors.Is(err, errUSBRebindBudget)
++		errors.Is(err, errUSBStateChanged) || errors.Is(err, errUSBReconfigured) ||
++		errors.Is(err, errUSBRebindBudget)
+ }
+ 
+ // usbStepGuard is what must still hold immediately before a recovery step.
+@@ -291,6 +299,23 @@ type usbStepGuard struct {
+ 	state func(state string) bool
+ 	// keepMedium refuses the step while a virtual medium is mounted.
+ 	keepMedium bool
++	// timer is the recovery timer value that admitted the watchdog's attempt.
++	// A timer that no longer holds it means that a deliberate change started
++	// after the attempt was admitted. Zero does not check.
++	timer time.Time
++}
++
++// admitLocked is the part of the guard that usbStateLock covers: a request to
++// turn USB emulation off and a deliberate reconfiguration both take that lock
++// before they touch the gadget.
++func (c usbStepGuard) admitLocked() error {
++	if !usbEmulationDesired {
++		return errUSBEmulationOff
++	}
++	if !c.timer.IsZero() && !lastUSBRecoveryTry.Equal(c.timer) {
++		return errUSBReconfigured
++	}
++	return nil
+ }
+ 
+ func (c usbStepGuard) admit(view usbgadget.RecoveryView) error {
+@@ -314,35 +339,48 @@ func recoverySoftReconnect(guard usbStepGuard) error {
+ 	usbStateLock.Lock()
+ 	defer usbStateLock.Unlock()
+ 
+-	if !usbEmulationDesired {
+-		return errUSBEmulationOff
++	if err := guard.admitLocked(); err != nil {
++		return err
+ 	}
+ 	return usbRecoveryTarget.SoftReconnectIf(guard.admit)
+ }
+ 
+ // recoveryRebind rebinds the controller within the rebind budget.
+ func recoveryRebind(guard usbStepGuard) error {
+-	return recoveryRebindStep(guard, usbRecoveryTarget.RebindUsbIf)
++	_, err := recoveryRebindWithin(guard, usbgadget.MaxControllerBinds)
++	return err
++}
++
++// recoveryRebindWithin is recoveryRebind for a caller with a limit of its
++// own: it rebinds at most maxRebinds times and reports how many times the
++// controller was rebound.
++func recoveryRebindWithin(guard usbStepGuard, maxRebinds int) (int, error) {
++	return recoveryRebindStep(guard, func(admit func(usbgadget.RecoveryView) error) (int, error) {
++		return usbRecoveryTarget.RebindUsbIf(admit, maxRebinds)
++	})
+ }
+ 
+ // recoveryReconfigure rewrites the gadget, which rebinds the controller too.
+ func recoveryReconfigure(guard usbStepGuard) error {
+-	return recoveryRebindStep(guard, usbRecoveryTarget.UpdateGadgetConfigIf)
++	_, err := recoveryRebindStep(guard, usbRecoveryTarget.UpdateGadgetConfigIf)
++	return err
+ }
+ 
+-func recoveryRebindStep(guard usbStepGuard, step func(func(usbgadget.RecoveryView) error) (int, error)) error {
++// recoveryRebindStep is the one place where a recovery path rebinds the
++// controller, and the one place where the rebinds are counted.
++func recoveryRebindStep(guard usbStepGuard, step func(func(usbgadget.RecoveryView) error) (int, error)) (int, error) {
+ 	usbStateLock.Lock()
+ 	defer usbStateLock.Unlock()
+ 
+-	if !usbEmulationDesired {
+-		return errUSBEmulationOff
++	if err := guard.admitLocked(); err != nil {
++		return 0, err
+ 	}
+ 	if !usbRebindAllowed(usbNow()) {
+-		return errUSBRebindBudget
++		return 0, errUSBRebindBudget
+ 	}
+ 	rebinds, err := step(guard.admit)
+ 	usbRebindBudget.Record(usbNow(), rebinds)
+-	return err
++	return rebinds, err
+ }
+ 
+ // usbRebindAllowed warns once each time the budget runs out. It requires
+@@ -384,8 +422,21 @@ func setUSBRecoveryTimer(lastAttempt time.Time) {
+ 	}
+ }
+ 
+-// attemptUSBRecovery requires usbRecoveryGate.
+-func attemptUSBRecovery(state string) string {
++// observeUSBCable feeds one poll to the limit for rebinds without a confirmed
++// host. It needs every poll, also the ones that find the gate taken: a
++// charger reading counts only while no poll saw anything else.
++func observeUSBCable(state string, cable usbgadget.USBCableReading) {
++	hasFunction := usbRecoveryTarget.HasFunction()
++	now := usbNow()
++
++	usbStateLock.Lock()
++	defer usbStateLock.Unlock()
++	unverifiedHostRecovery.Observe(state, usbEmulationDesired && hasFunction, cable, now)
++}
++
++// attemptUSBRecovery requires usbRecoveryGate. cable is the reading of this
++// poll, so that host and charger describe the same moment.
++func attemptUSBRecovery(state string, cable usbgadget.USBCableReading) string {
+ 	g := usbRecoveryTarget
+ 	now := usbNow()
+ 	hasFunction := g.HasFunction()
+@@ -401,14 +452,16 @@ func attemptUSBRecovery(state string) string {
+ 		return state
+ 	}
+ 
+-	// A host that started a session since the poll read the state keeps it.
+-	sessionless := usbStepGuard{state: usbStateIs(usbgadget.USBStateNotAttached)}
++	// A host that started a session since the poll read the state keeps it,
++	// and so does a deliberate change that started since this attempt was
++	// admitted: it set the recovery timer again.
++	sessionless := usbStepGuard{state: usbStateIs(usbgadget.USBStateNotAttached), timer: now}
+ 
+ 	udcBound, _ := g.IsUDCBound()
+ 	gadgetAttached := g.IsGadgetAttachedToUDC()
+ 
+ 	if udcBound && gadgetAttached {
+-		hostPresent, hostKnown := g.IsUsbHostPresent()
++		hostPresent, hostKnown := cable.HostPresent, cable.Known
+ 		hostOK := hostKnown && hostPresent
+ 
+ 		usbStateLock.Lock()
+@@ -432,9 +485,16 @@ func attemptUSBRecovery(state string) string {
+ 				Bool("host_known", hostKnown).
+ 				Msg("no USB host session; soft-reconnecting gadget")
+ 			err := recoverySoftReconnect(sessionless)
+-			if err == nil || usbStepRefused(err) {
++			if usbStepRefused(err) {
+ 				return g.GetUsbState()
+ 			}
++			// The kernel took the soft reconnect. A pull-up that stayed off
++			// and a cable that reads as a charger are the two cases in which
++			// a host may be there without being confirmed.
++			pullupDown := errors.Is(err, usbgadget.ErrPullupDown)
++			if err == nil || pullupDown {
++				return recoverUnverifiedHost(sessionless, pullupDown, now)
++			}
+ 			usbLogger.Warn().Msg("soft reconnect failed; falling back to UDC rebind")
+ 		}
+ 	}
+@@ -486,6 +546,58 @@ func attemptUSBRecovery(state string) string {
+ 	return g.GetUsbState()
+ }
+ 
++// recoverUnverifiedHost runs after a soft reconnect that the kernel accepted.
++// admitted is the recovery timer value of this attempt. It rebinds within two
++// limits, the one for rebinds without a confirmed host and the rebind budget
++// of all recovery paths, and charges both with the rebinds the controller
++// made. The rebind is its only step: a full reconfigure would rebind again.
++// It requires usbRecoveryGate.
++func recoverUnverifiedHost(sessionless usbStepGuard, pullupDown bool, admitted time.Time) string {
++	g := usbRecoveryTarget
++	// The host may have enumerated during the soft reconnect.
++	view := g.ReadRecoveryView()
++	if view.State != usbgadget.USBStateNotAttached {
++		return view.State
++	}
++
++	usbStateLock.Lock()
++	reason, maxRebinds, gaveUp := unverifiedHostRecovery.ShouldRebind(pullupDown, view.MediumMounted, admitted)
++	usbStateLock.Unlock()
++	if gaveUp {
++		usbLogger.Warn().Str("reason", reason).Int("rebinds", usbgadget.USBUnverifiedHostRebindLimit).
++			Msg("USB is still not attached after the permitted controller rebinds; no more until USB stays configured or the cable state changes")
++	}
++	if maxRebinds == 0 {
++		return view.State
++	}
++	// The step refuses when the rebind budget has nothing left.
++	maxRebinds = min(maxRebinds, usbRebindBudget.Left(admitted))
++
++	// The step reads everything again under its locks: USB emulation and the
++	// recovery timer, the USB state and the medium.
++	guard := sessionless
++	guard.keepMedium = true
++	rebinds, err := recoveryRebindWithin(guard, maxRebinds)
++
++	usbStateLock.Lock()
++	unverifiedHostRecovery.RecordBinds(rebinds, admitted)
++	usbStateLock.Unlock()
++
++	switch {
++	case usbStepRefused(err):
++		usbLogger.Debug().Err(err).Str("reason", reason).Msg("not rebinding USB device controller")
++	case err != nil:
++		usbLogger.Warn().Err(err).Str("reason", reason).Int("rebinds", rebinds).Msg("failed to rebind USB device controller")
++	case rebinds > 0:
++		usbLogger.Info().Str("reason", reason).Int("rebinds", rebinds).Msg("no USB host session; rebound USB device controller")
++		g.ResetHIDFiles()
++		if g.HasKeyboard() && !tryReopenKeyboard("unverified_host_rebind", false) {
++			usbLogger.Warn().Msg("keyboard HID file not ready after UDC rebind")
++		}
++	}
++	return g.GetUsbState()
++}
++
+ var usbRecoveryReopenDelays = []time.Duration{
+ 	time.Second, time.Second, 2 * time.Second, 2 * time.Second,
+ 	3 * time.Second, 3 * time.Second, 4 * time.Second, 4 * time.Second,
+@@ -609,8 +721,8 @@ var stuckRecovery usbgadget.StuckRecovery
+ // nextUSBStuckAction feeds one observation to the stuck rule, which needs
+ // every one of them to tell a session that lasts from one that flaps. Only a
+ // poll that holds usbRecoveryGate asks the rule for an action.
+-func nextUSBStuckAction(state string, gated bool) usbgadget.StuckRecoveryAction {
+-	hostPresent, hostKnown := usbRecoveryTarget.IsUsbHostPresent()
++func nextUSBStuckAction(state string, cable usbgadget.USBCableReading, gated bool) usbgadget.StuckRecoveryAction {
++	hostPresent, hostKnown := cable.HostPresent, cable.Known
+ 	now := usbNow()
+ 
+ 	usbStateLock.Lock()
+@@ -706,14 +818,17 @@ func checkUSBState() {
+ 	}()
+ 
+ 	newState := g.GetUsbState()
+-	action := nextUSBStuckAction(newState, gated)
++	// One read for every rule of this poll.
++	cable := g.UsbCable()
++	observeUSBCable(newState, cable)
++	action := nextUSBStuckAction(newState, cable, gated)
+ 	if action != usbgadget.StuckRecoveryNone {
+ 		// The reconnect takes the gate with it.
+ 		gated = false
+ 		usbGo(func() { runUSBStuckRecovery(action) })
+ 	} else if gated {
+ 		if newState == usbgadget.USBStateNotAttached {
+-			newState = attemptUSBRecovery(newState)
++			newState = attemptUSBRecovery(newState, cable)
+ 		} else {
+ 			newState = attemptHidWriteRecovery(newState)
+ 		}
+diff --git a/usb_recovery_test.go b/usb_recovery_test.go
+index 4c8f44a2..844ebb92 100644
+--- a/usb_recovery_test.go
++++ b/usb_recovery_test.go
+@@ -29,6 +29,12 @@ func (c *fakeUSBClock) Sleep(d time.Duration) {
+ 	c.now = c.now.Add(d)
+ }
+ 
++func (c *fakeUSBClock) Set(now time.Time) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.now = now
++}
++
+ type fakeUSBStateChange struct {
+ 	after time.Duration
+ 	state string
+@@ -53,6 +59,7 @@ type fakeUSBGadget struct {
+ 	udcUnbound    bool
+ 	hostPresent   bool
+ 	hostUnknown   bool
++	charger       bool
+ 	mediumMounted bool
+ 
+ 	softErr        error
+@@ -71,8 +78,17 @@ type fakeUSBGadget struct {
+ 	// afterDecision runs when the watchdog looks at the controller, which it
+ 	// does after it decided to act and before its step takes usbStateLock.
+ 	afterDecision func()
++	// betweenSteps runs when a recovery reads the view for its next decision:
++	// after one step has released its locks and before the next takes them.
++	betweenSteps func()
+ 
+ 	calls []string
++	// asked is the limit that each rebind call came with, refused ones included.
++	asked []int
++	// rebinds is how many times the controller was rebound.
++	rebinds int
++	// log is calls together with what was done to the HID files, in order.
++	log []string
+ }
+ 
+ func (f *fakeUSBGadget) GetUsbState() string {
+@@ -130,12 +146,28 @@ func (f *fakeUSBGadget) step(name string, admit func(usbgadget.RecoveryView) err
+ 		return refused
+ 	}
+ 	f.calls = append(f.calls, name)
++	f.log = append(f.log, name)
+ 	if err == nil {
+ 		f.schedule(then)
+ 	}
+ 	return err
+ }
+ 
++func (f *fakeUSBGadget) note(what string) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	f.log = append(f.log, what)
++}
++
++func (f *fakeUSBGadget) ReadRecoveryView() usbgadget.RecoveryView {
++	if f.betweenSteps != nil {
++		f.betweenSteps()
++	}
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return usbgadget.RecoveryView{State: f.currentState(), MediumMounted: f.mediumMounted}
++}
++
+ func (f *fakeUSBGadget) SoftReconnectIf(admit func(usbgadget.RecoveryView) error) error {
+ 	before := f.count("soft")
+ 	err := f.step("soft", admit, f.softErr, f.afterSoft)
+@@ -145,24 +177,47 @@ func (f *fakeUSBGadget) SoftReconnectIf(admit func(usbgadget.RecoveryView) error
+ 	return err
+ }
+ 
+-func (f *fakeUSBGadget) RebindUsbIf(admit func(usbgadget.RecoveryView) error) (int, error) {
+-	return f.rebind("rebind", admit)
++func (f *fakeUSBGadget) RebindUsbIf(admit func(usbgadget.RecoveryView) error, maxRebinds int) (int, error) {
++	f.mu.Lock()
++	f.asked = append(f.asked, maxRebinds)
++	f.mu.Unlock()
++	return f.rebind("rebind", admit, maxRebinds)
+ }
+ 
+ func (f *fakeUSBGadget) UpdateGadgetConfigIf(admit func(usbgadget.RecoveryView) error) (int, error) {
+-	return f.rebind("reconfigure", admit)
++	return f.rebind("reconfigure", admit, usbgadget.MaxControllerBinds)
+ }
+ 
+-func (f *fakeUSBGadget) rebind(name string, admit func(usbgadget.RecoveryView) error) (int, error) {
++func (f *fakeUSBGadget) rebind(name string, admit func(usbgadget.RecoveryView) error, maxRebinds int) (int, error) {
+ 	before := f.count(name)
+ 	err := f.step(name, admit, f.rebindErr, f.afterRebind)
+ 	if f.count(name) == before {
+ 		return 0, err
+ 	}
++	rebinds := min(max(f.rebindsPerCall, 1), maxRebinds)
+ 	f.mu.Lock()
+ 	f.udcUnbound = false
++	f.rebinds += rebinds
+ 	f.mu.Unlock()
+-	return max(f.rebindsPerCall, 1), err
++	return rebinds, err
++}
++
++func (f *fakeUSBGadget) limits() []int {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return slices.Clone(f.asked)
++}
++
++func (f *fakeUSBGadget) rebindsMade() int {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return f.rebinds
++}
++
++func (f *fakeUSBGadget) history() []string {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return slices.Clone(f.log)
+ }
+ 
+ func (f *fakeUSBGadget) count(name string) int {
+@@ -201,15 +256,29 @@ func (f *fakeUSBGadget) IsGadgetAttachedToUDC() bool {
+ 	return !f.udcUnbound
+ }
+ 
+-func (f *fakeUSBGadget) IsUsbHostPresent() (bool, bool) {
++func (f *fakeUSBGadget) UsbCable() usbgadget.USBCableReading {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	if f.hostUnknown {
++		return usbgadget.USBCableReading{}
++	}
++	return usbgadget.USBCableReading{Known: true, HostPresent: f.hostPresent, Charger: f.charger && !f.hostPresent}
++}
++
++func (f *fakeUSBGadget) setCable(hostPresent, charger, unknown bool) {
+ 	f.mu.Lock()
+ 	defer f.mu.Unlock()
+-	return f.hostPresent && !f.hostUnknown, !f.hostUnknown
++	f.hostPresent, f.charger, f.hostUnknown = hostPresent, charger, unknown
++}
++
++func (f *fakeUSBGadget) ResetHIDFiles()             { f.note("reset HID files") }
++func (f *fakeUSBGadget) OpenKeyboardHidFile() error { return f.openErr }
++
++func (f *fakeUSBGadget) ReopenKeyboardHidFile() error {
++	f.note("reopen keyboard")
++	return f.openErr
+ }
+ 
+-func (f *fakeUSBGadget) ResetHIDFiles()                     {}
+-func (f *fakeUSBGadget) OpenKeyboardHidFile() error         { return f.openErr }
+-func (f *fakeUSBGadget) ReopenKeyboardHidFile() error       { return f.openErr }
+ func (f *fakeUSBGadget) VerifyKeyboardWritable() error      { return f.verifyErr }
+ func (f *fakeUSBGadget) KeyboardWriteTimeoutStreak() int    { return f.writeTimeouts }
+ func (f *fakeUSBGadget) ClearHidWriteTimeoutStreaks()       {}
+@@ -253,6 +322,7 @@ func resetUSBRecoveryMemory() {
+ 	correctiveRebinds = 0
+ 	usbRebindBudget = usbgadget.RebindBudget{}
+ 	usbRebindBudgetWarned = false
++	unverifiedHostRecovery = usbgadget.UnverifiedHostRecovery{}
+ 	stuckRecovery = usbgadget.StuckRecovery{}
+ }
+ 
+@@ -274,6 +344,11 @@ func TestRecoveryPathsStayOutWhileAReconnectHoldsTheGate(t *testing.T) {
+ 			fake.writeTimeouts = usbgadget.HidWriteTimeoutEscalationThreshold
+ 		}},
+ 		{"the stuck recovery", func(fake *fakeUSBGadget) { fake.state = usbgadget.USBStateDefault }},
++		{"the rebind without a confirmed host", func(fake *fakeUSBGadget) {
++			fake.state = usbgadget.USBStateNotAttached
++			fake.hostPresent = false
++			fake.softErr = usbgadget.ErrPullupDown
++		}},
+ 		{"the corrective rebind", func(fake *fakeUSBGadget) {
+ 			fake.state = "addressed"
+ 			fake.openErr = errors.New("no such device or address")
+diff --git a/usb_unverified_host_test.go b/usb_unverified_host_test.go
+new file mode 100644
+index 00000000..f1827be9
+--- /dev/null
++++ b/usb_unverified_host_test.go
+@@ -0,0 +1,369 @@
++package kvm
++
++import (
++	"errors"
++	"reflect"
++	"testing"
++	"time"
++
++	"github.com/jetkvm/kvm/internal/usbgadget"
++)
++
++// useFakeUSBWithoutHost is a gadget that stays "not attached" behind a bound
++// controller, on a cable that reports no data host. It has no keyboard, so a
++// rebind is followed by no wait.
++func useFakeUSBWithoutHost(t *testing.T) (*fakeUSBGadget, *fakeUSBClock) {
++	t.Helper()
++	fake, clock := useFakeUSB(t, usbgadget.USBStateNotAttached)
++	fake.hostPresent = false
++	fake.noKeyboard = true
++
++	delays := usbRecoveryReopenDelays
++	usbRecoveryReopenDelays = []time.Duration{0}
++	t.Cleanup(func() { usbRecoveryReopenDelays = delays })
++	return fake, clock
++}
++
++// pollUSBSeconds runs the state poller twice a second, as the app does, from
++// one second to another. It returns the seconds at which the gadget was asked
++// for a rebind.
++func pollUSBSeconds(fake *fakeUSBGadget, clock *fakeUSBClock, start time.Time, from, to float64, before func(second float64)) []float64 {
++	var asked []float64
++	for second := from; second <= to; second += 0.5 {
++		clock.Set(start.Add(time.Duration(second * float64(time.Second))))
++		if before != nil {
++			before(second)
++		}
++		calls := len(fake.limits())
++		checkUSBState()
++		if len(fake.limits()) > calls {
++			asked = append(asked, second)
++		}
++	}
++	return asked
++}
++
++func TestUSBRecoveryRebindsWhenPullupStaysDown(t *testing.T) {
++	fake, _ := useFakeUSBWithoutHost(t)
++	fake.softErr = usbgadget.ErrPullupDown
++	fake.noKeyboard = false
++
++	checkUSBState()
++
++	want := []string{"soft", "rebind", "reset HID files", "reopen keyboard"}
++	if got := fake.history(); !reflect.DeepEqual(got, want) {
++		t.Fatalf("calls = %v, want %v", got, want)
++	}
++	if got := fake.limits(); !reflect.DeepEqual(got, []int{usbgadget.USBUnverifiedHostRebindLimit}) {
++		t.Fatalf("permitted rebinds = %v, want the whole limit", got)
++	}
++}
++
++func TestUSBRecoveryLeavesAWorkingPullupAlone(t *testing.T) {
++	fake, clock := useFakeUSBWithoutHost(t)
++
++	if asked := pollUSBSeconds(fake, clock, clock.Now(), 0, 3600, nil); len(asked) != 0 {
++		t.Fatalf("rebinds at %v, want none", asked)
++	}
++	if calls := fake.history(); len(calls) != 721 || fake.count("soft") != 721 {
++		t.Fatalf("%d calls, want one soft reconnect every 5 s and nothing else: %v", len(calls), calls[:min(len(calls), 10)])
++	}
++}
++
++// The charger reading must hold on every poll, not only on the polls that
++// make a soft reconnect every 5 s.
++func TestUSBRecoveryTracksTheChargerOnEveryPoll(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		before func(fake *fakeUSBGadget, second float64)
++		want   []float64
++	}{
++		{"steady charger", func(*fakeUSBGadget, float64) {}, []float64{60}},
++		{"one poll without the charger reading", func(fake *fakeUSBGadget, second float64) {
++			fake.setCable(false, second != 31.5, false)
++		}, []float64{95}},
++		{"one poll with a failed cable read", func(fake *fakeUSBGadget, second float64) {
++			fake.setCable(false, true, second == 31.5)
++		}, []float64{95}},
++		// The poller starts the 5 s between soft reconnects again when the
++		// gadget comes back to "not attached" at 32 s, so the first attempt
++		// after 60 s of charger readings is at 92 s.
++		{"one poll in another state", func(fake *fakeUSBGadget, second float64) {
++			if second == 31.5 {
++				fake.setState(usbgadget.USBStateDefault)
++			} else {
++				fake.setState(usbgadget.USBStateNotAttached)
++			}
++		}, []float64{92}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			fake, clock := useFakeUSBWithoutHost(t)
++			fake.charger = true
++
++			asked := pollUSBSeconds(fake, clock, clock.Now(), 0, 120, func(second float64) { tc.before(fake, second) })
++			if !reflect.DeepEqual(asked, tc.want) {
++				t.Fatalf("rebinds at %v s, want %v", asked, tc.want)
++			}
++			if fake.count("rebind") != len(tc.want) {
++				t.Fatalf("%d rebinds, want %d", fake.count("rebind"), len(tc.want))
++			}
++		})
++	}
++}
++
++// The charger reading is followed on the polls that find the gate taken too.
++func TestUSBRecoveryTracksTheChargerWhileAReconnectHoldsTheGate(t *testing.T) {
++	fake, clock := useFakeUSBWithoutHost(t)
++	fake.charger = true
++	start := clock.Now()
++
++	usbRecoveryGate.Lock()
++	asked := pollUSBSeconds(fake, clock, start, 0, 70, nil)
++	usbRecoveryGate.Unlock()
++	if len(asked) != 0 || len(fake.steps()) != 0 {
++		t.Fatalf("steps %v while a reconnect held the gate", fake.steps())
++	}
++
++	if asked := pollUSBSeconds(fake, clock, start, 70.5, 80, nil); !reflect.DeepEqual(asked, []float64{70.5}) {
++		t.Fatalf("rebinds at %v s, want the first poll with the gate free", asked)
++	}
++}
++
++// Everything that forbids a rebind is read again after the soft reconnect,
++// which takes long enough for a host to enumerate or a user to act: once
++// before the rebind is decided, and once more under the locks of the rebind.
++func TestUSBRecoveryChecksAgainAfterTheSoftReconnect(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		change func(fake *fakeUSBGadget, now time.Time)
++		// locked changes that the step must find under usbStateLock happen
++		// before it takes that lock; the others can also happen after it.
++		lockedOnly bool
++	}{
++		{"host configured the gadget", func(fake *fakeUSBGadget, _ time.Time) { fake.setState(usbgadget.USBStateConfigured) }, false},
++		{"host is enumerating", func(fake *fakeUSBGadget, _ time.Time) { fake.setState(usbgadget.USBStateDefault) }, false},
++		{"medium mounted", func(fake *fakeUSBGadget, _ time.Time) { fake.mount(true) }, false},
++		{"USB emulation turned off", func(*fakeUSBGadget, time.Time) { setUSBEmulationDesired(false) }, true},
++		{"deliberate reconfiguration started", func(_ *fakeUSBGadget, now time.Time) {
++			setUSBRecoveryTimer(now.Add(50 * time.Millisecond))
++		}, true},
++	} {
++		moments := []string{"after the soft reconnect"}
++		if !tc.lockedOnly {
++			moments = append(moments, "as the rebind takes its locks")
++		}
++		for _, moment := range moments {
++			t.Run(tc.name+" "+moment, func(t *testing.T) {
++				fake, clock := useFakeUSBWithoutHost(t)
++				fake.softErr = usbgadget.ErrPullupDown
++				changed := false
++				change := func() {
++					if !changed {
++						changed = true
++						tc.change(fake, clock.Now())
++					}
++				}
++				if moment == moments[0] {
++					fake.betweenSteps = change
++				} else {
++					fake.beforeStep = func(step string) {
++						if step == "rebind" {
++							change()
++						}
++					}
++				}
++
++				checkUSBState()
++
++				if !changed {
++					t.Fatal("the change never happened: the case does not exercise the check")
++				}
++				if got, want := fake.steps(), []string{"soft"}; !reflect.DeepEqual(got, want) {
++					t.Fatalf("calls = %v, want %v", got, want)
++				}
++				// What the decision can see is not left to the step.
++				if !tc.lockedOnly && moment == moments[0] && len(fake.limits()) != 0 {
++					t.Errorf("the gadget was asked for a rebind that the state or the medium had already ruled out")
++				}
++				if left := usbRebindBudget.Left(clock.Now()); left != usbgadget.USBRebindBudget {
++					t.Errorf("%d rebinds left in the budget after a rebind that did not happen, want %d", left, usbgadget.USBRebindBudget)
++				}
++			})
++		}
++	}
++}
++
++// A disable request or a reconfiguration must not slip in between the last
++// checks and the rebind.
++func TestUSBRecoveryHoldsTheStateLockAcrossTheRebind(t *testing.T) {
++	fake, _ := useFakeUSBWithoutHost(t)
++	fake.softErr = usbgadget.ErrPullupDown
++	held := false
++	fake.beforeStep = func(step string) {
++		if step != "rebind" {
++			return
++		}
++		held = !usbStateLock.TryLock()
++		if !held {
++			usbStateLock.Unlock()
++		}
++	}
++
++	checkUSBState()
++
++	if fake.count("rebind") != 1 || !held {
++		t.Fatalf("rebinds = %d, state lock held = %v; want one rebind under the lock", fake.count("rebind"), held)
++	}
++}
++
++func TestUSBRecoveryCountsControllerBinds(t *testing.T) {
++	for _, tc := range []struct {
++		name           string
++		rebindsPerCall int
++		rebindErr      error
++		wantLimits     []int
++		wantRebinds    int
++	}{
++		{"one bind per rebind", 1, nil, []int{3, 2, 1}, 3},
++		{"a rebind that binds twice", 2, nil, []int{3, 1}, 3},
++		{"a rebind that fails", 1, errors.New("bind failed"), []int{3, 2, 1}, 3},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			fake, clock := useFakeUSBWithoutHost(t)
++			fake.softErr = usbgadget.ErrPullupDown
++			fake.rebindsPerCall = tc.rebindsPerCall
++			fake.rebindErr = tc.rebindErr
++
++			pollUSBSeconds(fake, clock, clock.Now(), 0, 7200, nil)
++
++			if got := fake.limits(); !reflect.DeepEqual(got, tc.wantLimits) || fake.rebindsMade() != tc.wantRebinds {
++				t.Fatalf("permitted rebinds = %v, rebinds made = %d; want %v and %d", got, fake.rebindsMade(), tc.wantLimits, tc.wantRebinds)
++			}
++			// Every rebind call is in the list above, so none was made outside
++			// the limit, and no full reconfigure follows one of these rebinds.
++			if n := fake.count("reconfigure"); n != 0 {
++				t.Fatalf("recovery made %d reconfigures outside the limit", n)
++			}
++		})
++	}
++
++	t.Run("a rebind that the gadget withheld", func(t *testing.T) {
++		fake, clock := useFakeUSBWithoutHost(t)
++		fake.softErr = usbgadget.ErrPullupDown
++		// A medium that is mounted as the rebind takes its locks, and gone
++		// again by the next poll.
++		fake.beforeStep = func(step string) {
++			if step == "rebind" {
++				fake.mount(true)
++			}
++		}
++
++		asked := pollUSBSeconds(fake, clock, clock.Now(), 0, 12, func(float64) { fake.mount(false) })
++
++		if !reflect.DeepEqual(asked, []float64{0, 5, 10}) || !reflect.DeepEqual(fake.limits(), []int{3, 3, 3}) {
++			t.Fatalf("asked at %v s with %v rebinds permitted; want every 5 s with the whole limit", asked, fake.limits())
++		}
++		if fake.count("rebind") != 0 {
++			t.Fatalf("%d rebinds with a medium mounted", fake.count("rebind"))
++		}
++	})
++}
++
++// The poller reports every state, so that a host session that lasts restores
++// the binds and a short one does not.
++func TestUSBRecoveryRestoresTheBindsAfterALastingSession(t *testing.T) {
++	for _, tc := range []struct {
++		name       string
++		configured float64 // seconds
++		want       []float64
++	}{
++		{"configured for 59 s", 59, nil},
++		{"configured for 61 s", 61, []float64{1061.5}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			fake, clock := useFakeUSBWithoutHost(t)
++			fake.softErr = usbgadget.ErrPullupDown
++			start := clock.Now()
++			if asked := pollUSBSeconds(fake, clock, start, 0, 999.5, nil); len(asked) != 3 {
++				t.Fatalf("rebinds at %v s, want 3 before the limit", asked)
++			}
++
++			fake.setState(usbgadget.USBStateConfigured)
++			pollUSBSeconds(fake, clock, start, 1000, 1000+tc.configured, nil)
++			fake.setState(usbgadget.USBStateNotAttached)
++			asked := pollUSBSeconds(fake, clock, start, 1000+tc.configured+0.5, 1100, nil)
++
++			if !reflect.DeepEqual(asked, tc.want) {
++				t.Fatalf("rebinds at %v s after the session, want %v", asked, tc.want)
++			}
++		})
++	}
++}
++
++// One count of controller rebinds: a rebind without a confirmed host is
++// charged to its own limit and to the rebind budget of all recovery paths.
++func TestUnverifiedHostRebindsCountAgainstTheRebindBudget(t *testing.T) {
++	fake, clock := useFakeUSBWithoutHost(t)
++	fake.softErr = usbgadget.ErrPullupDown
++	fake.rebindsPerCall = 2
++
++	pollUSBSeconds(fake, clock, clock.Now(), 0, 400, nil)
++
++	if got := fake.rebindsMade(); got != 3 {
++		t.Fatalf("%d rebinds, want the 3 of the limit", got)
++	}
++	if left := usbRebindBudget.Left(clock.Now()); left != usbgadget.USBRebindBudget-3 {
++		t.Errorf("%d rebinds left in the budget, want %d", left, usbgadget.USBRebindBudget-3)
++	}
++}
++
++func TestUnverifiedHostRebindKeepsToTheRebindBudget(t *testing.T) {
++	t.Run("one rebind left", func(t *testing.T) {
++		fake, clock := useFakeUSBWithoutHost(t)
++		fake.softErr = usbgadget.ErrPullupDown
++		fake.rebindsPerCall = 2
++		usbRebindBudget.Record(clock.Now(), usbgadget.USBRebindBudget-1)
++
++		checkUSBState()
++
++		if got := fake.limits(); !reflect.DeepEqual(got, []int{1}) || fake.rebindsMade() != 1 {
++			t.Fatalf("permitted rebinds = %v, rebinds made = %d; want one rebind of one bind", got, fake.rebindsMade())
++		}
++	})
++
++	t.Run("none left", func(t *testing.T) {
++		fake, clock := useFakeUSBWithoutHost(t)
++		fake.softErr = usbgadget.ErrPullupDown
++		start := clock.Now()
++		usbRebindBudget.Record(start, usbgadget.USBRebindBudget)
++
++		// The budget frees one hour after the rebinds that filled it.
++		asked := pollUSBSeconds(fake, clock, start, 0, 3700, nil)
++
++		if !reflect.DeepEqual(asked, []float64{3600}) {
++			t.Fatalf("rebinds at %v s, want none until the budget frees at 3600", asked)
++		}
++		// Nothing was charged to the stricter limit while the budget refused.
++		if got := fake.limits(); !reflect.DeepEqual(got, []int{usbgadget.USBUnverifiedHostRebindLimit}) {
++			t.Fatalf("permitted rebinds = %v, want the whole limit", got)
++		}
++	})
++}
++
++// A confirmed host is not under the stricter limit: the watchdog's rebinds
++// for it are bounded by the rebind budget alone.
++func TestConfirmedHostRebindsAreOutsideTheUnverifiedLimit(t *testing.T) {
++	fake, clock := useFakeUSBWithoutHost(t)
++	fake.hostPresent = true
++
++	pollUSBSeconds(fake, clock, clock.Now(), 0, 3000, nil)
++
++	if got := fake.rebindsMade(); got != usbgadget.USBRebindBudget {
++		t.Fatalf("%d rebinds for a confirmed host in 50 minutes, want the %d of the budget", got, usbgadget.USBRebindBudget)
++	}
++	for _, limit := range fake.limits() {
++		if limit != usbgadget.MaxControllerBinds {
++			t.Fatalf("permitted rebinds = %v, want %d each", fake.limits(), usbgadget.MaxControllerBinds)
++		}
++	}
++}
+-- 
+2.53.0
+
