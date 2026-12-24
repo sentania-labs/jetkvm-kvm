@@ -91,9 +91,15 @@ type consolePageState struct {
 
 	rotateTimer      consoleTimer
 	rotateGeneration uint64
-	ageTimer         consoleTimer
-	ageGeneration    uint64
-	ownerTimer       consoleTimer
+	// homeSeen: the home page was up when the time of the rotation was
+	// started. The rotation goes to the console page only then, so the home
+	// page is up for a whole interval first. Without it a home page that
+	// came up late, as it does after a start and when the native process
+	// starts again, is replaced the moment it appears.
+	homeSeen      bool
+	ageTimer      consoleTimer
+	ageGeneration uint64
+	ownerTimer    consoleTimer
 
 	// Tests replace these.
 	mainScreen func() string
@@ -226,7 +232,9 @@ func (c *consolePageState) open() {
 func (c *consolePageState) touched() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.armRotationLocked()
+	// A person is at the display. The interval runs from their last touch,
+	// whatever page that touch leaves up.
+	c.startRotationLocked(true)
 }
 
 func (c *consolePageState) backlightChanged() {
@@ -297,6 +305,9 @@ func (c *consolePageState) nativeRestarted() {
 	c.stillForShowing = false
 	c.agePending = false
 	c.lastWake = time.Time{}
+	// The new process starts on its boot screen. The interval starts again,
+	// and the home page that comes up gets a whole one.
+	c.armRotationLocked()
 }
 
 func (c *consolePageState) stopRotationLocked() {
@@ -308,10 +319,19 @@ func (c *consolePageState) stopRotationLocked() {
 }
 
 func (c *consolePageState) armRotationLocked() {
+	c.startRotationLocked(false)
+}
+
+// startRotationLocked starts the time of the page that is up. touched: a
+// touch started it, which is a call for each event of the touch panel, so
+// the display is not asked which screen is up.
+func (c *consolePageState) startRotationLocked(touched bool) {
 	c.stopRotationLocked()
+	c.homeSeen = false
 	if c.mode != ConsolePageRotate || !consoleDisplayLit.Load() {
 		return
 	}
+	c.homeSeen = touched || nativeInstance.UIGetCurrentScreen() == consoleHomeScreen
 	generation := c.rotateGeneration
 	c.rotateTimer = c.afterFunc(consoleRotateInterval, func() { c.rotate(generation) })
 }
@@ -331,7 +351,8 @@ func (c *consolePageState) armAgeLocked() {
 }
 
 // rotate moves from the home page to the console page or back. On any
-// other screen it waits for the next interval.
+// other screen it waits for the next interval, and so it does on a home
+// page that was not up when the interval started.
 func (c *consolePageState) rotate(generation uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -341,7 +362,9 @@ func (c *consolePageState) rotate(generation uint64) {
 	now := c.now()
 	switch nativeInstance.UIGetCurrentScreen() {
 	case consoleHomeScreen:
-		c.showLocked(now)
+		if c.homeSeen {
+			c.showLocked(now)
+		}
 	case consoleScreen:
 		c.endShowingLocked()
 		nativeInstance.SwitchToScreenIf(c.mainScreen(), []string{consoleScreen})

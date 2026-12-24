@@ -1287,3 +1287,76 @@ func TestVideoForAStillStartsNoSleepTickerWhereNoneRan(t *testing.T) {
 		t.Fatalf("a sleep is due at %v after a still, with the sleep turned off", at)
 	}
 }
+
+// After a start the display is on the boot screen, and the home page comes
+// up when the network does. The rotation must not replace a home page that
+// has just appeared: the console page was seen before the home page.
+func TestConsolePageRotationGivesALateHomePageAWholeInterval(t *testing.T) {
+	h := useConsolePage(t, ConsolePageOff)
+	h.native.running = true
+	h.native.setScreen("boot_screen")
+	h.backlight(0)
+
+	// The start: the mode of the config, then the backlight.
+	h.page.setMode(ConsolePageRotate)
+	h.backlight(64)
+
+	// The home page comes up a second before the first interval ends.
+	h.advance(consoleRotateInterval - time.Second)
+	h.native.setScreen(consoleHomeScreen)
+	h.advance(time.Second)
+	h.expectScreen(consoleHomeScreen)
+	h.expectCounts(0, 0, 0)
+
+	// It has a whole interval, then the rotation is as always.
+	h.advance(consoleRotateInterval - time.Second)
+	h.expectScreen(consoleHomeScreen)
+	h.advance(time.Second)
+	h.expectScreen(consoleScreen)
+	h.advance(consoleRotateInterval)
+	h.expectScreen(consoleHomeScreen)
+	h.advance(consoleRotateInterval)
+	h.expectScreen(consoleScreen)
+}
+
+// A native process that starts again shows its boot screen, then the home
+// page. The time of the rotation that ran before must not bring the console
+// page up on that new home page at once.
+func TestConsolePageRotationStartsAgainWhenTheNativeProcessRestarts(t *testing.T) {
+	h := useConsolePage(t, ConsolePageRotate)
+	h.native.running = true
+
+	h.advance(10 * time.Second)
+	h.native.setScreen("boot_screen")
+	h.page.nativeRestarted()
+	h.advance(4 * time.Second)
+	h.native.setScreen(consoleHomeScreen)
+
+	// The old interval would end here.
+	h.advance(time.Second)
+	h.expectScreen(consoleHomeScreen)
+
+	// The new one ends on a home page that was not up when it started.
+	h.advance(10 * time.Second)
+	h.expectScreen(consoleHomeScreen)
+	h.advance(consoleRotateInterval - time.Second)
+	h.expectScreen(consoleHomeScreen)
+	h.advance(time.Second)
+	h.expectScreen(consoleScreen)
+}
+
+// A touch that leaves the home page up starts a whole interval for it.
+func TestConsolePageRotationAfterATouchWaitsOneInterval(t *testing.T) {
+	h := useConsolePage(t, ConsolePageRotate)
+	h.native.running = true
+	h.native.setScreen("menu_screen")
+
+	h.advance(20 * time.Second)
+	// The swipe back to the home page: the touch comes first.
+	h.page.touched()
+	h.native.setScreen(consoleHomeScreen)
+	h.advance(consoleRotateInterval - time.Second)
+	h.expectScreen(consoleHomeScreen)
+	h.advance(time.Second)
+	h.expectScreen(consoleScreen)
+}
