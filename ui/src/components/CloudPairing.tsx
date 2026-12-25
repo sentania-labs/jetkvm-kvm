@@ -26,10 +26,8 @@ export interface CloudPairingState {
 
 // The pairing that a cloud started with this device, while one is pending.
 export function CloudPairing({
-  onPending,
   onEnded,
 }: {
-  onPending: (pending: boolean) => void;
   // A pairing that was pending is not any more.
   onEnded: () => void;
 }) {
@@ -39,6 +37,7 @@ export function CloudPairing({
   // Said by an answer. A poll can fire before the render that stops the polling.
   const gone = useRef(false);
   const [cancelling, setCancelling] = useState(false);
+  const [cancelled, setCancelled] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   // The state request whose answer is awaited. Emptied to drop that answer.
   const asking = useRef<object | null>(null);
@@ -63,8 +62,10 @@ export function CloudPairing({
           }
           return;
         }
+        const answer = resp.result as CloudPairingState;
         setNow(Date.now());
-        setState(resp.result as CloudPairingState);
+        setState(answer);
+        if (answer.status === "pending") setCancelled(false);
       },
       { timeoutMs: replyMs },
     ).then(sent => {
@@ -84,10 +85,9 @@ export function CloudPairing({
   useInterval(() => setNow(Date.now()), pending ? 1000 : null);
 
   useEffect(() => {
-    onPending(pending);
     if (wasPending.current && !pending) onEnded();
     wasPending.current = pending;
-  }, [pending, onPending, onEnded]);
+  }, [pending, onEnded]);
 
   const cancel = () => {
     setCancelling(true);
@@ -102,13 +102,23 @@ export function CloudPairing({
         }
         // An answer that was asked for before this is from before it.
         asking.current = null;
+        setState({ status: "idle" });
+        setCancelled(true);
         refresh();
       },
       { timeoutMs: replyMs },
     ).then(sent => sent || setCancelling(false));
   };
 
-  return <PairingCard state={state} now={now} cancelling={cancelling} onCancel={cancel} />;
+  return (
+    <PairingCard
+      state={state}
+      now={now}
+      cancelling={cancelling}
+      cancelled={cancelled}
+      onCancel={cancel}
+    />
+  );
 }
 
 // The same for the setup page. A device that is not set up has no session and so no
@@ -121,23 +131,30 @@ export function SetupCloudPairing({ onEnded }: { onEnded: () => void }) {
   // Said by an answer. A poll can fire before the render that stops the polling.
   const gone = useRef(false);
   const [cancelling, setCancelling] = useState(false);
+  const [cancelled, setCancelled] = useState(false);
   const [now, setNow] = useState(() => Date.now());
-  const asking = useRef(false);
+  // The state request whose answer is awaited. Emptied to drop that answer.
+  const asking = useRef<object | null>(null);
   const wasPending = useRef(false);
   const pending = state?.status === "pending";
 
   const refresh = useCallback(async () => {
     if (asking.current || gone.current) return;
-    asking.current = true;
+    const asked = {};
+    asking.current = asked;
     try {
       const res = await api.GET(local, { signal: AbortSignal.timeout(replyMs) });
-      // Firmware without the route answers with a 404, or with the page itself.
-      const answer = res.ok ? ((await res.json().catch(() => null)) as CloudPairingState) : null;
-      if (answer?.status === "pending" || answer?.status === "idle") {
+      // Only a route that is not there ends the asking: a 404 (the device is set up now)
+      // or the page itself, which is what firmware without the route sends. Anything
+      // else, such as a 429, passes.
+      const json = !!res.headers.get("Content-Type")?.includes("json");
+      const answer = res.ok && json ? ((await res.json()) as CloudPairingState) : null;
+      if (asking.current !== asked) return;
+      if (answer) {
         setNow(Date.now());
         setState(answer);
-      } else if (res.status < 500) {
-        // The device is set up now, or never had the route.
+        if (answer.status === "pending") setCancelled(false);
+      } else if (res.status === 404 || (res.ok && !json)) {
         gone.current = true;
         setSupported(false);
         setState(null);
@@ -145,7 +162,7 @@ export function SetupCloudPairing({ onEnded }: { onEnded: () => void }) {
     } catch (e) {
       console.error(e);
     } finally {
-      asking.current = false;
+      if (asking.current === asked) asking.current = null;
     }
   }, []);
 
@@ -164,7 +181,14 @@ export function SetupCloudPairing({ onEnded }: { onEnded: () => void }) {
     setCancelling(true);
     try {
       const res = await api.POST(`${local}/cancel`, {}, { signal: AbortSignal.timeout(replyMs) });
-      if (!res.ok) notifications.error(res.statusText || m.unknown_error());
+      // An answer that was asked for before this is from before it.
+      asking.current = null;
+      if (res.ok) {
+        setState({ status: "idle" });
+        setCancelled(true);
+      } else {
+        notifications.error(res.statusText || m.unknown_error());
+      }
       await refresh();
     } catch (e) {
       console.error(e);
@@ -174,7 +198,15 @@ export function SetupCloudPairing({ onEnded }: { onEnded: () => void }) {
     }
   };
 
-  return <PairingCard state={state} now={now} cancelling={cancelling} onCancel={cancel} />;
+  return (
+    <PairingCard
+      state={state}
+      now={now}
+      cancelling={cancelling}
+      cancelled={cancelled}
+      onCancel={cancel}
+    />
+  );
 }
 
 // The code, who asked, the time left and Cancel.
@@ -182,16 +214,41 @@ function PairingCard({
   state,
   now,
   cancelling,
+  cancelled,
   onCancel,
 }: {
   state: CloudPairingState | null;
   now: number;
   cancelling: boolean;
+  // The pairing that was shown was cancelled here.
+  cancelled: boolean;
   onCancel: () => void;
 }) {
+  const note = useRef<HTMLParagraphElement>(null);
+  const pending = state?.status === "pending";
+  const left = secondsLeft(state?.expiresAt, now);
+  // A code that was seen with time left and has none now has run out, whether or not
+  // the device still answers. One that looks old when it first arrives is a matter of
+  // the two clocks: the device only tells of a code that is good.
+  const [running, setRunning] = useState<string>();
+  if (left > 0 && running !== state?.expiresAt) setRunning(state?.expiresAt);
+  const expired = pending && !!state.expiresAt && left === 0 && running === state.expiresAt;
+
+  // The Cancel button leaves with the card. Focus goes to what says so.
+  useEffect(() => {
+    if (cancelled) note.current?.focus();
+  }, [cancelled]);
+
   return (
     <div aria-live="polite" data-testid="cloud-pairing-state" className="empty:hidden">
-      {state?.status === "pending" && (
+      {expired && (
+        <SettingsSection>
+          <p className="px-4 py-5 text-center text-sm text-ink">
+            {m.access_enroll_expired_title()}
+          </p>
+        </SettingsSection>
+      )}
+      {pending && !expired && (
         <SettingsSection>
           <div className="grid justify-items-center gap-3 px-4 py-5 text-center">
             <h2 className="text-sm leading-5 font-medium text-ink">{m.access_pairing_title()}</h2>
@@ -203,25 +260,18 @@ function PairingCard({
                 >
                   {state.code}
                 </p>
-                <p className="text-[12.5px] leading-[18px] text-ink-subtle">
-                  {m.access_pairing_instructions()}
+                <p className="text-[12.5px] leading-[18px] [overflow-wrap:anywhere] text-ink-subtle">
+                  {m.access_pairing_request({ address: state.askedBy ?? "?" })}
                 </p>
               </>
-            )}
-            {state.askedBy && (
-              <p className="text-[12.5px] leading-[18px] text-ink-subtle">
-                {m.access_pairing_asked_by({ address: state.askedBy })}
-              </p>
             )}
             <p className="text-[12.5px] leading-[18px] text-ink-subtle">
               <LoadingSpinner className="mr-1.5 inline size-3 align-[-1px] text-ink-subtle" />
               {state.code ? m.access_pairing_waiting() : m.access_pairing_adding()}{" "}
-              {state.expiresAt && (
+              {left > 0 && (
                 // Not announced: it changes every second.
                 <span role="timer" aria-live="off" className="tabular-nums">
-                  {m.access_enroll_expires_in({
-                    time: countdown(secondsLeft(state.expiresAt, now)),
-                  })}
+                  {m.access_enroll_expires_in({ time: countdown(left) })}
                 </span>
               )}
             </p>
@@ -234,6 +284,11 @@ function PairingCard({
             />
           </div>
         </SettingsSection>
+      )}
+      {cancelled && !pending && (
+        <p ref={note} tabIndex={-1} className="px-1 text-[13px] leading-5 text-ink-subtle">
+          {m.access_pairing_cancelled()}
+        </p>
       )}
     </div>
   );

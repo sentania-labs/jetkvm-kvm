@@ -22,8 +22,10 @@ import {
   rowsFromProbe,
   step,
   tally,
+  usableSecrets,
 } from "@/utils/pairing";
 import { Button } from "@components/Button";
+import { Checkbox } from "@components/Checkbox";
 import { FieldError, InputFieldWithLabel } from "@components/InputField";
 import InputField from "@components/InputField";
 import LoadingSpinner from "@components/LoadingSpinner";
@@ -211,6 +213,7 @@ function RowItem({
   onType,
   shared,
   sharedPassword,
+  include,
   now,
   onShowCode,
   onAdd,
@@ -218,9 +221,11 @@ function RowItem({
   row: Row;
   typed: Typed;
   onType: (change: Typed) => void;
-  // Whether there is one password field for all rows.
+  // Whether the password of the field for all rows goes to this one.
   shared: boolean;
   sharedPassword: string;
+  // Whether this row is among those of that field. Absent without the field.
+  include?: { checked: boolean; onChange: (checked: boolean) => void };
   now: number;
   onShowCode: () => void;
   onAdd: () => void;
@@ -315,10 +320,26 @@ function RowItem({
             theme="light"
             type="submit"
             text={m.cloud_address_row_add()}
+            aria-label={m.cloud_address_row_add_of({ address })}
             loading={false}
             disabled={!(typed.password || (shared && sharedPassword))}
           />
         </form>
+        {include && (
+          <label className="flex items-center gap-1.5 text-xs text-ink-subtle">
+            <Checkbox
+              size="SM"
+              aria-label={m.cloud_address_include({ address })}
+              checked={include.checked}
+              onChange={event => include.onChange(event.target.checked)}
+            />
+            {!include.checked
+              ? m.cloud_address_left_out()
+              : typed.password
+                ? m.cloud_address_own_password()
+                : m.cloud_address_shared_password()}
+          </label>
+        )}
         {error}
       </>
     );
@@ -359,6 +380,7 @@ function RowItem({
             theme="primary"
             type="submit"
             text={m.cloud_address_row_add()}
+            aria-label={m.cloud_address_row_add_of({ address })}
             loading={false}
           />
         </form>
@@ -390,7 +412,7 @@ function RowItem({
       data-address={address}
       className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3.5 gap-y-1.5 px-3.5 py-2.5 md:grid-cols-[118px_170px_minmax(120px,1fr)_minmax(0,2fr)]"
     >
-      <span className="font-mono text-[13px] text-ink">{address}</span>
+      <span className="font-mono text-[13px] [overflow-wrap:anywhere] text-ink">{address}</span>
       <span className="text-[13px] text-ink-muted max-md:text-right">{kindText(kind)}</span>
       <div className={cx("max-md:col-span-full", blocked && "max-md:hidden")}>
         {!blocked && (
@@ -431,6 +453,8 @@ function Panel({ onClose, onAdded }: { onClose: () => void; onAdded: () => void 
   const [silent, setSilent] = useState<string[]>([]);
   const [typed, setTyped] = useState<Record<string, Typed>>({});
   const [shared, setShared] = useState("");
+  // The rows that are left out of the field for all rows.
+  const [leftOut, setLeftOut] = useState<string[]>([]);
   const [password, setPassword] = useState("");
   const [repeat, setRepeat] = useState("");
   const [passwordProblem, setPasswordProblem] =
@@ -453,9 +477,28 @@ function Panel({ onClose, onAdded }: { onClose: () => void; onAdded: () => void 
   const errorId = useId();
   const sharedId = useId();
 
+  // Shows the rows, and drops every secret that none of them can use any more.
   const show = (next: Row[] | null) => {
     current.current = next;
     setRows(next);
+    const list = next ?? [];
+    setTyped(all =>
+      Object.fromEntries(
+        list.map(row => {
+          const entry = { ...all[row.address] };
+          const usable = usableSecrets(row);
+          if (!usable.password) delete entry.password;
+          if (!usable.code) delete entry.code;
+          return [row.address, entry];
+        }),
+      ),
+    );
+    if (!hasSharedPassword(list) || !list.some(row => usableSecrets(row).password)) setShared("");
+    if (!list.some(row => row.kind === "new" && row.phase !== "added")) {
+      setPassword("");
+      setRepeat("");
+      setPasswordProblem(null);
+    }
   };
   const apply = (address: string, event: RowEvent) => {
     const list = current.current;
@@ -496,21 +539,18 @@ function Panel({ onClose, onAdded }: { onClose: () => void; onAdded: () => void 
     ? m.cloud_address_too_many({ count: parsed.count!, max: maxAddresses })
     : null;
 
-  const clearPasswords = () => {
-    setShared("");
-    setPassword("");
-    setRepeat("");
-    setPasswordProblem(null);
-  };
-
   const find = async (event?: FormEvent) => {
     event?.preventDefault();
+    // Enter does what the button does, which waits for the running search.
+    if (looking) return;
     if (over) return addressInput.current?.focus();
     if (parsed.invalid !== undefined || !parsed.count) {
       setFindError(
-        parsed.invalid !== undefined
-          ? m.cloud_address_invalid({ text: parsed.invalid })
-          : m.cloud_address_empty(),
+        parsed.invalid === undefined
+          ? m.cloud_address_empty()
+          : parsed.ipv6Range
+            ? m.cloud_address_ipv6_range({ text: parsed.invalid })
+            : m.cloud_address_invalid({ text: parsed.invalid }),
       );
       return addressInput.current?.focus();
     }
@@ -519,8 +559,7 @@ function Panel({ onClose, onAdded }: { onClose: () => void; onAdded: () => void 
     const addresses = parsed.addresses!;
     show(null);
     setSilent([]);
-    setTyped({});
-    clearPasswords();
+    setLeftOut([]);
     setFindError(null);
     setLooking(true);
     const wanted = () => search.current === asked;
@@ -562,7 +601,11 @@ function Panel({ onClose, onAdded }: { onClose: () => void; onAdded: () => void 
       return void apply(address, { type: "startFailed", problem, now: time });
     }
     const started = answer.body as { mode?: string; pairingId?: string; expiresAt?: string };
-    if (started.mode === "password") return void apply(address, { type: "passwordMode" });
+    if (started.mode === "password") {
+      // One more KVM would get what was typed for all, so it is typed again.
+      setShared("");
+      return void apply(address, { type: "passwordMode" });
+    }
     if (!started.pairingId || !started.expiresAt)
       return void apply(address, { type: "startFailed", problem: "failed", now: time });
     type(address, { code: "" });
@@ -596,14 +639,6 @@ function Panel({ onClose, onAdded }: { onClose: () => void; onAdded: () => void 
       }
       const device = answer.body as { deviceId: string; name?: string | null };
       apply(address, { type: "added", name: device.name || device.deviceId });
-      type(address, { code: "", password: "" });
-      // A password that no row needs any more is not kept.
-      const left = current.current?.filter(row => row.phase !== "added") ?? [];
-      if (!left.some(row => row.kind === "password")) setShared("");
-      if (!left.some(row => row.kind === "new")) {
-        setPassword("");
-        setRepeat("");
-      }
       onAdded();
     });
   };
@@ -611,8 +646,7 @@ function Panel({ onClose, onAdded }: { onClose: () => void; onAdded: () => void 
   const add = (row: Row) => {
     const entry = typed[row.address] ?? {};
     if (row.kind === "password") {
-      const proof =
-        entry.password || (current.current && hasSharedPassword(current.current) && shared);
+      const proof = entry.password || (several && !leftOut.includes(row.address) && shared);
       if (proof) complete(row.address, { password: proof }, "password");
       return;
     }
@@ -634,9 +668,13 @@ function Panel({ onClose, onAdded }: { onClose: () => void; onAdded: () => void 
     );
   };
 
-  const several = !!rows && hasSharedPassword(rows);
+  // One password for several is offered only once the search has finished, so that
+  // no KVM joins those it goes to after it was typed.
+  const several = !looking && !!rows && hasSharedPassword(rows);
   const open = rows?.filter(row => row.kind === "password" && canAct(row)) ?? [];
-  const canAddAll = open.some(row => typed[row.address]?.password || shared);
+  const chosen = open.filter(row => !leftOut.includes(row.address));
+  const own = chosen.filter(row => typed[row.address]?.password).length;
+  const sharing = chosen.length - own;
   const summary = tally(rows ?? []);
   const passwordError =
     passwordProblem === "short"
@@ -716,11 +754,13 @@ function Panel({ onClose, onAdded }: { onClose: () => void; onAdded: () => void 
                   className="space-y-1"
                   onSubmit={event => {
                     event.preventDefault();
-                    for (const row of open) add(row);
+                    if (shared && sharing) for (const row of chosen) add(row);
                   }}
                 >
                   <label htmlFor={sharedId} className="block text-[13px] font-medium text-ink">
-                    {m.cloud_address_shared_label()}
+                    {sharing === 1
+                      ? m.cloud_address_shared_label_one()
+                      : m.cloud_address_shared_label_other({ count: sharing })}
                   </label>
                   <div className="flex flex-wrap items-center gap-2">
                     <div className="w-56 max-w-full">
@@ -736,11 +776,22 @@ function Panel({ onClose, onAdded }: { onClose: () => void; onAdded: () => void 
                       size="SM"
                       theme="primary"
                       type="submit"
-                      text={m.cloud_address_add_all()}
+                      text={
+                        sharing === 1
+                          ? m.cloud_address_add_with_one()
+                          : m.cloud_address_add_with_other({ count: sharing })
+                      }
                       loading={false}
-                      disabled={!canAddAll}
+                      disabled={!shared || !sharing}
                     />
                   </div>
+                  {own > 0 && (
+                    <p className="text-[12.5px] leading-[18px] text-ink-subtle">
+                      {own === 1
+                        ? m.cloud_address_also_own_one()
+                        : m.cloud_address_also_own_other({ count: own })}
+                    </p>
+                  )}
                 </form>
               )}
               {rows.some(row => row.kind === "new") && (
@@ -807,8 +858,21 @@ function Panel({ onClose, onAdded }: { onClose: () => void; onAdded: () => void 
                       row={row}
                       typed={typed[row.address] ?? {}}
                       onType={change => type(row.address, change)}
-                      shared={several}
+                      shared={several && !leftOut.includes(row.address)}
                       sharedPassword={shared}
+                      include={
+                        several && row.kind === "password" && canAct(row)
+                          ? {
+                              checked: !leftOut.includes(row.address),
+                              onChange: checked =>
+                                setLeftOut(all =>
+                                  checked
+                                    ? all.filter(address => address !== row.address)
+                                    : [...all, row.address],
+                                ),
+                            }
+                          : undefined
+                      }
                       now={now}
                       onShowCode={() => void showCode(row.address)}
                       onAdd={() => add(row)}

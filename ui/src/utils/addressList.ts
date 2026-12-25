@@ -1,6 +1,6 @@
-// The addresses a person types for "Add by address": single IPv4 addresses, ranges
-// (a.b.c.10-40 or a.b.c.d-e.f.g.h) and CIDR blocks, separated by spaces, commas or
-// semicolons.
+// The addresses a person types for "Add by address": single IPv4 and IPv6 addresses,
+// IPv4 ranges (a.b.c.10-40 or a.b.c.d-e.f.g.h) and CIDR blocks, separated by spaces,
+// commas or semicolons.
 
 // The cloud takes at most this many addresses in one call.
 export const maxAddresses = 256;
@@ -8,7 +8,8 @@ export const maxAddresses = 256;
 export type AddressList =
   // `addresses` is empty when there are more than the cloud takes.
   | { count: number; addresses: string[]; invalid?: undefined }
-  | { invalid: string; count?: undefined; addresses?: undefined };
+  // `ipv6Range` marks a range or block of IPv6 addresses, which is not written out.
+  | { invalid: string; ipv6Range?: boolean; count?: undefined; addresses?: undefined };
 
 const toNumber = (text: string) => {
   // No leading zeros: some read "010" as octal, and the cloud takes neither.
@@ -21,6 +22,18 @@ const toNumber = (text: string) => {
 
 const toAddress = (value: number) =>
   [24, 16, 8, 0].map(shift => Math.floor(value / 2 ** shift) % 256).join(".");
+
+// An IPv6 address, with or without brackets and without a zone, in the one spelling
+// that the cloud takes: the one the URL parser writes.
+function toIpv6(part: string) {
+  const bare = /^\[(.*)\]$/.exec(part)?.[1] ?? part;
+  if (!/^[0-9a-f:.]+$/i.test(bare)) return null;
+  try {
+    return new URL(`http://[${bare}]`).hostname.slice(1, -1);
+  } catch {
+    return null;
+  }
+}
 
 // The first and last address that one part of the text names.
 function span(part: string): [number, number] | null {
@@ -54,7 +67,15 @@ export function parseAddresses(text: string): AddressList {
     .split(/[\s,;]+/)
     .filter(Boolean);
   const spans: [number, number][] = [];
+  const ipv6 = new Set<string>();
   for (const part of parts) {
+    if (part.includes(":")) {
+      if (/[-/]/.test(part)) return { invalid: part, ipv6Range: true };
+      const address = toIpv6(part);
+      if (!address) return { invalid: part };
+      ipv6.add(address);
+      continue;
+    }
     const named = span(part);
     if (!named) return { invalid: part };
     spans.push(named);
@@ -69,10 +90,11 @@ export function parseAddresses(text: string): AddressList {
     else merged.push([first, last]);
   }
 
-  const count = merged.reduce((sum, [first, last]) => sum + last - first + 1, 0);
+  const count = merged.reduce((sum, [first, last]) => sum + last - first + 1, ipv6.size);
   const addresses: string[] = [];
   if (count <= maxAddresses)
     for (const [first, last] of merged)
       for (let value = first; value <= last; value++) addresses.push(toAddress(value));
+  if (count <= maxAddresses) addresses.push(...ipv6);
   return { count, addresses };
 }

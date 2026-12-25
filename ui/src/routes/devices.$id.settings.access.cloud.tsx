@@ -38,7 +38,6 @@ export default function SettingsAccessCloudRoute({
   const [savedCloud, setSavedCloud] = useState({ apiUrl: "", appUrl: "" });
   const [enrolling, setEnrolling] = useState(false);
   const readingApproval = useRef(false);
-  const [pairing, setPairing] = useState(false);
   // Counts the pairings that ended, each of which may have left an enrollment.
   const [pairingsEnded, setPairingsEnded] = useState(0);
 
@@ -208,7 +207,7 @@ export default function SettingsAccessCloudRoute({
         </SettingsSection>
       ) : (
         <>
-          {Pairing && <Pairing onPending={setPairing} onEnded={onPairingEnded} />}
+          {Pairing && <Pairing onEnded={onPairingEnded} />}
 
           <LinkCards>
             <LinkCard
@@ -226,7 +225,6 @@ export default function SettingsAccessCloudRoute({
             savedAppUrl={savedCloud.appUrl}
             onApproved={onEnrollmentApproved}
             onActive={setEnrolling}
-            blocked={pairing}
             refreshOn={pairingsEnded}
           />
 

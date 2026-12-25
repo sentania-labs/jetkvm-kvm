@@ -114,7 +114,6 @@ try {
   assert.equal((await parse("  ")).count, 0);
   for (const bad of [
     "kvm.example.com",
-    "fe80::1",
     "10.0.0",
     "10.0.0.256",
     "10.0.0.010",
@@ -239,7 +238,7 @@ try {
     addedName: "rack",
   });
   assert.equal(machine.passwordMode.kind, "password");
-  const final = ["adopted", "unsupported", "not_allowed"];
+  const final = ["adopted", "pending", "unsupported", "not_allowed"];
   for (const row of machine.withCode) {
     if (final.includes(row.kind)) assert.equal(row.pairing, undefined);
     else assert.equal(row.phase, "code", `${row.problem} keeps the code`);
@@ -274,12 +273,14 @@ try {
         window.answers = [];
         window.hold = false;
         window.holdProbe = false;
+        window.probeFails = false;
         window.held = [];
         window.aborted = 0;
         window.release = count => window.held.splice(0, count ?? Infinity).forEach(go => go());
         const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
         const answer = (route, body) => {
           if (route === "settings") return json(settings);
+          if (route === "probe" && window.probeFails) return json({}, 500);
           if (route === "probe")
             return json(
               body.addresses.map(address => {
@@ -333,7 +334,166 @@ try {
     await locator.filter({ hasText: text }).first().waitFor({ timeout: 5000 });
   };
   const sharedField = page.getByLabel("cloud_address_shared_label");
-  const add = address => row(address).getByRole("button", { name: "cloud_address_row_add" });
+  const add = address => row(address).getByRole("button", { name: /cloud_address_row_add/ });
+
+  // Each fix of a review has its own check, and all of them run.
+  const failures = [];
+  const check = async (name, run) => {
+    try {
+      await run();
+    } catch (error) {
+      failures.push(`${name}: ${error.message.split("\n")[0]}`);
+    }
+  };
+
+  const bulk = page.getByRole("button", { name: /cloud_address_add_(all|with)/ });
+  const passwordOf = address =>
+    row(address).getByLabel(new RegExp(`cloud_address_password_(of|different) ${address}`));
+  const answerNext = (...answers) => page.evaluate(answers => (window.answers = answers), answers);
+
+  await check("shared password waits for the whole search and names its KVMs", async () => {
+    await mount({ "10.0.0.1": "password", "10.0.0.2": "password", "10.0.0.35": "password" });
+    await page.evaluate(() => (window.holdProbe = true));
+    await find("10.0.0.1-40");
+    await page.waitForFunction(() => window.held.length === 1);
+    await page.evaluate(() => window.release());
+    await row("10.0.0.2").waitFor();
+    assert.equal(await sharedField.count(), 0, "offered while rows can still appear");
+    await page.waitForFunction(() => window.held.length === 1);
+    await page.evaluate(() => window.release());
+    await row("10.0.0.35").waitFor();
+    await see(page.locator("label"), "cloud_address_shared_label_other 3");
+    await see(row("10.0.0.2"), "cloud_address_shared_password");
+    await page.getByRole("checkbox", { name: "cloud_address_include 10.0.0.2" }).uncheck();
+    await see(row("10.0.0.2"), "cloud_address_left_out");
+    await sharedField.fill("for-two");
+    assert.equal(await bulk.textContent(), "cloud_address_add_with_other 2");
+    assert.equal(await add("10.0.0.2").isDisabled(), true, "a row left out has no password");
+    await sharedField.press("Enter");
+    await see(row("10.0.0.35"), "cloud_address_added");
+    assert.deepEqual(
+      (await sent("complete")).map(body => body.address),
+      ["10.0.0.1", "10.0.0.35"],
+    );
+  });
+
+  await check("a search that fails part way offers the shared password at its end", async () => {
+    await mount({ "10.0.0.1": "password", "10.0.0.2": "password" });
+    await page.evaluate(() => (window.holdProbe = true));
+    await find("10.0.0.1-40");
+    await page.waitForFunction(() => window.held.length === 1);
+    await page.evaluate(() => window.release());
+    await page.waitForFunction(() => window.held.length === 1);
+    await page.evaluate(() => (window.probeFails = true));
+    await page.evaluate(() => window.release());
+    await sharedField.waitFor({ timeout: 5000 });
+  });
+
+  await check("a KVM that turns out to have a password does not get the typed one", async () => {
+    await mount({ "10.0.0.1": "password", "10.0.0.2": "password", "10.0.0.3": "noPassword" });
+    await find("10.0.0.1-3");
+    await row("10.0.0.3").waitFor();
+    await sharedField.fill("for-two");
+    await page.evaluate(() => (window.kvms["10.0.0.3"] = "password"));
+    await row("10.0.0.3")
+      .getByRole("button", { name: /cloud_address_show_code/ })
+      .click();
+    await passwordOf("10.0.0.3").waitFor({ timeout: 5000 });
+    assert.equal(await sharedField.inputValue(), "");
+  });
+
+  await check("a secret without a use is dropped", async () => {
+    await mount({
+      "10.0.0.1": "password",
+      "10.0.0.2": "password",
+      "10.0.0.3": "noPassword",
+      "10.0.0.4": "noPassword",
+    });
+    await find("10.0.0.1-4");
+    await row("10.0.0.4").waitFor();
+    await sharedField.fill("for-two");
+    await answerNext([409, "adopted"], [409, "adopted"]);
+    await bulk.click();
+    await see(row("10.0.0.2"), "cloud_address_why_adopted");
+    await page.evaluate(() => {
+      window.kvms["10.0.0.3"] = window.kvms["10.0.0.4"] = "password";
+    });
+    for (const address of ["10.0.0.3", "10.0.0.4"]) {
+      await row(address)
+        .getByRole("button", { name: /cloud_address_show_code/ })
+        .click();
+      await passwordOf(address).waitFor({ timeout: 5000 });
+    }
+    assert.equal(await sharedField.inputValue(), "");
+    const usable = await page.evaluate(() =>
+      [
+        { kind: "adopted", phase: "idle" },
+        { kind: "password", phase: "added" },
+        { kind: "code", phase: "idle" },
+      ].map(window.lib.usableSecrets),
+    );
+    assert.deepEqual(usable, Array(3).fill({ password: false, code: false }));
+  });
+
+  await check("IPv6 addresses are taken, ranges of them are not", async () => {
+    assert.deepEqual(await list("[2001:DB8::0001], fd00::2\n2001:db8::1 10.0.0.1"), [
+      "10.0.0.1",
+      "2001:db8::1",
+      "fd00::2",
+    ]);
+    for (const range of ["fd00::1-5", "fd00::/120", "[fd00::1]-[fd00::2]"])
+      assert.equal((await parse(range)).ipv6Range, true, range);
+    for (const bad of ["fe80::1%eth0", "[fd00::1", "fd00:::1", "fd00::g"])
+      assert.deepEqual(await parse(bad), { invalid: bad }, bad);
+    await mount({ "fd00::2": "noPassword" });
+    await find("[fd00::2]");
+    await row("fd00::2").waitFor({ timeout: 5000 });
+    assert.deepEqual((await sent("probe"))[0], { addresses: ["fd00::2"] });
+    await find("fd00::/64");
+    await see(page.getByRole("alert"), "cloud_address_ipv6_range");
+  });
+
+  await check("a pending refusal drops the proof", async () => {
+    await mount({ "10.0.0.1": "noPassword", "10.0.0.2": "password" });
+    await find("10.0.0.1-2");
+    await row("10.0.0.1")
+      .getByRole("button", { name: /cloud_address_show_code/ })
+      .click();
+    const code = row("10.0.0.1").getByLabel("cloud_address_code_for 10.0.0.1");
+    await code.fill("BKRT-MQXZ");
+    await answerNext([409, "pending"], [409, "pending"]);
+    await code.press("Enter");
+    await see(row("10.0.0.1"), "cloud_address_why_pending");
+    await passwordOf("10.0.0.2").fill("x");
+    await add("10.0.0.2").click();
+    await see(row("10.0.0.2"), "cloud_address_why_pending");
+    for (const address of ["10.0.0.1", "10.0.0.2"]) {
+      assert.equal(await add(address).count(), 0, address);
+      assert.equal(await row(address).locator("input").count(), 0, address);
+    }
+  });
+
+  await check("Enter waits for the running search", async () => {
+    await mount({});
+    await page.evaluate(() => (window.holdProbe = true));
+    await find("10.0.0.1");
+    await addresses.press("Enter");
+    await page.clock.runFor(100);
+    assert.equal((await sent("probe")).length, 1);
+  });
+
+  await check("each Add button names its address", async () => {
+    await mount({ "10.0.0.1": "password", "10.0.0.2": "noPassword" });
+    await find("10.0.0.1-2");
+    await row("10.0.0.2")
+      .getByRole("button", { name: /cloud_address_show_code/ })
+      .click();
+    for (const address of ["10.0.0.1", "10.0.0.2"])
+      await page
+        .getByRole("button", { name: `cloud_address_row_add_of ${address}`, exact: true })
+        .waitFor({ timeout: 5000 });
+  });
+  assert.deepEqual(failures, []);
 
   // The button shows only when the cloud says that it takes addresses.
   await mount({});
@@ -404,7 +564,7 @@ try {
   await sharedField.fill("for-all");
   await row("10.0.0.3").getByLabel("cloud_address_password_different 10.0.0.3").fill("its-own");
   await page.evaluate(() => (window.hold = true));
-  await page.getByRole("button", { name: "cloud_address_add_all" }).click();
+  await page.getByRole("button", { name: /cloud_address_add_with/ }).click();
   await page.waitForFunction(() => window.held.length === 4);
   await see(row("10.0.0.6"), "cloud_address_waiting");
   assert.equal((await sent("complete")).length, 4);
@@ -520,7 +680,7 @@ try {
   await row("10.0.0.2").getByLabel("cloud_address_password_different 10.0.0.2").fill("own-secret");
   await sharedField.fill("shared-secret");
   await page.evaluate(() => (window.hold = true));
-  await page.getByRole("button", { name: "cloud_address_add_all" }).click();
+  await page.getByRole("button", { name: /cloud_address_add_with/ }).click();
   await page.waitForFunction(() => window.held.length === 4);
   await page.getByRole("button", { name: "close" }).click();
   assert.equal(await page.evaluate(() => window.aborted), 4);

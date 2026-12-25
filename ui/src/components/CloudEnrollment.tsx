@@ -34,7 +34,6 @@ export function CloudEnrollment({
   savedAppUrl,
   onApproved,
   onActive,
-  blocked,
   refreshOn,
 }: {
   // The cloud on the page, which a new request goes to.
@@ -47,8 +46,6 @@ export function CloudEnrollment({
   onApproved: () => void;
   // Says whether a request is being made, waits, or was approved.
   onActive?: (active: boolean) => void;
-  // A cloud is pairing with the device, which takes no other request meanwhile.
-  blocked?: boolean;
   // Changes when the device may hold an enrollment that this page did not ask for.
   refreshOn?: number;
 }) {
@@ -245,7 +242,7 @@ export function CloudEnrollment({
               size="SM"
               theme="light"
               text={m.access_enroll_title()}
-              disabled={!state || pending || approved || blocked}
+              disabled={!state || pending || approved}
               loading={starting}
               onClick={start}
             />

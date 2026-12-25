@@ -107,9 +107,21 @@ export function rowsFromProbe(addresses: string[], answers: ProbeAnswer[]) {
   return { rows, silent };
 }
 
-// The KVM will not be paired, whatever is tried again.
+// Nothing more is tried on this row until it is found again. A KVM with an enrollment
+// pending may be busy with another one, so the proof and the pairing are not kept.
 const final = (problem: Problem) =>
-  problem === "adopted" || problem === "unsupported" || problem === "not_allowed" ? problem : null;
+  problem === "adopted" ||
+  problem === "pending" ||
+  problem === "unsupported" ||
+  problem === "not_allowed"
+    ? problem
+    : null;
+
+// What was typed that some action of the row can still send.
+export const usableSecrets = (row: Row) => ({
+  password: row.kind === "password" && row.phase !== "added",
+  code: !!row.pairing,
+});
 
 const withoutCode = (row: Row, problem: Problem): Row => ({
   ...row,
