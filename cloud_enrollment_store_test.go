@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,6 +21,10 @@ import (
 // new manager and finds what is stored.
 func stopEnrollmentApp() {
 	cloudEnrollment.mu.Lock()
+	if cloudEnrollment.removal != nil {
+		cloudEnrollment.removal.Stop()
+	}
+	cloudEnrollment.leftover = false
 	if cloudEnrollment.current != nil {
 		cloudEnrollment.current.cancel()
 		cloudEnrollment.current = nil
@@ -186,8 +191,31 @@ func TestCloudEnrollmentDropsAStoredOneItCannotUse(t *testing.T) {
 		return func(t *testing.T) {
 			stored, _ := loadStoredCloudEnrollment()
 			change(&stored)
-			if !stored.save() {
-				t.Fatal("the test cannot write the file")
+			if err := stored.write(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	edit := func(edit func(record string) string) func(*testing.T) {
+		return func(t *testing.T) {
+			data, err := os.ReadFile(cloudEnrollmentPath)
+			if err == nil {
+				err = os.WriteFile(cloudEnrollmentPath, []byte(edit(string(data))), 0o600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	replaceWith := func(replace func(target string) error) func(*testing.T) {
+		return func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "target")
+			err := os.Rename(cloudEnrollmentPath, target)
+			if err == nil {
+				err = replace(target)
+			}
+			if err != nil {
+				t.Fatal(err)
 			}
 		}
 	}
@@ -199,10 +227,21 @@ func TestCloudEnrollmentDropsAStoredOneItCannotUse(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
-		"bad secret":   change(func(s *storedCloudEnrollment) { s.Secret = "leak-marker" }),
-		"bad code":     change(func(s *storedCloudEnrollment) { s.UserCode = "leak-marker" }),
-		"no expiry":    change(func(s *storedCloudEnrollment) { s.ExpiresAt = time.Time{} }),
-		"bad interval": change(func(s *storedCloudEnrollment) { s.Interval = -1 }),
+		"bad secret":          change(func(s *storedCloudEnrollment) { s.Secret = "leak-marker" }),
+		"bad code":            change(func(s *storedCloudEnrollment) { s.UserCode = "leak-marker" }),
+		"no expiry":           change(func(s *storedCloudEnrollment) { s.ExpiresAt = time.Time{} }),
+		"another scheme":      change(func(s *storedCloudEnrollment) { s.CloudURL = "file:///leak-marker" }),
+		"wait without an end": change(func(s *storedCloudEnrollment) { s.WaitMS = 5 }),
+		"ended":               change(func(s *storedCloudEnrollment) { s.Ended = true }),
+		"empty":               edit(func(string) string { return "" }),
+		"unknown field":       edit(func(record string) string { return strings.Replace(record, "{", `{"leak-marker":1,`, 1) }),
+		"more after it":       edit(func(record string) string { return record + "{}" }),
+		"too large":           edit(func(record string) string { return record + strings.Repeat(" ", 64<<10) }),
+		"link":                replaceWith(func(target string) error { return os.Symlink(target, cloudEnrollmentPath) }),
+		"broken link":         replaceWith(func(target string) error { return os.Symlink(target+"-gone", cloudEnrollmentPath) }),
+		"directory":           replaceWith(func(string) error { return os.Mkdir(cloudEnrollmentPath, 0o700) }),
+		"pipe":                replaceWith(func(string) error { return syscall.Mkfifo(cloudEnrollmentPath, 0o600) }),
+		"bad interval":        change(func(s *storedCloudEnrollment) { s.Interval = -1 }),
 	} {
 		t.Run(name, func(t *testing.T) {
 			var logged lockedBuffer
@@ -241,8 +280,8 @@ func storeEnrollmentThatExpired(t *testing.T) {
 	stored := startStoredEnrollment(t)
 	stopEnrollmentApp()
 	stored.ExpiresAt = time.Now().Add(-time.Hour)
-	if !stored.save() {
-		t.Fatal("the test cannot write the file")
+	if err := stored.write(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -599,16 +638,386 @@ func TestCloudEnrollmentStartWaitsAsLongAsTheCloudSays(t *testing.T) {
 }
 
 func TestCloudEnrollmentRetryAfter(t *testing.T) {
-	for header, want := range map[string]time.Duration{
-		"": 0, "junk": 0, "-5": 0, "0": 0, "90": 90, "604800": cloudEnrollmentMaxRetryAfter, "99999999999999999999": 0,
+	for header, want := range map[string]int64{
+		"": 0, "junk": 0, "-5": 0, "0": 0, "90": 90, "7200": 7200, "604800": 604800, "99999999999999999999": 0,
+		"9999999999": cloudEnrollmentMaxRetryAfter, "Fri, 02 Jan 2026 05:04:05 GMT": 7200, "Fri, 02 Jan 2026 01:04:05 GMT": 0,
 	} {
-		resp := &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {header}}}
-		if got := cloudEnrollmentRetryAfter(resp); got != want*cloudEnrollmentIntervalUnit {
+		resp := &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{
+			// The clock of the cloud, not the one of the device.
+			"Retry-After": {header}, "Date": {"Fri, 02 Jan 2026 03:04:05 GMT"},
+		}}
+		if got := cloudEnrollmentRetryAfter(resp); got != time.Duration(want)*cloudEnrollmentIntervalUnit {
 			t.Errorf("%q is %s", header, got)
 		}
 		resp.StatusCode = http.StatusOK
 		if got := cloudEnrollmentRetryAfter(resp); got != 0 {
 			t.Errorf("%q without a refusal is %s", header, got)
+		}
+	}
+}
+
+// blockRemoval makes storage refuse to unlink the record and, unless it can be overwritten, to
+// change it. It returns what undoes that.
+func blockRemoval(t *testing.T, overwritable bool) func() {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root is not refused anything")
+	}
+	dir := filepath.Dir(cloudEnrollmentPath)
+	chmod := func(path string, mode os.FileMode) {
+		if err := os.Chmod(path, mode); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Error(err)
+		}
+	}
+	if !overwritable {
+		chmod(cloudEnrollmentPath, 0o400)
+	}
+	chmod(dir, 0o500)
+	undo := func() {
+		chmod(dir, 0o700)
+		chmod(cloudEnrollmentPath, 0o600)
+	}
+	t.Cleanup(undo)
+	return undo
+}
+
+func TestCloudEnrollmentThatEndedDoesNotComeBack(t *testing.T) {
+	ends := map[string]func(t *testing.T, f *fakeEnrollmentCloud) error{
+		"cancel": func(*testing.T, *fakeEnrollmentCloud) error { return rpcCancelCloudEnrollment() },
+		"cloud URL change": func(*testing.T, *fakeEnrollmentCloud) error {
+			return rpcSetCloudUrl("https://other.example.test", "")
+		},
+		"rejected": func(t *testing.T, f *fakeEnrollmentCloud) error {
+			f.setAnswers([]fakeEnrollmentAnswer{{http.StatusOK, map[string]any{"status": "rejected"}}})
+			waitForEnrollmentStatus(t, CloudEnrollmentRejected)
+			return cloudEnrollment.leftoverError()
+		},
+		"approved": func(t *testing.T, f *fakeEnrollmentCloud) error {
+			f.setAnswers(approvedAnswer("token", "a:b"))
+			waitForEnrollmentStatus(t, CloudEnrollmentApproved)
+			return cloudEnrollment.leftoverError()
+		},
+		"gone at the cloud": func(t *testing.T, f *fakeEnrollmentCloud) error {
+			f.setAnswers([]fakeEnrollmentAnswer{{http.StatusNotFound, nil}})
+			waitForEnrollmentStatus(t, CloudEnrollmentFailed)
+			return cloudEnrollment.leftoverError()
+		},
+		"expired": func(t *testing.T, f *fakeEnrollmentCloud) error {
+			waitForEnrollmentStatus(t, CloudEnrollmentExpired)
+			return cloudEnrollment.leftoverError()
+		},
+		"reset": func(t *testing.T, f *fakeEnrollmentCloud) error {
+			if err := resetConfig(); err != nil {
+				t.Error(err)
+			}
+			return cloudEnrollment.leftoverError()
+		},
+	}
+	// The settings of the first enrollment, so that nothing but the record keeps it away.
+	restart := func(cloud string) {
+		stopEnrollmentApp()
+		config = &Config{CloudURL: cloud}
+		cloudEnrollment.resume()
+	}
+	start := func(t *testing.T, name string) *fakeEnrollmentCloud {
+		f := setupCloudEnrollmentTest(t)
+		f.dropCancels = true
+		if name == "expired" {
+			f.lifetime = 300 * time.Millisecond
+		}
+		startStoredEnrollment(t)
+		return f
+	}
+	for name, end := range ends {
+		t.Run(name+", overwritten", func(t *testing.T) {
+			f := start(t, name)
+			undo := blockRemoval(t, true)
+			if err := end(t, f); err != nil {
+				t.Fatalf("the record was overwritten, but the end gave %v", err)
+			}
+			data, err := os.ReadFile(cloudEnrollmentPath)
+			if err != nil || string(data) != `{"ended":true}` {
+				t.Fatalf("the record is %q, %v", data, err)
+			}
+			undo()
+			restart(f.server.URL)
+			if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
+				t.Fatalf("after a restart the state is %+v", state)
+			}
+			expectNoStoredEnrollment(t)
+		})
+		t.Run(name+", tried again", func(t *testing.T) {
+			f := start(t, name)
+			cloudEnrollmentRemovalRetry = 20 * time.Millisecond
+			undo := blockRemoval(t, false)
+			if err := end(t, f); !errors.Is(err, errCloudEnrollmentLeftover) {
+				t.Fatalf("the end gave %v", err)
+			}
+			time.Sleep(50 * time.Millisecond)
+			undo()
+			deadline := time.Now().Add(5 * time.Second)
+			for cloudEnrollment.leftoverError() != nil && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			expectNoStoredEnrollment(t)
+			restart(f.server.URL)
+			if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
+				t.Fatalf("after a restart the state is %+v", state)
+			}
+		})
+	}
+	t.Run("a new enrollment is not removed", func(t *testing.T) {
+		start(t, "")
+		cloudEnrollmentRemovalRetry = 50 * time.Millisecond
+		undo := blockRemoval(t, false)
+		if err := rpcCancelCloudEnrollment(); !errors.Is(err, errCloudEnrollmentLeftover) {
+			t.Fatalf("the cancel gave %v", err)
+		}
+		undo()
+		stored := startStoredEnrollment(t)
+		time.Sleep(100 * time.Millisecond)
+		if now, ok := loadStoredCloudEnrollment(); !ok || now.Secret != stored.Secret {
+			t.Fatal("the retry removed the new enrollment")
+		}
+	})
+	t.Run("a removal that is not flushed", func(t *testing.T) {
+		start(t, "")
+		dir := filepath.Dir(cloudEnrollmentPath)
+		failFlushes(t, func(flushed string) bool { return flushed == dir })
+		// The mark is in the file, whether or not its name goes.
+		if err := rpcCancelCloudEnrollment(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestCloudEnrollmentThatTheDeviceRefusesIsWithdrawn(t *testing.T) {
+	t.Run("too long", func(t *testing.T) {
+		f := setupCloudEnrollmentTest(t)
+		f.lifetime = 8 * 24 * time.Hour
+		if _, err := rpcStartCloudEnrollment(nil); err == nil {
+			t.Fatal("the device took it")
+		}
+		waitForWithdrawal(t, f)
+	})
+	t.Run("not readable", func(t *testing.T) {
+		f := setupCloudEnrollmentTest(t)
+		f.startRaw = "{"
+		if _, err := rpcStartCloudEnrollment(nil); err == nil {
+			t.Fatal("the device took it")
+		}
+		waitForWithdrawal(t, f)
+	})
+	t.Run("too long for a pairing", func(t *testing.T) {
+		h := setupPairingTest(t, "noPassword")
+		h.cloud.lifetime = 48 * time.Hour
+		if rec := h.complete(h.startProof()); rec.Code != http.StatusBadGateway {
+			t.Fatalf("the pairing answered %d", rec.Code)
+		}
+		waitForWithdrawal(t, h.cloud)
+	})
+	t.Run("15 minutes for a pairing", func(t *testing.T) {
+		h := setupPairingTest(t, "noPassword")
+		h.cloud.lifetime = 15 * time.Minute
+		h.expectPaired(h.complete(h.startProof()))
+		expectNoWithdrawal(t, h.cloud)
+	})
+}
+
+func TestCloudEnrollmentLifetimeBoundary(t *testing.T) {
+	const limit = 7*24*time.Hour + time.Hour
+	for name, over := range map[string]time.Duration{"below": -time.Minute, "above": time.Minute} {
+		t.Run(name, func(t *testing.T) {
+			f := setupCloudEnrollmentTest(t)
+			f.expiresAt = time.Now().Add(limit + over)
+			if _, err := rpcStartCloudEnrollment(nil); (err != nil) != (over > 0) {
+				t.Fatalf("the start gave %v", err)
+			}
+		})
+		t.Run(name+", from storage", func(t *testing.T) {
+			f := setupCloudEnrollmentTest(t)
+			stored := startStoredEnrollment(t)
+			stopEnrollmentApp()
+			stored.ExpiresAt = time.Now().Add(limit + over)
+			if err := stored.write(); err != nil {
+				t.Fatal(err)
+			}
+			// A clock that is not set cannot tell.
+			clockSet := make(chan struct{})
+			cloudEnrollmentClockSet = func() bool {
+				select {
+				case <-clockSet:
+					return true
+				default:
+					return false
+				}
+			}
+			cloudEnrollmentIntervalUnit = time.Millisecond
+			cloudEnrollment.resume()
+			time.Sleep(50 * time.Millisecond)
+			if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentPending {
+				t.Fatalf("without a clock the state is %+v", state)
+			}
+			close(clockSet)
+			if over < 0 {
+				time.Sleep(150 * time.Millisecond)
+				waitForEnrollmentStatus(t, CloudEnrollmentPending)
+				return
+			}
+			waitForEnrollmentStatus(t, CloudEnrollmentFailed)
+			expectNoStoredEnrollment(t)
+			waitForWithdrawal(t, f)
+		})
+	}
+}
+
+func TestCloudEnrollmentRefusedDuringAReset(t *testing.T) {
+	reboot := func(t *testing.T, during func()) {
+		previousNative, previousCommand := nativeInstance, rebootCommand
+		t.Cleanup(func() { nativeInstance, rebootCommand = previousNative, previousCommand })
+		nativeInstance = &native.EmptyNativeInterface{}
+		rebootCommand = func(...string) error { during(); return errors.New("this test does not reboot") }
+		if err := hwReboot(true, nil, 0); err == nil {
+			t.Fatal("the test rebooted the machine")
+		}
+	}
+	h := setupPairingTest(t, "noPassword")
+	proof := h.startProof()
+	if err := resetConfig(); err != nil {
+		t.Fatal(err)
+	}
+	h.config("noPassword")
+	refused := func() {
+		if _, err := rpcStartCloudEnrollment(nil); !errors.Is(err, errCloudEnrollmentResetting) {
+			t.Errorf("a start during the reset gave %v", err)
+		}
+		expectRefusal(t, h.send(http.MethodPost, "/cloud/pairing/start", "{}"), http.StatusConflict, "pending")
+		expectRefusal(t, h.complete(proof), http.StatusConflict, "pending")
+		if _, err := os.Stat(cloudEnrollmentPath); !errors.Is(err, os.ErrNotExist) {
+			t.Error("an enrollment is stored")
+		}
+	}
+	refused()
+	reboot(t, refused)
+
+	// The reboot failed: the device goes on.
+	config.CloudURL = h.cloud.server.URL
+	startStoredEnrollment(t)
+}
+
+func TestCloudEnrollmentTakesNewOnesAfterAFailedReset(t *testing.T) {
+	setupCloudEnrollmentTest(t)
+	working := configPath
+	configPath = filepath.Join(t.TempDir(), "gone", "kvm_config.json")
+	before := config
+	if err := resetConfig(); err == nil {
+		t.Fatal("the reset worked")
+	}
+	config, configPath = before, working
+	startStoredEnrollment(t)
+}
+
+func TestCloudEnrollmentWaitOutlivesARestart(t *testing.T) {
+	// The wait is 400 units, the usual one after a restart at most 65.
+	setup := func(t *testing.T) (*fakeEnrollmentCloud, time.Time) {
+		f := setupCloudEnrollmentTest(t)
+		cloudEnrollmentIntervalUnit = 2 * time.Millisecond
+		f.retryAfter = "400"
+		f.answers = []fakeEnrollmentAnswer{{http.StatusTooManyRequests, nil}, {http.StatusOK, map[string]any{"status": "pending"}}}
+		startStoredEnrollment(t)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if stored, _ := loadStoredCloudEnrollment(); stored.WaitMS > 0 {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				return f, f.pollTimes[0]
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatal("the wait is not stored")
+		return nil, time.Time{}
+	}
+	expectWait := func(t *testing.T, f *fakeEnrollmentCloud, from time.Time) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for f.pollCount() < 2 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.pollTimes) < 2 {
+			t.Fatal("the device does not poll any more")
+		}
+		if gap := f.pollTimes[1].Sub(from); gap < 795*time.Millisecond {
+			t.Fatalf("the next poll came after %s", gap)
+		}
+	}
+	t.Run("by the clock", func(t *testing.T) {
+		f, refusedAt := setup(t)
+		restartEnrollmentApp()
+		expectWait(t, f, refusedAt)
+		// It is over, so the next restart does not wait again.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if stored, _ := loadStoredCloudEnrollment(); stored.WaitMS == 0 {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatal("the wait stays in storage")
+	})
+	t.Run("without a clock", func(t *testing.T) {
+		f, _ := setup(t)
+		cloudEnrollmentClockSet = func() bool { return false }
+		restarted := time.Now()
+		restartEnrollmentApp()
+		expectWait(t, f, restarted)
+	})
+}
+
+func TestCloudEnrollmentErrorsHaveNoTextOfTheRedirect(t *testing.T) {
+	var logged lockedBuffer
+	previousLogger := cloudLogger
+	logger := zerolog.New(&logged).Level(zerolog.TraceLevel)
+	cloudLogger = &logger
+	t.Cleanup(func() { cloudLogger = previousLogger })
+
+	f := setupCloudEnrollmentTest(t)
+	redirect := func(to string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.redirectTo = to
+	}
+	redirect("https://leak-marker.example.test/leak-marker?leak-marker")
+	_, err := rpcStartCloudEnrollment(nil)
+	if err == nil || strings.Contains(err.Error(), "leak-marker") || !strings.HasPrefix(err.Error(), "failed to reach the cloud") {
+		t.Fatalf("the start gave %v", err)
+	}
+	redirect("")
+	startStoredEnrollment(t)
+	redirect("https://leak-marker.example.test/")
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(logged.String(), "poll failed") && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	cloudEnrollment.cancel()
+	cloudEnrollment.withdrawals.Wait()
+	cloudEnrollment.wg.Wait()
+	if text := logged.String(); !strings.Contains(text, "poll failed") || strings.Contains(text, "leak-marker") {
+		t.Fatalf("the log is %s", text)
+	}
+}
+
+func TestCloudEnrollmentResumedPollsAreSpread(t *testing.T) {
+	for _, seconds := range []time.Duration{5, 60, 120, 300} {
+		interval := seconds * time.Second
+		first, last := time.Duration(1<<62), time.Duration(0)
+		for range 500 {
+			delay := resumedPollDelay(interval)
+			first, last = min(first, delay), max(last, delay)
+		}
+		if first < interval || last-first < interval*8/10 {
+			t.Errorf("at %s the first polls come from %s to %s", interval, first, last)
 		}
 	}
 }

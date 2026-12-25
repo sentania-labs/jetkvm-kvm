@@ -699,7 +699,10 @@ func rpcDeregisterDevice() error {
 	if err := keepRemoteWayIn(remoteWayCloud); err != nil {
 		return err
 	}
-	return deregisterDevice()
+	if err := deregisterDevice(); err != nil {
+		return err
+	}
+	return cloudEnrollment.leftoverError()
 }
 
 func deregisterDevice() error {

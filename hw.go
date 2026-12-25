@@ -70,6 +70,7 @@ func hwReboot(force bool, postRebootAction *ota.PostRebootAction, delay time.Dur
 	if err != nil {
 		logger.Error().Err(err).Msg("failed to reboot")
 		switchToMainScreen()
+		cloudEnrollment.endReset()
 		return fmt.Errorf("failed to reboot: %w", err)
 	}
 

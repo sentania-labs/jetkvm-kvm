@@ -823,6 +823,7 @@ func resetConfig() error {
 	defaultConfig := getDefaultConfig()
 	config = &defaultConfig
 	if err := SaveConfig(); err != nil {
+		cloudEnrollment.endReset()
 		return fmt.Errorf("failed to reset config: %w", err)
 	}
 	logger.Info().Msg("Configuration reset to default")
@@ -848,10 +849,11 @@ var factoryResetPaths = []string{
 
 // beginConfigDiscard takes the lock the registration writers hold and retires a pending
 // enrollment, so it cannot store a credential into a config that is being deleted or replaced.
+// No new one starts until the reboot, or until the reset or the reboot fails.
 // It returns the unlock.
 func beginConfigDiscard() func() {
 	localAccessMu.Lock()
-	cloudEnrollment.cancel()
+	cloudEnrollment.beginReset()
 	cloudPairing.cancel()
 	return localAccessMu.Unlock
 }
@@ -898,14 +900,12 @@ func rpcFactoryReset() error {
 	// Reboot asynchronously to allow the RPC response to be sent first.
 	go func() {
 		time.Sleep(1 * time.Second)
-		// One that was started since the reset must not be there after the reboot.
-		cloudEnrollment.cancel()
 		if err := hwReboot(true, nil, 0); err != nil {
 			logger.Error().Err(err).Msg("failed to reboot after factory reset")
 		}
 	}()
 
-	return nil
+	return cloudEnrollment.leftoverError()
 }
 
 type DCPowerState struct {
@@ -1199,6 +1199,9 @@ func rpcSetCloudUrl(apiUrl string, appUrl string) error {
 		return fmt.Errorf("failed to save config: %w", err)
 	}
 
+	if currentCloudURL != apiUrl {
+		return cloudEnrollment.leftoverError()
+	}
 	return nil
 }
 

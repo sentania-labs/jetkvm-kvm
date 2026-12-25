@@ -3,17 +3,21 @@ package kvm
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
+	cryptorand "crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/jetkvm/kvm/internal/sync"
@@ -23,17 +27,18 @@ const (
 	cloudEnrollmentDefaultInterval = 5
 	// An interval above this is not believed. The device never polls faster than the cloud asks.
 	cloudEnrollmentMaxInterval = 300
-	// The cloud lets an enrollment live for up to 7 days. A longer lifetime is not believed.
-	// The hour is for clocks that differ.
+	// The cloud lets an enrollment live for up to 7 days by its own clock. The hour on top is
+	// meant: a clock of the device that is behind sees more than 7 days. A longer lifetime is
+	// not believed, neither from the cloud nor from storage.
 	cloudEnrollmentMaxLifetime = 7*24*time.Hour + time.Hour
 	// An enrollment that a pairing starts is claimed by its cloud right away.
 	cloudPairedEnrollmentMaxLifetime = 25 * time.Hour
 	// An enrollment that is not new is polled at this interval, or at the one the cloud asked
 	// for when that is longer.
 	cloudEnrollmentSlowInterval = 60
-	// The device waits as long as a 429 of the cloud says, but asks again after an hour: the
-	// limit can have been lifted, and an approval must not wait for days.
-	cloudEnrollmentMaxRetryAfter = 3600
+	// The device waits as long as a 429 of the cloud says. No limit of the cloud is longer than
+	// an enrollment lives.
+	cloudEnrollmentMaxRetryAfter = int64(cloudEnrollmentMaxLifetime / time.Second)
 	cloudEnrollmentMaxResponse   = 64 << 10
 )
 
@@ -97,16 +102,24 @@ type cloudEnrollmentSession struct {
 	resumed bool
 	// stored is set when the enrollment outlives a restart.
 	stored bool
-	// Only the poll uses these. notBefore is the wait the cloud asked for when it refused the
-	// last poll as one too many. failing is set when the last poll got no usable answer.
-	notBefore time.Duration
-	failing   bool
+	// record is what storage has of a stored enrollment. Only the poll uses it, and the two
+	// below, once the enrollment is pending.
+	record storedCloudEnrollment
+	// hold is the wait after the last poll, when the cloud refused it as one too many.
+	hold time.Duration
+	// failing is set when the last poll got no usable answer.
+	failing bool
 }
 
 // clockTrusted reports that the clock can tell if the enrollment has expired. When this
 // process started it, the lifetime was checked against the clock.
 func (s *cloudEnrollmentSession) clockTrusted() bool {
 	return !s.resumed || cloudEnrollmentClockSet()
+}
+
+// overlong reports that storage gave an expiry that no cloud gives.
+func (s *cloudEnrollmentSession) overlong() bool {
+	return s.resumed && s.clockTrusted() && time.Until(s.expiresAt) > cloudEnrollmentMaxLifetime
 }
 
 func (s *cloudEnrollmentSession) expired() bool {
@@ -134,6 +147,12 @@ type cloudEnrollmentManager struct {
 	refusedBy    string
 	refusedUntil time.Time
 	wg           sync.WaitGroup
+	// resetting is set from a reset of the config to the reboot after it. No enrollment starts.
+	resetting bool
+	// leftover is set while storage has an enrollment that ended and could not be removed.
+	// removal is the next try.
+	leftover bool
+	removal  *time.Timer
 	// withdrawals counts the requests that tell the cloud about a cancelled enrollment.
 	withdrawals sync.WaitGroup
 }
@@ -145,8 +164,43 @@ var (
 	errCloudEnrollmentCancelled = errors.New("enrollment was cancelled")
 	errCloudEnrollmentAdopted   = errors.New("device is already adopted by a cloud account")
 	errCloudEnrollmentPairing   = errors.New("a pairing started from a cloud is pending")
+	errCloudEnrollmentResetting = errors.New("the device is being reset")
 	errCloudRedirected          = errors.New("the cloud redirected the request")
+	// errCloudEnrollmentLeftover is the answer to a request that ended the enrollment.
+	errCloudEnrollmentLeftover = errors.New("the enrollment ended, but it could not be removed from storage and may return after a restart")
 )
+
+// cloudUnreachableError is a request that got no answer. The error of the HTTP client can hold
+// text of the other side, such as the address of a redirect, so only a fixed text is shown.
+type cloudUnreachableError struct{ err error }
+
+func (e *cloudUnreachableError) Unwrap() error { return e.err }
+
+func (e *cloudUnreachableError) Error() string {
+	const text = "failed to reach the cloud"
+	var (
+		timeout      net.Error
+		name         *net.DNSError
+		verification *tls.CertificateVerificationError
+		notTLS       tls.RecordHeaderError
+		alert        tls.AlertError
+	)
+	switch {
+	case errors.Is(e.err, errCloudRedirected):
+		return text + ": it redirected the request"
+	case errors.As(e.err, &name):
+		return text + ": its name was not found"
+	case errors.As(e.err, &verification):
+		return text + ": its certificate does not verify"
+	case errors.As(e.err, &notTLS), errors.As(e.err, &alert), errors.Is(e.err, http.ErrSchemeMismatch):
+		return text + ": it does not answer with TLS the device can use"
+	case errors.Is(e.err, syscall.ECONNREFUSED):
+		return text + ": it refused the connection"
+	case errors.As(e.err, &timeout) && timeout.Timeout():
+		return text + ": it did not answer in time"
+	}
+	return text
+}
 
 // pairedCloudEnrollment is an enrollment that a pairing starts (see cloud_pairing.go). It
 // goes to a cloud that is not the configured one yet.
@@ -172,13 +226,27 @@ func cloudEnrollmentPostVia(ctx context.Context, transport http.RoundTripper, cl
 	return status, err
 }
 
-// cloudEnrollmentRetryAfter is how long a 429 asks to wait, 0 when it does not say.
+// cloudEnrollmentRetryAfter is how long a 429 asks to wait, 0 when it does not say. It says so
+// in seconds or as a date. The date counts from the clock of the cloud: the one of the device
+// may not be set.
 func cloudEnrollmentRetryAfter(resp *http.Response) time.Duration {
 	if resp.StatusCode != http.StatusTooManyRequests {
 		return 0
 	}
-	seconds, err := strconv.ParseUint(resp.Header.Get("Retry-After"), 10, 63)
+	header := resp.Header.Get("Retry-After")
+	seconds, err := strconv.ParseInt(header, 10, 64)
 	if err != nil {
+		until, err := http.ParseTime(header)
+		if err != nil {
+			return 0
+		}
+		now, err := http.ParseTime(resp.Header.Get("Date"))
+		if err != nil {
+			now = time.Now()
+		}
+		seconds = int64(until.Sub(now) / time.Second)
+	}
+	if seconds <= 0 {
 		return 0
 	}
 	return time.Duration(min(seconds, cloudEnrollmentMaxRetryAfter)) * cloudEnrollmentIntervalUnit
@@ -207,7 +275,7 @@ func cloudEnrollmentRequest(ctx context.Context, transport http.RoundTripper, cl
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, 0, fmt.Errorf("failed to reach the cloud: %w", err)
+		return 0, 0, &cloudUnreachableError{err}
 	}
 	defer resp.Body.Close()
 
@@ -284,6 +352,8 @@ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudE
 	cloudURL, transport := cloudAPIURL(), cloudTransport()
 	var refused error
 	switch {
+	case m.resetting:
+		refused = errCloudEnrollmentResetting
 	case paired == nil && cloudPairing.enrolling():
 		refused = errCloudEnrollmentPairing
 	case paired == nil && config.CloudToken == "" && m.refusedBy == cloudURL && time.Now().Before(m.refusedUntil):
@@ -313,7 +383,7 @@ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudE
 	}
 
 	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
+	if _, err := cryptorand.Read(raw); err != nil {
 		m.mu.Unlock()
 		localAccessMu.Unlock()
 		return CloudEnrollmentStart{}, fmt.Errorf("failed to create enrollment secret: %w", err)
@@ -411,11 +481,14 @@ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudE
 		return CloudEnrollmentStart{}, errCloudEnrollmentCancelled
 	}
 	if err == nil && paired != nil {
-		if err = paired.commit(); err != nil {
-			m.withdraw(transport, session, created.ExpiresAt)
-		}
+		err = paired.commit()
 	}
 	if err != nil {
+		if status >= 200 && status <= 299 {
+			// The cloud has an enrollment that the device does not go on with. Its expiry may
+			// be what the device does not believe.
+			m.withdraw(transport, session, time.Now().Add(cloudEnrollmentWithdrawTimeout))
+		}
 		cancel()
 		m.current = nil
 		return CloudEnrollmentStart{}, err
@@ -429,14 +502,15 @@ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudE
 	session.screenSent = screenSent
 	session.startedAt = time.Now()
 	if paired == nil {
-		session.stored = storedCloudEnrollment{
+		session.record = storedCloudEnrollment{
 			CloudURL:   cloudURL,
 			Secret:     secret,
 			UserCode:   created.UserCode,
 			ExpiresAt:  created.ExpiresAt,
 			Interval:   seconds,
 			ScreenSent: screenSent,
-		}.save()
+		}
+		session.stored = m.storeLocked(session.record)
 	}
 	m.pendLocked(session, CloudEnrollmentStart{UserCode: created.UserCode, ExpiresAt: created.ExpiresAt, Interval: seconds})
 
@@ -499,7 +573,7 @@ func (m *cloudEnrollmentManager) cancelLocked() {
 		}
 	}
 	// The file goes whatever the cloud answers, also one that no session belongs to.
-	removeStoredCloudEnrollment()
+	m.unstoreLocked()
 	m.setState(CloudEnrollmentState{Status: CloudEnrollmentIdle})
 }
 
@@ -512,11 +586,12 @@ func (m *cloudEnrollmentManager) withdraw(transport http.RoundTripper, session *
 	}()
 }
 
-// busy reports that an enrollment is waiting for approval or is being asked for.
+// busy reports that an enrollment is waiting for approval or is being asked for, or that the
+// device is being reset.
 func (m *cloudEnrollmentManager) busy() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.current != nil
+	return m.current != nil || m.resetting
 }
 
 // displayCode is the user code of the pending enrollment for the built-in display, or "".
@@ -573,7 +648,7 @@ func (m *cloudEnrollmentManager) finish(session *cloudEnrollmentSession, state C
 	}
 	session.cancel()
 	m.current = nil
-	removeStoredCloudEnrollment()
+	m.unstoreLocked()
 	state.ScreenSent, state.ByPairing = session.screenSent, session.byPairing
 	m.setState(state)
 }
@@ -597,7 +672,21 @@ func (m *cloudEnrollmentManager) poll(ctx context.Context, session *cloudEnrollm
 		defer page.Stop()
 	}
 
-	next := time.Now().Add(delay)
+	started := time.Now()
+	next := started.Add(delay)
+	// left is how long the next poll has to wait. The first one after a restart also waits as
+	// long as the cloud said before it. When that ends is only known by a clock that is set.
+	held := session.record.wait()
+	left := func() time.Duration {
+		if held == 0 {
+			return time.Until(next)
+		}
+		hold := held - time.Since(started)
+		if session.clockTrusted() {
+			hold = min(hold, time.Until(session.record.NotBefore))
+		}
+		return max(hold, time.Until(next))
+	}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -613,19 +702,28 @@ func (m *cloudEnrollmentManager) poll(ctx context.Context, session *cloudEnrollm
 			m.finish(session, CloudEnrollmentState{Status: CloudEnrollmentExpired})
 			return
 		}
-		if !time.Now().Before(next) {
+		if session.overlong() {
+			m.withdraw(cloudTransport(), session, time.Now().Add(cloudEnrollmentWithdrawTimeout))
+			m.fail(session, errors.New("the stored enrollment cannot be used"))
+			return
+		}
+		if left() <= 0 {
 			if done := m.pollOnce(ctx, session); done {
 				return
 			}
-			delay = max(interval, session.notBefore)
+			held = 0
+			delay = max(interval, session.hold)
 			if !session.isNew() {
 				delay = max(delay, cloudEnrollmentSlow(interval))
 			}
 			next = time.Now().Add(delay)
 		}
-		wait := time.Until(next)
+		wait := left()
 		if session.clockTrusted() {
 			wait = min(wait, max(time.Until(session.expiresAt), time.Millisecond))
+		} else {
+			// The clock can be set any time.
+			wait = min(wait, cloudEnrollmentSlow(0))
 		}
 		timer.Reset(wait)
 	}
@@ -657,10 +755,12 @@ func (m *cloudEnrollmentManager) pollOnce(ctx context.Context, session *cloudEnr
 		m.finish(session, CloudEnrollmentState{Status: CloudEnrollmentExpired})
 		return true
 	}
-	session.notBefore = 0
+	hold := time.Duration(0)
 	if status == http.StatusTooManyRequests {
-		session.notBefore = max(retryAfter, cloudEnrollmentSlow(0))
+		// Devices that were refused together do not come back together.
+		hold = max(retryAfter, cloudEnrollmentSlow(0)) + rand.N(cloudEnrollmentSlow(0))
 	}
+	m.hold(session, hold)
 	// An outage can last for hours. Only its first poll is a warning.
 	failed := cloudLogger.Warn()
 	if session.failing {
@@ -733,7 +833,7 @@ func (m *cloudEnrollmentManager) approve(session *cloudEnrollmentSession, secret
 
 	session.cancel()
 	m.current = nil
-	removeStoredCloudEnrollment()
+	m.unstoreLocked()
 	m.setState(CloudEnrollmentState{Status: CloudEnrollmentApproved, ScreenSent: session.screenSent, ByPairing: session.byPairing})
 	cloudLogger.Info().Msg("cloud enrollment approved")
 	return nil
@@ -750,5 +850,5 @@ func rpcGetCloudEnrollmentState() CloudEnrollmentState {
 
 func rpcCancelCloudEnrollment() error {
 	cloudEnrollment.cancel()
-	return nil
+	return cloudEnrollment.leftoverError()
 }

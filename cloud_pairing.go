@@ -560,7 +560,7 @@ func cloudPairingStartRefusal(err error) *cloudPairingRefusal {
 	switch {
 	case errors.Is(err, errCloudEnrollmentAdopted):
 		return refusedAdopted
-	case errors.Is(err, errCloudEnrollmentPending):
+	case errors.Is(err, errCloudEnrollmentPending), errors.Is(err, errCloudEnrollmentResetting):
 		return refusedPending
 	case errors.Is(err, errCloudEnrollmentCancelled):
 		return refusedCancelled

@@ -25,9 +25,11 @@ type fakeEnrollmentCloud struct {
 	startStatus int
 	// retryAfter is the header of every 429.
 	retryAfter string
-	userCode   string
-	interval   int
-	lifetime   time.Duration
+	// expiresAt replaces the expiry that lifetime gives.
+	expiresAt time.Time
+	userCode  string
+	interval  int
+	lifetime  time.Duration
 	// answers are given to the polls in order. The last one repeats.
 	answers     []fakeEnrollmentAnswer
 	starts      []map[string]string
@@ -107,9 +109,13 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
 			if f.startRaw != "" {
 				_, _ = w.Write([]byte(f.startRaw))
 			} else if f.startStatus == http.StatusCreated {
+				expiresAt := f.expiresAt
+				if expiresAt.IsZero() {
+					expiresAt = time.Now().Add(f.lifetime)
+				}
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"userCode":  f.userCode,
-					"expiresAt": time.Now().Add(f.lifetime).UTC().Format(time.RFC3339Nano),
+					"expiresAt": expiresAt.UTC().Format(time.RFC3339Nano),
 					"interval":  f.interval,
 				})
 			}
@@ -170,6 +176,8 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
 		return nil, errors.New("this test has no capture")
 	}
 	previousStore, previousClockSet, previousNewPeriod := cloudEnrollmentPath, cloudEnrollmentClockSet, cloudEnrollmentNewPeriod
+	previousRemovalRetry := cloudEnrollmentRemovalRetry
+	cloudEnrollment.endReset()
 	config = &Config{CloudURL: f.server.URL}
 	configPath = filepath.Join(t.TempDir(), "kvm_config.json")
 	cloudEnrollmentPath = filepath.Join(t.TempDir(), "cloud-enrollment.json")
@@ -188,6 +196,13 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
 		f.server.Close()
 		config, configPath, cloudEnrollmentIntervalUnit = previousConfig, previousPath, previousUnit
 		cloudEnrollmentCapture, cloudEnrollmentWithdrawTimeout = previousCapture, previousWithdrawTimeout
+		cloudEnrollment.mu.Lock()
+		if cloudEnrollment.removal != nil {
+			cloudEnrollment.removal.Stop()
+		}
+		cloudEnrollment.leftover, cloudEnrollment.resetting = false, false
+		cloudEnrollment.mu.Unlock()
+		cloudEnrollmentRemovalRetry = previousRemovalRetry
 		cloudEnrollmentPath, cloudEnrollmentClockSet, cloudEnrollmentNewPeriod = previousStore, previousClockSet, previousNewPeriod
 		cloudEnrollment.mu.Lock()
 		cloudEnrollment.state = CloudEnrollmentState{}
