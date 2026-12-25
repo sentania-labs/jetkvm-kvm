@@ -36,23 +36,34 @@ const (
 // process: "consoleTap x y ms" and "consoleDrag dx dy". It says if the
 // event was one of them.
 func consolePageTouch(event string) bool {
+	touch, ok := parseConsoleTouch(event)
+	if ok && touch != nil {
+		go touch(consolePage)
+	}
+	return ok
+}
+
+// parseConsoleTouch reads an event of the console page. ok: the event is
+// one of the page. touch is what it does to the page, or nil for an event
+// that cannot be read.
+func parseConsoleTouch(event string) (touch func(*consolePageState), ok bool) {
 	name, values, _ := strings.Cut(event, " ")
 	switch name {
 	case "consoleTap":
 		var x, y int
 		var at uint32
 		if n, _ := fmt.Sscanf(values, "%d %d %d", &x, &y, &at); n == 3 {
-			go consolePage.tap(x, y, at)
+			return func(c *consolePageState) { c.tap(x, y, at) }, true
 		}
 	case "consoleDrag":
 		var dx, dy int
 		if n, _ := fmt.Sscanf(values, "%d %d", &dx, &dy); n == 2 {
-			go consolePage.drag(dx, dy)
+			return func(c *consolePageState) { c.drag(dx, dy) }, true
 		}
 	default:
-		return false
+		return nil, false
 	}
-	return true
+	return nil, true
 }
 
 // tap: the page was tapped at x, y of its picture, at the time at of the

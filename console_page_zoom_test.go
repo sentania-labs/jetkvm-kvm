@@ -501,21 +501,38 @@ func TestConsolePageAZoomThatWaitsIsDroppedWhenThePageGoes(t *testing.T) {
 }
 
 func TestConsolePageTouchEvents(t *testing.T) {
+	// The events are read here and not sent: consolePageTouch runs each
+	// in a goroutine of its own, which would outlive the test.
+	for event, want := range map[string]struct{ ok, acts bool }{
+		"consoleTap 150 84 1000": {true, true},
+		"consoleDrag -20 30":     {true, true},
+		"consoleTap":             {true, false},
+		"consoleTap 1 2":         {true, false},
+		"consoleDrag x y":        {true, false},
+		"openConsolePage":        {false, false},
+		"consoleTapped 1 2 3":    {false, false},
+		"":                       {false, false},
+	} {
+		touch, ok := parseConsoleTouch(event)
+		if ok != want.ok || (touch != nil) != want.acts {
+			t.Errorf("the event %q: of the console page %v, acts %v; want %v, %v", event, ok, touch != nil, want.ok, want.acts)
+		}
+	}
+
+	// What was read reaches the page: two taps zoom in at the place of
+	// the second, a drag moves.
 	h := useConsolePage(t, ConsolePageSwipe)
 	h.native.running = true
 	h.swipeRight()
-	for event, want := range map[string]bool{
-		"consoleTap 150 84 1000": true,
-		"consoleDrag -20 30":     true,
-		"consoleTap":             true,
-		"consoleTap 1 2":         true,
-		"consoleDrag x y":        true,
-		"openConsolePage":        false,
-		"consoleTapped 1 2 3":    false,
-		"":                       false,
-	} {
-		if got := consolePageTouch(event); got != want {
-			t.Errorf("the event %q is an event of the console page: %v, want %v", event, got, want)
-		}
+	for _, event := range []string{"consoleTap 150 84 1000", "consoleTap 152 86 1200"} {
+		touch, _ := parseConsoleTouch(event)
+		touch(h.page)
+		h.drain()
 	}
+	h.expectZoomed(true)
+	h.expectView(zoomedAt(976, 556))
+	touch, _ := parseConsoleTouch("consoleDrag -20 30")
+	touch(h.page)
+	h.drain()
+	h.expectView(zoomedAt(996, 526))
 }
