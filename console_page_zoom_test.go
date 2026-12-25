@@ -1,6 +1,8 @@
 package kvm
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -85,8 +87,6 @@ func TestConsolePageZoomsAtThePlaceOfTheTap(t *testing.T) {
 		// its middle from the still.
 		{"the first pixel", 0, 0, zoomedAt(3, 3), 150, 84},
 		{"the last pixel", 299, 167, zoomedAt(1916, 1076), 1770, 996},
-		// A tap beside the picture is a tap on its edge.
-		{"outside", -30, 400, zoomedAt(3, 1076), 150, 996},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := useConsolePage(t, ConsolePageSwipe)
@@ -180,7 +180,9 @@ func TestConsolePageASingleTapStillWakesTheScreen(t *testing.T) {
 	w.expectZoomed(true)
 }
 
-func TestConsolePageADoubleTapWithoutAPictureIsATap(t *testing.T) {
+func TestConsolePageADoubleTapNeverWakesTheScreen(t *testing.T) {
+	// Without a picture there is nothing to zoom into. The two taps are
+	// not a tap: the key is for one tap only.
 	w := useConsoleWake(t, ConsolePageSwipe)
 	w.busy = "a session is connected"
 	w.native.signal = false
@@ -189,8 +191,58 @@ func TestConsolePageADoubleTapWithoutAPictureIsATap(t *testing.T) {
 	w.busy = ""
 
 	w.doubleTap(150, 84)
+	w.advance(time.Minute)
 	w.expectZoomed(false)
+	w.expectActions(0)
+
+	// One tap still does.
+	w.tap(150, 84)
+	w.advance(consoleTapSettle)
 	w.expectActions(1)
+}
+
+func TestConsolePageADoubleTapBesideThePictureDoesNotZoom(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.native.running = true
+	// A frame of 4:3 is 224 wide in the picture, with bars of 38 beside it.
+	h.native.width, h.native.height = 1024, 768
+	h.native.picture = native.ConsoleStillRect{X: 38, Y: 0, Width: 224, Height: 168}
+	h.swipeRight()
+	h.expectCounts(1, 0, 0)
+
+	for name, place := range map[string][2]int{
+		// The picture starts 36 pixels below the top of the page.
+		"the header of the page": {150, -16},
+		"below the picture":      {150, 168},
+		"the left bar":           {37, 84},
+		"the right bar":          {262, 84},
+	} {
+		h.doubleTap(place[0], place[1])
+		h.advance(time.Second)
+		h.expectZoomed(false)
+		if stills, _, _ := h.native.counts(); stills != 1 {
+			t.Fatalf("%s: a double tap there took a still", name)
+		}
+	}
+	// One tap on the picture and one beside it are not on the picture,
+	// whichever comes first.
+	for _, taps := range [][2]int{{40, 30}, {30, 40}} {
+		h.tap(taps[0], 84)
+		h.advance(100 * time.Millisecond)
+		h.tap(taps[1], 84)
+		h.expectZoomed(false)
+		h.advance(time.Second)
+	}
+
+	// The first and the last pixel of the picture are on it.
+	h.doubleTap(38, 0)
+	h.expectZoomed(true)
+	h.expectView(zoomedAt(2, 2))
+	h.advance(time.Second)
+	// Zoomed, the header does not take the zoom away either.
+	h.doubleTap(150, -16)
+	h.expectZoomed(true)
+	h.expectCounts(2, 0, 0)
 }
 
 func TestConsolePageDragMovesTheZoomedPart(t *testing.T) {
@@ -535,4 +587,289 @@ func TestConsolePageTouchEvents(t *testing.T) {
 	touch(h.page)
 	h.drain()
 	h.expectView(zoomedAt(996, 526))
+}
+
+// tapsDuring makes a double tap while the page waits for the frame of its
+// nth request: the taps reach the page before the frame does.
+func (h *consoleTest) doubleTapDuring(call int) {
+	h.native.duringStill = func(n int) {
+		if n != call {
+			return
+		}
+		at := uint32(h.clock.UnixMilli())
+		h.page.tap(150, 84, at)
+		h.page.tap(150, 84, at+150)
+	}
+}
+
+func (h *consoleTest) expectShownStills(want ...uint32) {
+	h.t.Helper()
+	h.native.mu.Lock()
+	defer h.native.mu.Unlock()
+	if fmt.Sprint(h.native.shown) != fmt.Sprint(want) {
+		h.t.Fatalf("the stills %v came into the picture, want %v", h.native.shown, want)
+	}
+}
+
+func TestConsolePageAStillOfAnEarlierViewIsNotShown(t *testing.T) {
+	t.Run("a move that ends after the double tap for the whole screen", func(t *testing.T) {
+		h := useConsolePage(t, ConsolePageSwipe)
+		h.native.running = true
+		h.swipeRight()
+		h.doubleTap(150, 84)
+		h.expectShownStills(1, 2)
+
+		// The third still is of the move. The double tap comes while the
+		// page waits for it, and the fourth is of the whole screen.
+		h.doubleTapDuring(3)
+		h.dragBy(-100, 0)
+		h.expectCounts(4, 0, 0)
+		h.expectShownStills(1, 2, 4)
+		h.expectView(wholeScreen)
+		h.expectZoomed(false)
+		h.expectPicture()
+	})
+	t.Run("the whole screen that ends after a double tap to zoom", func(t *testing.T) {
+		h := useConsolePage(t, ConsolePageSwipe)
+		h.native.running = true
+		h.swipeRight()
+		h.advance(time.Minute)
+		h.doubleTap(150, 84)
+		h.doubleTap(150, 84)
+		h.expectShownStills(1, 2, 3)
+		h.expectZoomed(false)
+
+		// A still of the whole screen is under way, as after a wake
+		// action, when the double tap comes.
+		h.doubleTapDuring(4)
+		h.page.mu.Lock()
+		h.page.requestStillLocked(h.clock, true)
+		h.page.mu.Unlock()
+		h.drain()
+		h.expectShownStills(1, 2, 3, 5)
+		h.expectView(zoomedAt(963, 543))
+		h.expectZoomed(true)
+	})
+	t.Run("a zoom that ends after the page went and came back", func(t *testing.T) {
+		h := useConsolePage(t, ConsolePageSwipe)
+		h.native.running = true
+		h.swipeRight()
+		h.advance(time.Minute)
+
+		// While the page waits for the zoomed still the display dims and
+		// is lit again, and a swipe opens the page again.
+		h.native.duringStill = func(call int) {
+			if call != 2 {
+				return
+			}
+			consoleDisplayLit.Store(false)
+			h.page.backlightChanged()
+			consoleDisplayLit.Store(true)
+			h.page.backlightChanged()
+			h.page.open()
+		}
+		h.doubleTap(150, 84)
+		h.expectScreen(consoleScreen)
+		// The zoomed still does not come up as the whole screen of the new
+		// showing. The still of that showing does.
+		h.expectShownStills(1, 3)
+		h.expectView(wholeScreen)
+		h.expectZoomed(false)
+		h.expectPicture()
+	})
+}
+
+func TestConsolePageStaysZoomedUntilTheWholeScreenIsUp(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.native.running = true
+	h.swipeRight()
+	h.doubleTap(150, 84)
+	h.expectZoomed(true)
+	h.expectShownStills(1, 2)
+
+	// The still of the whole screen does not come. The part stays up, and
+	// the page stays zoomed with it: a swipe does not leave it.
+	h.native.stillErr = errors.New("the frame has no usable size")
+	h.doubleTap(150, 84)
+	h.expectView(wholeScreen)
+	h.expectZoomed(true)
+	h.expectPicture()
+	h.expectShownStills(1, 2)
+	if !h.page.stillZoomed {
+		t.Fatal("the page takes the part of the screen for the whole screen")
+	}
+
+	// A second double tap asks again.
+	h.native.stillErr = nil
+	h.doubleTap(150, 84)
+	h.expectView(wholeScreen)
+	h.expectZoomed(false)
+	h.expectShownStills(1, 2, 3)
+	if h.page.stillZoomed {
+		t.Fatal("the page takes the whole screen for a part of it")
+	}
+}
+
+func TestConsolePageADragAfterTheDoubleTapForTheWholeScreenKeepsTheZoom(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.native.running = true
+	h.swipeRight()
+	h.doubleTap(150, 84)
+	h.native.stillErr = errors.New("the frame has no usable size")
+	h.doubleTap(150, 84)
+	h.expectZoomed(true)
+
+	h.native.stillErr = nil
+	h.dragBy(-10, 0)
+	h.expectView(zoomedAt(973, 543))
+	h.expectZoomed(true)
+	// The stills after it are of the part again.
+	h.dragBy(0, -10)
+	h.expectView(zoomedAt(973, 553))
+}
+
+func TestConsolePageAMoveWithoutAStillLeavesThePageWhereThePictureIs(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.native.running = true
+	h.swipeRight()
+	h.doubleTap(150, 84)
+
+	h.native.stillErr = errors.New("the frame has no usable size")
+	h.dragBy(-100, 0)
+	h.expectView(zoomedAt(1063, 543))
+	h.expectZoomed(true)
+
+	// The part that is up is still the one around 963, and the next move
+	// starts there.
+	h.native.stillErr = nil
+	h.dragBy(-10, 0)
+	h.expectView(zoomedAt(973, 543))
+}
+
+func TestConsolePageAPartOfTheScreenNeverComesBackAsTheWholeScreen(t *testing.T) {
+	w := useConsoleWake(t, ConsolePageSwipe)
+	w.native.running = true
+	w.swipeRight()
+	w.advance(time.Minute)
+	w.doubleTap(150, 84)
+	w.expectZoomed(true)
+	w.expectPicture()
+
+	// The computer stops to send a picture: the zoom ends.
+	w.native.signal = false
+	w.dragBy(-10, 0)
+	w.expectMessage("No signal")
+	w.expectZoomed(false)
+
+	// A tap wakes the screen, and the stills after it do not come. The
+	// page has no picture then: the last one was a part of the screen.
+	w.native.stillErr = errors.New("the frame has no usable size")
+	w.tap(150, 84)
+	w.advance(consoleTapSettle)
+	w.expectActions(2)
+	w.advance(consoleWakeSettle + consoleWakeRefresh)
+	w.native.mu.Lock()
+	hidden := w.native.hidden["console_image"]
+	w.native.mu.Unlock()
+	if !hidden {
+		t.Fatal("the part of the screen is up again, and the page is not zoomed")
+	}
+
+	// The next still is of the whole screen.
+	w.native.stillErr = nil
+	w.native.signal = true
+	w.advance(consoleWakeActionInterval)
+	w.tap(150, 84)
+	w.advance(consoleTapSettle + consoleWakeSettle)
+	w.expectView(wholeScreen)
+	w.expectPicture()
+}
+
+func TestConsolePageADragBeforeTheFirstZoomedStillMovesIt(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+
+	// Nobody is connected, and the video was started a moment ago: the
+	// zoomed still waits for the end of the second.
+	h.swipeRight()
+	h.expectCounts(1, 1, 1)
+	h.advance(100 * time.Millisecond)
+	h.doubleTap(150, 84)
+	h.expectZoomed(true)
+	h.expectCounts(1, 1, 1)
+
+	// The first zoomed still shows one pixel of the frame for each of the
+	// picture, so the drag moves it by its own length.
+	h.dragBy(-40, 0)
+	h.expectCounts(1, 1, 1)
+	h.advance(consoleForcedStartInterval)
+	h.expectCounts(2, 2, 2)
+	h.expectView(zoomedAt(1003, 543))
+	h.expectZoomed(true)
+	if h.page.zoomX != 1003 || h.page.zoomY != 543 {
+		t.Fatalf("the middle of the part is %d, %d; want 1003, 543", h.page.zoomX, h.page.zoomY)
+	}
+}
+
+func TestConsolePageAZoomTakesTheStillsOfAnEarlierWakeAction(t *testing.T) {
+	w := useConsoleWake(t, ConsolePageSwipe)
+
+	// Nobody is connected. The swipe wakes the screen, and the first of
+	// the two stills after it starts the video.
+	w.swipeRight()
+	w.expectActions(1)
+	w.advance(consoleWakeSettle)
+	w.expectCounts(1, 1, 1)
+
+	// The zoom takes its own still. The second still of the wake action
+	// would be one more video start for a page that nobody touches.
+	w.advance(time.Second)
+	w.doubleTap(150, 84)
+	w.expectZoomed(true)
+	w.expectCounts(2, 2, 2)
+	w.advance(time.Minute)
+	w.expectCounts(2, 2, 2)
+	w.expectZoomed(true)
+	w.expectActions(1)
+}
+
+func TestConsolePageTakesTouchesInTheOrderOfTheDisplay(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.native.running = true
+	h.swipeRight()
+
+	// A tap, a drag and a tap in 350 ms: the drag is between the taps, so
+	// they are not a double tap.
+	for _, event := range []string{"consoleTap 150 84 1000", "consoleDrag 40 0", "consoleTap 150 84 1350"} {
+		if !h.page.touchEvent(event) {
+			t.Fatalf("%s is not an event of the page", event)
+		}
+	}
+	// One worker takes them all, and the caller did not wait for it.
+	if len(h.pending) != 1 {
+		t.Fatalf("%d workers were started for three touches, want 1", len(h.pending))
+	}
+	h.expectZoomed(false)
+	h.drain()
+	h.expectZoomed(false)
+	h.expectCounts(1, 0, 0)
+
+	// A second tap makes the double tap, and the worker starts again.
+	h.page.touchEvent("consoleTap 150 84 1500")
+	h.drain()
+	h.expectZoomed(true)
+	h.expectView(zoomedAt(963, 543))
+
+	// Touches that the page cannot keep up with are dropped, not kept
+	// without end.
+	for range 3 * consoleTouchQueue {
+		h.page.touchEvent("consoleDrag -1 0")
+	}
+	if len(h.page.touches) != consoleTouchQueue || len(h.pending) != 1 {
+		t.Fatalf("%d touches wait with %d workers, want %d and 1", len(h.page.touches), len(h.pending), consoleTouchQueue)
+	}
+	h.drain()
+	h.expectView(zoomedAt(963+consoleTouchQueue, 543))
+	if len(h.page.touches) != 0 {
+		t.Fatal("touches are left")
+	}
 }

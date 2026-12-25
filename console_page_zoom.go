@@ -36,11 +36,50 @@ const (
 // process: "consoleTap x y ms" and "consoleDrag dx dy". It says if the
 // event was one of them.
 func consolePageTouch(event string) bool {
+	return consolePage.touchEvent(event)
+}
+
+// consoleTouchQueue is how many taps and drags may wait for the page. A
+// person does not make this many while the page takes one.
+const consoleTouchQueue = 32
+
+// touchEvent takes an event of the display. The page takes the taps and
+// drags in the order of the display, one after the other: a drag between
+// two taps is between them for the page too. The caller is not kept
+// waiting for the page.
+func (c *consolePageState) touchEvent(event string) bool {
 	touch, ok := parseConsoleTouch(event)
-	if ok && touch != nil {
-		go touch(consolePage)
+	if !ok || touch == nil {
+		return ok
 	}
-	return ok
+	c.touchMu.Lock()
+	defer c.touchMu.Unlock()
+	if len(c.touches) >= consoleTouchQueue {
+		consoleLogger.Warn().Str("event", event).Msg("too many touches wait for the console page: dropped")
+		return true
+	}
+	c.touches = append(c.touches, touch)
+	if !c.touchWorking {
+		c.touchWorking = true
+		c.run(c.touchWork)
+	}
+	return true
+}
+
+// touchWork takes the touches that wait until none does.
+func (c *consolePageState) touchWork() {
+	for {
+		c.touchMu.Lock()
+		if len(c.touches) == 0 {
+			c.touchWorking = false
+			c.touchMu.Unlock()
+			return
+		}
+		touch := c.touches[0]
+		c.touches = c.touches[1:]
+		c.touchMu.Unlock()
+		touch(c)
+	}
 }
 
 // parseConsoleTouch reads an event of the console page. ok: the event is
@@ -68,7 +107,7 @@ func parseConsoleTouch(event string) (touch func(*consolePageState), ok bool) {
 
 // tap: the page was tapped at x, y of its picture, at the time at of the
 // display in milliseconds. One tap wakes the screen of the computer when no
-// second one follows; two are a double tap, which zooms and wakes nothing.
+// second one follows; two are a double tap, which wakes nothing.
 func (c *consolePageState) tap(x, y int, at uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -76,12 +115,13 @@ func (c *consolePageState) tap(x, y int, at uint32) {
 		return
 	}
 	if c.tapTimer != nil {
-		// The two may arrive in either order.
+		// The clock of the display is 32 bits wide and starts again.
 		apart := time.Duration(int32(at-c.tapAt)) * time.Millisecond
 		near := max(x-c.tapX, c.tapX-x) <= consoleDoubleTapSlop && max(y-c.tapY, c.tapY-y) <= consoleDoubleTapSlop
+		firstX, firstY := c.tapX, c.tapY
 		c.stopTapLocked()
 		if max(apart, -apart) <= consoleDoubleTap && near {
-			c.doubleTapLocked(x, y)
+			c.doubleTapLocked(firstX, firstY, x, y)
 			return
 		}
 		// Too far apart: the first tap is forgotten, and this one is a
@@ -117,28 +157,37 @@ func (c *consolePageState) tapSettled(generation uint64) {
 	}
 }
 
-func (c *consolePageState) doubleTapLocked(x, y int) {
+// onPictureLocked: the place x, y of the picture widget shows a pixel of
+// the screen. The header of the page, the black bars beside a picture of
+// another shape and a page without a picture do not.
+func (c *consolePageState) onPictureLocked(x, y int) bool {
+	picture := c.stillPicture
+	return c.view == consoleViewStill && x >= picture.X && x < picture.X+picture.Width &&
+		y >= picture.Y && y < picture.Y+picture.Height
+}
+
+// doubleTapLocked: two taps, the first at firstX, firstY and the second at
+// x, y. On the picture they zoom in at the second, or ask for the whole
+// screen again. Anywhere else they do nothing. A double tap never wakes
+// the screen of the computer.
+func (c *consolePageState) doubleTapLocked(firstX, firstY, x, y int) {
+	if !c.onPictureLocked(firstX, firstY) || !c.onPictureLocked(x, y) {
+		consoleLogger.Debug().Uint64("showing", c.showing).Msg("double tap beside the picture: nothing")
+		return
+	}
 	now := c.now()
 	if c.zoomed {
+		// The page stays zoomed until the still of the whole screen is up.
 		consoleLogger.Debug().Uint64("showing", c.showing).Msg("double tap: back to the whole screen")
-		c.setZoomLocked(false)
+		c.zoomingOut = true
+		c.zoomSeq++
 		c.zoomStillLocked(now)
 		return
 	}
+	// The place of the tap in the frame.
 	picture, region := c.stillPicture, c.stillRegion
-	if c.view != consoleViewStill || picture.Width < 1 || picture.Height < 1 {
-		// No picture to zoom into. The taps wake the screen as one does.
-		if c.mayWakeLocked(now) {
-			c.startWakeLocked(now)
-		}
-		return
-	}
-	// The place of the tap in the frame. A tap on a black bar is a tap on
-	// the edge of the picture.
-	px := min(max(x-picture.X, 0), picture.Width-1)
-	py := min(max(y-picture.Y, 0), picture.Height-1)
-	c.zoomX = region.X + (2*px+1)*region.Width/(2*picture.Width)
-	c.zoomY = region.Y + (2*py+1)*region.Height/(2*picture.Height)
+	c.zoomX = region.X + (2*(x-picture.X)+1)*region.Width/(2*picture.Width)
+	c.zoomY = region.Y + (2*(y-picture.Y)+1)*region.Height/(2*picture.Height)
 	consoleLogger.Debug().Uint64("showing", c.showing).Int("x", c.zoomX).Int("y", c.zoomY).Msg("double tap: zoom")
 	c.setZoomLocked(true)
 	c.zoomStillLocked(now)
@@ -151,16 +200,33 @@ func (c *consolePageState) drag(dx, dy int) {
 	defer c.mu.Unlock()
 	// A drag is not a tap, and it does not make one of two a double tap.
 	c.stopTapLocked()
-	picture, region := c.stillPicture, c.stillRegion
-	if !c.zoomed || !c.stillZoomed || picture.Width < 1 || picture.Height < 1 || !c.shownLocked(c.epoch) {
+	if !c.zoomed || !c.shownLocked(c.epoch) {
 		return
 	}
-	// The part stays inside the frame, so a drag at an edge does not add up.
-	c.zoomX = min(max(c.zoomX-dx*region.Width/picture.Width, region.Width/2), c.stillWidth-region.Width+region.Width/2)
-	c.zoomY = min(max(c.zoomY-dy*region.Height/picture.Height, region.Height/2), c.stillHeight-region.Height+region.Height/2)
+	// A move after the double tap for the whole screen: the page stays
+	// zoomed.
+	c.zoomingOut = false
+	if picture, region := c.stillPicture, c.stillRegion; c.stillZoomed && picture.Width > 0 && picture.Height > 0 {
+		// The part stays inside the frame, so a drag at an edge does not
+		// add up.
+		c.zoomX = min(max(c.zoomX-dx*region.Width/picture.Width, region.Width/2), c.stillWidth-region.Width+region.Width/2)
+		c.zoomY = min(max(c.zoomY-dy*region.Height/picture.Height, region.Height/2), c.stillHeight-region.Height+region.Height/2)
+	} else {
+		// The first zoomed still is not there yet. It will show one pixel
+		// of the frame for each of the picture, and the capture moves the
+		// part to lie inside the frame.
+		c.zoomX = min(max(c.zoomX-dx, 0), max(c.stillWidth-1, 0))
+		c.zoomY = min(max(c.zoomY-dy, 0), max(c.stillHeight-1, 0))
+	}
 	c.zoomSeq++
 	consoleLogger.Debug().Uint64("showing", c.showing).Int("x", c.zoomX).Int("y", c.zoomY).Msg("drag: the zoomed part moves")
 	c.zoomStillLocked(c.now())
+}
+
+// zoomCentreLocked: the page is at the part of the screen that is up.
+func (c *consolePageState) zoomCentreLocked() {
+	c.zoomX = c.stillRegion.X + c.stillRegion.Width/2
+	c.zoomY = c.stillRegion.Y + c.stillRegion.Height/2
 }
 
 // setZoomLocked makes the page zoomed or not, here and in the native
@@ -170,6 +236,7 @@ func (c *consolePageState) setZoomLocked(zoomed bool) {
 		return
 	}
 	c.zoomed = zoomed
+	c.zoomingOut = false
 	c.zoomSeq++
 	if zoomed {
 		_, _ = nativeInstance.UIObjAddState("console_image", consoleZoomedState)
@@ -178,12 +245,23 @@ func (c *consolePageState) setZoomLocked(zoomed bool) {
 	}
 }
 
-// resetZoomLocked ends the zoom without a new still: the page went away, or
-// a new showing begins.
+// resetZoomLocked ends the zoom without a still of the whole screen: the
+// page went away, a new showing begins, or no zoomed still came. A zoomed
+// still that is the last one goes with the zoom, so a part of the screen is
+// never up, and never comes back, as the whole screen. The caller renders.
 func (c *consolePageState) resetZoomLocked() {
 	c.stopTapLocked()
 	c.stopZoomTimerLocked()
 	c.setZoomLocked(false)
+	if !c.stillZoomed {
+		return
+	}
+	c.stillZoomed = false
+	c.haveStill = false
+	c.zoomLeft = true
+	if c.view == consoleViewStill {
+		c.view = consoleViewEmpty
+	}
 }
 
 func (c *consolePageState) stopZoomTimerLocked() {

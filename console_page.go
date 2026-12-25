@@ -100,12 +100,20 @@ type consolePageState struct {
 	wakeGeneration uint64
 
 	// zoomed: the picture shows the part of the frame around zoomX, zoomY,
-	// a point of the frame. zoomSeq changes with each zoom and each move.
+	// a point of the frame, or will when its still is there. A swipe does
+	// not leave the page then. zoomSeq changes with each zoom, each move
+	// and each end of a zoom: a still and a timer carry the number they
+	// were asked for with, and do nothing when it is not the current one.
 	zoomed       bool
 	zoomX, zoomY int
 	zoomSeq      uint64
-	// zoomLeft: the page was left with a zoomed still as its last. The next
-	// showing does not show it as the whole screen and asks for a new one.
+	// zoomingOut: a double tap asked for the whole screen. The page stays
+	// zoomed, with the part up, until the still of the whole screen is
+	// there: the picture and the zoom always agree.
+	zoomingOut bool
+	// zoomLeft: a zoom ended with a zoomed still as the last one. That
+	// still is never shown as the whole screen: the page has none until a
+	// new one, and asks for it also inside consoleWakeInterval.
 	zoomLeft bool
 	// zoomTimer waits for the time when the video may be started again for
 	// a still that a person asked for.
@@ -116,6 +124,13 @@ type consolePageState struct {
 	tapGeneration uint64
 	tapX, tapY    int
 	tapAt         uint32
+
+	// touches are the taps and drags that the display sent, in its order.
+	// One worker takes them, one after the other. touchMu guards them, not
+	// mu: the display is not kept waiting for a page that is at work.
+	touchMu      sync.Mutex
+	touches      []func(*consolePageState)
+	touchWorking bool
 
 	rotateTimer      consoleTimer
 	rotateGeneration uint64
@@ -348,8 +363,8 @@ func (c *consolePageState) nativeRestarted() {
 	c.view = consoleViewEmpty
 	c.haveStill = false
 	c.stillZoomed = false
-	c.zoomLeft = false
 	c.resetZoomLocked()
+	c.zoomLeft = false
 	c.lastWake = time.Time{}
 	c.lastStart = time.Time{}
 	// The new process starts on its boot screen. The interval starts again,
@@ -477,9 +492,9 @@ func (c *consolePageState) startWakeLocked(now time.Time) {
 	c.renderLocked()
 
 	c.stopWakeLocked()
-	generation, showing := c.wakeGeneration, c.showing
+	generation, showing, seq := c.wakeGeneration, c.showing, c.zoomSeq
 	for _, wait := range []time.Duration{consoleWakeSettle, consoleWakeSettle + consoleWakeRefresh} {
-		c.wakeTimers = append(c.wakeTimers, c.afterFunc(wait, func() { c.wakeStill(generation, showing) }))
+		c.wakeTimers = append(c.wakeTimers, c.afterFunc(wait, func() { c.wakeStill(generation, showing, seq) }))
 	}
 }
 
@@ -492,11 +507,12 @@ func (c *consolePageState) stopWakeLocked() {
 }
 
 // wakeStill asks for one of the stills after a wake action, for the showing
-// that the action was done for.
-func (c *consolePageState) wakeStill(generation, showing uint64) {
+// and the view that the action was done for. A zoom or a move since then
+// took its own still, and the page does not take one more for the action.
+func (c *consolePageState) wakeStill(generation, showing, seq uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if generation != c.wakeGeneration || showing != c.showing || !c.shownLocked(c.epoch) {
+	if generation != c.wakeGeneration || showing != c.showing || seq != c.zoomSeq || !c.shownLocked(c.epoch) {
 		return
 	}
 	c.requestStillLocked(c.now(), true)
@@ -509,16 +525,6 @@ func (c *consolePageState) beginShowingLocked() {
 	c.showing++
 	c.wanted = 0
 	c.resetZoomLocked()
-	if c.stillZoomed {
-		// The last still shows a part of the screen. It does not come up
-		// as the whole screen: the page has no still until a new one.
-		c.stillZoomed = false
-		c.haveStill = false
-		c.zoomLeft = true
-		if c.view == consoleViewStill {
-			c.view = consoleViewEmpty
-		}
-	}
 	if osServicesOwnsVideo() {
 		c.view = consoleViewUnavailable
 	} else if c.view == consoleViewUnavailable || c.view == consoleViewWaking {
@@ -603,7 +609,7 @@ func (c *consolePageState) work() {
 	for {
 		c.mu.Lock()
 		request := consoleRequest{showing: c.wanted, epoch: c.epoch, shownAt: c.wantedAt, forced: c.wantedForced, seq: c.zoomSeq}
-		if c.zoomed {
+		if c.zoomed && !c.zoomingOut {
 			request.view = native.ConsoleStillView{Zoom: true, X: c.zoomX, Y: c.zoomY}
 		}
 		c.wanted = 0
@@ -638,10 +644,16 @@ func (c *consolePageState) publishLocked(request consoleRequest, result consoleC
 	}
 	current := request.showing == c.showing
 	owned := osServicesOwnsVideo()
+	// stale: the page zoomed, moved or ended a zoom after the request. Its
+	// still shows another part of the screen than the page is at now.
+	stale := request.seq != c.zoomSeq
 	switch {
 	case owned:
 		// The message is up, and the hardware capture's frame is not for
 		// the page while OS Services has the video.
+	case result.still != nil && stale:
+		consoleLogger.Debug().Uint64("showing", request.showing).Uint32("id", result.still.ID).Bool("zoomed", request.view.Zoom).
+			Msg("the still is of an earlier view: dropped")
 	case result.still != nil:
 		shown, err := nativeInstance.UIConsoleStillShow(result.still.ID)
 		if err != nil || !shown {
@@ -659,10 +671,13 @@ func (c *consolePageState) publishLocked(request consoleRequest, result consoleC
 		c.stillPicture = result.still.Picture
 		c.stillZoomed = request.view.Zoom
 		c.zoomLeft = false
-		if c.zoomed && request.view.Zoom && request.seq == c.zoomSeq {
+		switch {
+		case c.zoomed && !request.view.Zoom:
+			// The whole screen is up: the zoom ends here, not before.
+			c.setZoomLocked(false)
+		case c.zoomed:
 			// The capture moved the part to lie inside the frame.
-			c.zoomX = c.stillRegion.X + c.stillRegion.Width/2
-			c.zoomY = c.stillRegion.Y + c.stillRegion.Height/2
+			c.zoomCentreLocked()
 		}
 	case result.keep:
 		if c.view == consoleViewWaking {
@@ -676,10 +691,18 @@ func (c *consolePageState) publishLocked(request consoleRequest, result consoleC
 		consoleLogger.Debug().Uint64("showing", request.showing).Msg("no signal")
 		c.view = result.view
 	}
-	if c.zoomed && !result.later && request.seq == c.zoomSeq && (c.view != consoleViewStill || !c.stillZoomed) {
-		// The zoomed still did not come: the page is not zoomed.
-		consoleLogger.Debug().Uint64("showing", request.showing).Msg("no zoomed still: the zoom ends")
-		c.resetZoomLocked()
+	if c.zoomed && !stale && !result.later {
+		switch {
+		case c.view != consoleViewStill || !c.stillZoomed:
+			// No part of the screen is up and none came: the page is not
+			// zoomed.
+			consoleLogger.Debug().Uint64("showing", request.showing).Msg("no zoomed still: the zoom ends")
+			c.resetZoomLocked()
+		case result.still == nil && !c.zoomingOut:
+			// The still of a move did not come. The part that is up is
+			// where the page is.
+			c.zoomCentreLocked()
+		}
 	}
 	c.renderLocked()
 }

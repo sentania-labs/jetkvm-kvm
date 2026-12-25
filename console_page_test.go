@@ -46,6 +46,9 @@ type consoleNative struct {
 	views         []native.ConsoleStillView
 	states        map[string]bool
 	width, height int
+	// picture is where the frame is in the picture of the page, all of it
+	// when not set: a frame of another shape has black bars beside it.
+	picture native.ConsoleStillRect
 
 	// The hooks run without the lock of this type, where the real calls
 	// take time: a test changes the mode, the backlight, the screen or
@@ -174,6 +177,9 @@ func (n *consoleNative) VideoConsoleStill(timeout time.Duration, view native.Con
 		}
 		still = &native.ConsoleStill{ID: n.stillID, SourceWidth: width, SourceHeight: height}
 		still.Region, still.Picture = stillOf(view, width, height)
+		if n.picture.Width != 0 {
+			still.Picture = n.picture
+		}
 	}
 	n.mu.Unlock()
 	if after != nil {
