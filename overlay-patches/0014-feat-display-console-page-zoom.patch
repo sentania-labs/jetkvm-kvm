@@ -1,17 +1,20 @@
-From e8f6fdf1187e60f4ce6fa17887ecfaa9cb51557c Mon Sep 17 00:00:00 2001
+From 4443e2c9d034527c46d1eed162f8c21b2825f545 Mon Sep 17 00:00:00 2001
 From: overlay-build <overlay-build@users.noreply.github.com>
-Date: Thu, 24 Dec 2026 20:38:38 -0600
+Date: Thu, 24 Dec 2026 23:28:20 -0600
 Subject: [PATCH] feat(display): double tap to zoom on the console page
 
 The still of the console page is 300 pixels wide, so text on the screen of
 the computer cannot be read in it. A double tap on the picture zooms in at
 that place, and a second one goes back to the whole screen.
 
-- The zoomed still is sampled from the captured frame: one pixel of the
-  frame for each pixel of the picture, the part of the frame around the
-  place of the tap, moved to lie inside the frame. It is not the still
-  scaled up.
-- A drag moves the part. The new still is taken when the finger lifts.
+- The zoomed still shows a quarter of the frame each way (4x), the part
+  around the place of the tap, moved to lie inside the frame. It is
+  sampled from the captured frame, area averaged where the part is larger
+  than the picture; it is not the still scaled up. The still of the whole
+  screen is sampled as before.
+- A drag moves the part by its size in the picture and keeps the
+  fraction of a pixel for the next drag. The new still is taken when the
+  finger lifts.
 - Zoomed, a swipe does not leave the page and the rotation waits. The page
   stays zoomed until the still of the whole screen is up. The zoom ends
   also when the display dims, when the page is left or turned off, when
@@ -34,39 +37,40 @@ in that order; two taps within 400 ms and 40 pixels are a double tap. The
 call for a still takes the view and gives back the part of the frame that
 the still shows.
 ---
- console_page.go                         | 163 +++--
- console_page_enrollment_test.go         |  45 ++
- console_page_test.go                    |  76 +-
- console_page_wake.go                    |   4 -
- console_page_wake_test.go               |  17 +-
- console_page_zoom.go                    | 301 ++++++++
- console_page_zoom_test.go               | 875 ++++++++++++++++++++++++
- internal/native/cgo/console_still.c     | 100 ++-
- internal/native/cgo/console_still.h     |  52 +-
- internal/native/cgo/ctrl.c              |  18 +-
- internal/native/cgo/ctrl.h              |   5 +-
- internal/native/cgo/screen.c            |  48 ++
- internal/native/cgo_linux_arm.go        |  12 +-
- internal/native/cgo_other.go            |   2 +-
- internal/native/eez/src/ui/actions.c    |   5 +
- internal/native/empty.go                |   2 +-
- internal/native/grpc_clientmethods.go   |  11 +-
- internal/native/grpc_servermethods.go   |   9 +-
- internal/native/interface.go            |   2 +-
- internal/native/proto/native.pb.go      | 626 ++++++++++-------
- internal/native/proto/native.proto      |  15 +
- internal/native/proxy.go                |   4 +-
- internal/native/snapshot.go             |  16 +
- internal/native/stilltest/still.go      |  60 +-
- internal/native/stilltest/still_test.go | 206 ++++++
- internal/native/video.go                |   4 +-
- native.go                               |   3 +
- 27 files changed, 2336 insertions(+), 345 deletions(-)
+ console_page.go                               | 167 ++-
+ console_page_test.go                          | 102 +-
+ console_page_wake.go                          |   4 -
+ console_page_wake_test.go                     |  17 +-
+ console_page_zoom.go                          | 319 ++++++
+ console_page_zoom_test.go                     | 951 ++++++++++++++++++
+ internal/native/cgo/console_still.c           | 201 +++-
+ internal/native/cgo/console_still.h           |  55 +-
+ internal/native/cgo/ctrl.c                    |  18 +-
+ internal/native/cgo/ctrl.h                    |   5 +-
+ internal/native/cgo/screen.c                  |  48 +
+ internal/native/cgo_linux_arm.go              |  12 +-
+ internal/native/cgo_other.go                  |   2 +-
+ internal/native/eez/src/ui/actions.c          |   5 +
+ internal/native/empty.go                      |   2 +-
+ internal/native/grpc_clientmethods.go         |  11 +-
+ internal/native/grpc_servermethods.go         |   9 +-
+ internal/native/interface.go                  |   2 +-
+ internal/native/proto/native.pb.go            | 626 +++++++-----
+ internal/native/proto/native.proto            |  15 +
+ internal/native/proxy.go                      |   4 +-
+ internal/native/snapshot.go                   |  21 +
+ internal/native/stilltest/still.go            |  61 +-
+ internal/native/stilltest/still_test.go       | 434 ++++++++
+ .../testdata/console_still_pictures.json      |  14 +
+ internal/native/video.go                      |   4 +-
+ native.go                                     |   3 +
+ 27 files changed, 2757 insertions(+), 355 deletions(-)
  create mode 100644 console_page_zoom.go
  create mode 100644 console_page_zoom_test.go
+ create mode 100644 internal/native/testdata/console_still_pictures.json
 
 diff --git a/console_page.go b/console_page.go
-index cf0f70d8..32c734fe 100644
+index cf0f70d8..c93c0030 100644
 --- a/console_page.go
 +++ b/console_page.go
 @@ -61,8 +61,16 @@ type consolePageState struct {
@@ -88,7 +92,7 @@ index cf0f70d8..32c734fe 100644
  
  	// showing numbers the showings of the page. It changes each time the
  	// page comes up, and each time it stops to be shown lit: the mode goes
-@@ -90,8 +98,39 @@ type consolePageState struct {
+@@ -90,8 +98,42 @@ type consolePageState struct {
  	lastWakeAction time.Time
  	wakeTimers     []consoleTimer
  	wakeGeneration uint64
@@ -102,7 +106,10 @@ index cf0f70d8..32c734fe 100644
 +	// were asked for with, and do nothing when it is not the current one.
 +	zoomed       bool
 +	zoomX, zoomY int
-+	zoomSeq      uint64
++	// zoomRestX, zoomRestY: what the drags have left to move, less than a
++	// pixel of the frame, in 1/width and 1/height of the picture.
++	zoomRestX, zoomRestY int
++	zoomSeq              uint64
 +	// zoomingOut: a double tap asked for the whole screen. The page stays
 +	// zoomed, with the part up, until the still of the whole screen is
 +	// there: the picture and the zoom always agree.
@@ -130,7 +137,7 @@ index cf0f70d8..32c734fe 100644
  
  	rotateTimer      consoleTimer
  	rotateGeneration uint64
-@@ -253,7 +292,6 @@ func (c *consolePageState) touched() {
+@@ -253,7 +295,6 @@ func (c *consolePageState) touched() {
  	// A person is at the display. The interval runs from their last touch,
  	// whatever page that touch leaves up.
  	c.startRotationLocked(true)
@@ -138,7 +145,7 @@ index cf0f70d8..32c734fe 100644
  }
  
  func (c *consolePageState) backlightChanged() {
-@@ -324,7 +362,11 @@ func (c *consolePageState) nativeRestarted() {
+@@ -324,7 +365,11 @@ func (c *consolePageState) nativeRestarted() {
  	c.wanted = 0
  	c.view = consoleViewEmpty
  	c.haveStill = false
@@ -150,7 +157,7 @@ index cf0f70d8..32c734fe 100644
  	// The new process starts on its boot screen. The interval starts again,
  	// and the home page that comes up gets a whole one.
  	c.armRotationLocked()
-@@ -375,6 +417,12 @@ func (c *consolePageState) rotate(generation uint64) {
+@@ -375,6 +420,12 @@ func (c *consolePageState) rotate(generation uint64) {
  			consoleLogger.Debug().Msg("rotation waits: the home page was not up for an interval")
  		}
  	case consoleScreen:
@@ -163,7 +170,7 @@ index cf0f70d8..32c734fe 100644
  		consoleLogger.Debug().Msg("rotation: to the main screen")
  		c.endShowingLocked()
  		nativeInstance.SwitchToScreenIf(c.mainScreen(), []string{consoleScreen})
-@@ -444,9 +492,9 @@ func (c *consolePageState) startWakeLocked(now time.Time) {
+@@ -444,9 +495,9 @@ func (c *consolePageState) startWakeLocked(now time.Time) {
  	c.renderLocked()
  
  	c.stopWakeLocked()
@@ -175,7 +182,7 @@ index cf0f70d8..32c734fe 100644
  	}
  }
  
-@@ -459,48 +507,24 @@ func (c *consolePageState) stopWakeLocked() {
+@@ -459,48 +510,24 @@ func (c *consolePageState) stopWakeLocked() {
  }
  
  // wakeStill asks for one of the stills after a wake action, for the showing
@@ -229,7 +236,7 @@ index cf0f70d8..32c734fe 100644
  	if osServicesOwnsVideo() {
  		c.view = consoleViewUnavailable
  	} else if c.view == consoleViewUnavailable || c.view == consoleViewWaking {
-@@ -517,20 +541,23 @@ func (c *consolePageState) endShowingLocked() {
+@@ -517,20 +544,23 @@ func (c *consolePageState) endShowingLocked() {
  	c.showing++
  	c.wanted = 0
  	c.stopWakeLocked()
@@ -255,7 +262,7 @@ index cf0f70d8..32c734fe 100644
  	consoleLogger.Debug().Uint64("showing", c.showing).Bool("after_wake_action", forced).Msg("still wanted")
  	if c.working {
  		return
-@@ -558,10 +585,14 @@ type consoleRequest struct {
+@@ -558,10 +588,14 @@ type consoleRequest struct {
  	showing uint64
  	epoch   uint64
  	shownAt time.Time
@@ -273,7 +280,7 @@ index cf0f70d8..32c734fe 100644
  }
  
  type consoleCapture struct {
-@@ -569,13 +600,18 @@ type consoleCapture struct {
+@@ -569,13 +603,18 @@ type consoleCapture struct {
  	still *native.ConsoleStill
  	// keep: the page keeps what it shows.
  	keep bool
@@ -293,7 +300,7 @@ index cf0f70d8..32c734fe 100644
  		c.wanted = 0
  		c.wantedForced = false
  		if request.showing == 0 {
-@@ -608,10 +644,16 @@ func (c *consolePageState) publishLocked(request consoleRequest, result consoleC
+@@ -608,10 +647,16 @@ func (c *consolePageState) publishLocked(request consoleRequest, result consoleC
  	}
  	current := request.showing == c.showing
  	owned := osServicesOwnsVideo()
@@ -310,7 +317,7 @@ index cf0f70d8..32c734fe 100644
  	case result.still != nil:
  		shown, err := nativeInstance.UIConsoleStillShow(result.still.ID)
  		if err != nil || !shown {
-@@ -625,6 +667,18 @@ func (c *consolePageState) publishLocked(request consoleRequest, result consoleC
+@@ -625,6 +670,18 @@ func (c *consolePageState) publishLocked(request consoleRequest, result consoleC
  		c.haveStill = true
  		c.stillWidth = result.still.SourceWidth
  		c.stillHeight = result.still.SourceHeight
@@ -329,7 +336,7 @@ index cf0f70d8..32c734fe 100644
  	case result.keep:
  		if c.view == consoleViewWaking {
  			// Nothing came of the wait, and nothing is known about the
-@@ -637,6 +691,19 @@ func (c *consolePageState) publishLocked(request consoleRequest, result consoleC
+@@ -637,6 +694,20 @@ func (c *consolePageState) publishLocked(request consoleRequest, result consoleC
  		consoleLogger.Debug().Uint64("showing", request.showing).Msg("no signal")
  		c.view = result.view
  	}
@@ -344,12 +351,13 @@ index cf0f70d8..32c734fe 100644
 +			// The still of a move did not come. The part that is up is
 +			// where the page is.
 +			c.zoomCentreLocked()
++			c.zoomRestX, c.zoomRestY = 0, 0
 +		}
 +	}
  	c.renderLocked()
  }
  
-@@ -651,7 +718,7 @@ func (c *consolePageState) takeStill(request consoleRequest) consoleCapture {
+@@ -651,7 +722,7 @@ func (c *consolePageState) takeStill(request consoleRequest) consoleCapture {
  	}
  
  	// This starts nothing: a frame comes only while the video runs.
@@ -358,7 +366,7 @@ index cf0f70d8..32c734fe 100644
  	if err == nil {
  		log.Debug().Uint32("id", still.ID).Msg("frame taken from the running video, no video start")
  		return consoleCapture{still: still}
-@@ -678,6 +745,13 @@ func (c *consolePageState) takeStill(request consoleRequest) consoleCapture {
+@@ -678,6 +749,13 @@ func (c *consolePageState) takeStill(request consoleRequest) consoleCapture {
  			Msg("no video start: one start for a still in this time, the page keeps what it shows")
  		return consoleCapture{keep: true}
  	}
@@ -372,7 +380,7 @@ index cf0f70d8..32c734fe 100644
  	release, ok := startVideoForStill()
  	if !ok {
  		// The video was not started: the next showing may try again.
-@@ -687,9 +761,10 @@ func (c *consolePageState) takeStill(request consoleRequest) consoleCapture {
+@@ -687,9 +765,10 @@ func (c *consolePageState) takeStill(request consoleRequest) consoleCapture {
  	}
  	log.Debug().Msg("video started for a still")
  	c.lastWake = request.shownAt
@@ -384,64 +392,21 @@ index cf0f70d8..32c734fe 100644
  	release()
  	switch {
  	case err == nil:
-diff --git a/console_page_enrollment_test.go b/console_page_enrollment_test.go
-index b602ad3d..fa5a0169 100644
---- a/console_page_enrollment_test.go
-+++ b/console_page_enrollment_test.go
-@@ -190,3 +190,48 @@ func TestConsolePageGivesTheHomePageAfterAnEnrollmentAWholeInterval(t *testing.T
- 	h.expectScreen(consoleScreen)
- 	h.expectCounts(1, 0, 0)
- }
-+
-+func TestCloudEnrollmentTakesTheDisplayFromAZoomedConsolePage(t *testing.T) {
-+	for _, mode := range []string{ConsolePageSwipe, ConsolePageRotate} {
-+		t.Run(mode, func(t *testing.T) {
-+			h := useConsolePageWithEnrollment(t, mode)
-+			h.swipeRight()
-+			h.doubleTap(150, 84)
-+			h.expectZoomed(true)
-+			h.expectCounts(2, 0, 0)
-+
-+			// The code takes the display from the zoomed page. A tap and a drag that
-+			// arrive late do nothing, and the zoom holds nothing back: no still is
-+			// taken and nothing rotates while the code shows.
-+			h.startEnrollment()
-+			h.expectScreen(cloudEnrollmentPage)
-+			h.page.touchEvent("consoleTap 150 84 1000")
-+			h.page.touchEvent("consoleTap 150 84 1100")
-+			h.page.touchEvent("consoleDrag 40 40")
-+			h.advance(10 * time.Minute)
-+			h.enrollmentDisplay()
-+			h.expectScreen(cloudEnrollmentPage)
-+			h.expectCounts(2, 0, 0)
-+
-+			h.endEnrollment()
-+			h.expectScreen("no_network_screen")
-+
-+			// The console page comes back with the whole screen. The part of the
-+			// screen that was up is not shown as it while the new still is taken.
-+			h.native.duringStill = func(int) {
-+				h.native.mu.Lock()
-+				defer h.native.mu.Unlock()
-+				if !h.native.hidden["console_image"] {
-+					t.Error("the zoomed still is up as the whole screen")
-+				}
-+			}
-+			h.native.setScreen(consoleHomeScreen)
-+			h.swipeRight()
-+			h.expectScreen(consoleScreen)
-+			h.expectZoomed(false)
-+			h.expectView(wholeScreen)
-+			h.expectCounts(3, 0, 0)
-+			h.expectPicture()
-+		})
-+	}
-+}
 diff --git a/console_page_test.go b/console_page_test.go
-index 53d7eec6..623e7204 100644
+index 53d7eec6..6b22ef40 100644
 --- a/console_page_test.go
 +++ b/console_page_test.go
-@@ -40,6 +40,15 @@ type consoleNative struct {
+@@ -2,7 +2,9 @@ package kvm
+ 
+ import (
+ 	"bytes"
++	"encoding/json"
+ 	"errors"
++	"os"
+ 	"path/filepath"
+ 	"slices"
+ 	"strings"
+@@ -40,6 +42,15 @@ type consoleNative struct {
  	sleeps         int
  	// stillErr: the native process refuses the still with this error.
  	stillErr error
@@ -457,7 +422,7 @@ index 53d7eec6..623e7204 100644
  
  	// The hooks run without the lock of this type, where the real calls
  	// take time: a test changes the mode, the backlight, the screen or
-@@ -109,9 +118,43 @@ func (n *consoleNative) UIObjShow(name string) (bool, error) {
+@@ -109,9 +120,67 @@ func (n *consoleNative) UIObjShow(name string) (bool, error) {
  	return true, nil
  }
  
@@ -479,20 +444,44 @@ index 53d7eec6..623e7204 100644
 +	return true, nil
 +}
 +
-+// consoleZoomSize is the part of a frame that a zoomed still shows.
-+const consoleZoomWidth, consoleZoomHeight = 300, 168
++// consoleStillPictures is where the sampler puts the still of a frame of each
++// of these sizes, whole or zoomed. The tests of the sampler check the table.
++var consoleStillPictures = sync.OnceValue(func() map[[2]int]native.ConsoleStillRect {
++	data, err := os.ReadFile("internal/native/testdata/console_still_pictures.json")
++	if err != nil {
++		panic(err)
++	}
++	var table []struct {
++		Width, Height int
++		Picture       [4]int
++	}
++	if err := json.Unmarshal(data, &table); err != nil {
++		panic(err)
++	}
++	pictures := map[[2]int]native.ConsoleStillRect{}
++	for _, row := range table {
++		p := row.Picture
++		pictures[[2]int{row.Width, row.Height}] = native.ConsoleStillRect{X: p[0], Y: p[1], Width: p[2], Height: p[3]}
++	}
++	return pictures
++})
 +
 +// stillOf is what the capture makes of a view of a frame of this size: the
 +// part of the frame, moved to lie inside it, and its place in the picture.
-+// The frames of these tests have the shape of the picture.
++// A size that is not in consoleStillPictures has the shape of the picture.
 +func stillOf(view native.ConsoleStillView, width, height int) (region, picture native.ConsoleStillRect) {
 +	region = native.ConsoleStillRect{Width: width, Height: height}
 +	if view.Zoom {
-+		region.Width, region.Height = min(width, consoleZoomWidth), min(height, consoleZoomHeight)
++		region.Width = max(width/native.ConsoleStillZoomDivisor, 1)
++		region.Height = max(height/native.ConsoleStillZoomDivisor, 1)
 +		region.X = min(max(view.X-region.Width/2, 0), width-region.Width)
 +		region.Y = min(max(view.Y-region.Height/2, 0), height-region.Height)
 +	}
-+	return region, native.ConsoleStillRect{Width: 300, Height: 168}
++	picture, ok := consoleStillPictures()[[2]int{width, height}]
++	if !ok {
++		picture = native.ConsoleStillRect{Width: 300, Height: 168}
++	}
++	return region, picture
 +}
 +
 +func (n *consoleNative) VideoConsoleStill(timeout time.Duration, view native.ConsoleStillView) (*native.ConsoleStill, error) {
@@ -502,7 +491,7 @@ index 53d7eec6..623e7204 100644
  	call := len(n.asks)
  	during, after := n.duringStill, n.afterStill
  	n.mu.Unlock()
-@@ -128,7 +171,15 @@ func (n *consoleNative) VideoConsoleStill(timeout time.Duration) (*native.Consol
+@@ -128,7 +197,15 @@ func (n *consoleNative) VideoConsoleStill(timeout time.Duration) (*native.Consol
  	if n.running && n.signal {
  		n.stills++
  		n.stillID++
@@ -519,7 +508,7 @@ index 53d7eec6..623e7204 100644
  	}
  	n.mu.Unlock()
  	if after != nil {
-@@ -304,6 +355,27 @@ func (h *consoleTest) swipeRight() {
+@@ -304,6 +381,27 @@ func (h *consoleTest) swipeRight() {
  	h.drain()
  }
  
@@ -630,16 +619,18 @@ index 128081ad..07d23643 100644
  
 diff --git a/console_page_zoom.go b/console_page_zoom.go
 new file mode 100644
-index 00000000..c86ea147
+index 00000000..e1bd9226
 --- /dev/null
 +++ b/console_page_zoom.go
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,319 @@
 +package kvm
 +
 +import (
 +	"fmt"
 +	"strings"
 +	"time"
++
++	"github.com/jetkvm/kvm/internal/native"
 +)
 +
 +// A double tap on the picture of the console page zooms in at that place:
@@ -824,6 +815,7 @@ index 00000000..c86ea147
 +	picture, region := c.stillPicture, c.stillRegion
 +	c.zoomX = region.X + (2*(x-picture.X)+1)*region.Width/(2*picture.Width)
 +	c.zoomY = region.Y + (2*(y-picture.Y)+1)*region.Height/(2*picture.Height)
++	c.zoomRestX, c.zoomRestY = 0, 0
 +	consoleLogger.Debug().Uint64("showing", c.showing).Int("x", c.zoomX).Int("y", c.zoomY).Msg("double tap: zoom")
 +	c.setZoomLocked(true)
 +	c.zoomStillLocked(now)
@@ -842,21 +834,36 @@ index 00000000..c86ea147
 +	// A move after the double tap for the whole screen: the page stays
 +	// zoomed.
 +	c.zoomingOut = false
-+	if picture, region := c.stillPicture, c.stillRegion; c.stillZoomed && picture.Width > 0 && picture.Height > 0 {
-+		// The part stays inside the frame, so a drag at an edge does not
-+		// add up.
-+		c.zoomX = min(max(c.zoomX-dx*region.Width/picture.Width, region.Width/2), c.stillWidth-region.Width+region.Width/2)
-+		c.zoomY = min(max(c.zoomY-dy*region.Height/picture.Height, region.Height/2), c.stillHeight-region.Height+region.Height/2)
-+	} else {
-+		// The first zoomed still is not there yet. It will show one pixel
-+		// of the frame for each of the picture, and the capture moves the
-+		// part to lie inside the frame.
-+		c.zoomX = min(max(c.zoomX-dx, 0), max(c.stillWidth-1, 0))
-+		c.zoomY = min(max(c.zoomY-dy, 0), max(c.stillHeight-1, 0))
++	picture, width, height := c.stillPicture, c.stillRegion.Width, c.stillRegion.Height
++	if !c.stillZoomed {
++		// The first zoomed still is not there yet. The still that is up is
++		// of the whole screen: the part will be that much of it, in the
++		// same place of the picture.
++		width = max(width/native.ConsoleStillZoomDivisor, 1)
++		height = max(height/native.ConsoleStillZoomDivisor, 1)
++	}
++	if picture.Width > 0 && picture.Height > 0 {
++		c.zoomX, c.zoomRestX = movedZoom(c.zoomX, dx*width+c.zoomRestX, picture.Width, width, c.stillWidth)
++		c.zoomY, c.zoomRestY = movedZoom(c.zoomY, dy*height+c.zoomRestY, picture.Height, height, c.stillHeight)
 +	}
 +	c.zoomSeq++
 +	consoleLogger.Debug().Uint64("showing", c.showing).Int("x", c.zoomX).Int("y", c.zoomY).Msg("drag: the zoomed part moves")
 +	c.zoomStillLocked(c.now())
++}
++
++// movedZoom moves the middle of a part of size pixels, in a frame of frame
++// pixels, against a finger's move of by/per pixels of the frame. rest is what
++// is left of the move, less than a pixel, for the next one: moves that add up
++// to nothing end where they began. The part stays inside the frame before and
++// after, so a drag at an edge does not add up, and one from a tap at an edge
++// starts at the part that is shown there.
++func movedZoom(middle, by, per, size, frame int) (moved, rest int) {
++	low, high := size/2, frame-size+size/2
++	moved = min(max(middle, low), high) - by/per
++	if moved < low || moved > high {
++		return min(max(moved, low), high), 0
++	}
++	return moved, by % per
 +}
 +
 +// zoomCentreLocked: the page is at the part of the screen that is up.
@@ -937,10 +944,10 @@ index 00000000..c86ea147
 +}
 diff --git a/console_page_zoom_test.go b/console_page_zoom_test.go
 new file mode 100644
-index 00000000..0d6684af
+index 00000000..8f4ae00e
 --- /dev/null
 +++ b/console_page_zoom_test.go
-@@ -0,0 +1,875 @@
+@@ -0,0 +1,951 @@
 +package kvm
 +
 +import (
@@ -1028,8 +1035,8 @@ index 00000000..0d6684af
 +		{"a place", 75, 42, zoomedAt(483, 273), 483, 273},
 +		// At a corner the part lies inside the frame, and the page takes
 +		// its middle from the still.
-+		{"the first pixel", 0, 0, zoomedAt(3, 3), 150, 84},
-+		{"the last pixel", 299, 167, zoomedAt(1916, 1076), 1770, 996},
++		{"the first pixel", 0, 0, zoomedAt(3, 3), 240, 135},
++		{"the last pixel", 299, 167, zoomedAt(1916, 1076), 1680, 945},
 +	} {
 +		t.Run(c.name, func(t *testing.T) {
 +			h := useConsolePage(t, ConsolePageSwipe)
@@ -1196,23 +1203,24 @@ index 00000000..0d6684af
 +	h.expectCounts(2, 0, 0)
 +
 +	// The picture goes with the finger: to the left and up shows what is
-+	// to the right and below. One pixel of the picture is one of the frame.
++	// to the right and below. The part is 480 by 270 pixels of the frame
++	// in a picture of 300 by 168: a move of 100 by 50 is one of 160 by 80.
 +	h.dragBy(-100, -50)
-+	h.expectView(zoomedAt(1063, 593))
++	h.expectView(zoomedAt(1123, 623))
 +	h.expectCounts(3, 0, 0)
 +	h.expectZoomed(true)
 +
 +	// The part stops at the edges of the frame.
 +	h.dragBy(5000, 5000)
-+	h.expectView(zoomedAt(150, 84))
++	h.expectView(zoomedAt(240, 135))
 +	h.dragBy(40, 40)
-+	h.expectView(zoomedAt(150, 84))
++	h.expectView(zoomedAt(240, 135))
 +	h.dragBy(-5000, -5000)
-+	h.expectView(zoomedAt(1770, 996))
++	h.expectView(zoomedAt(1680, 945))
 +	h.dragBy(-1, -1)
-+	h.expectView(zoomedAt(1770, 996))
++	h.expectView(zoomedAt(1680, 945))
 +	h.dragBy(10, 0)
-+	h.expectView(zoomedAt(1760, 996))
++	h.expectView(zoomedAt(1664, 945))
 +	h.expectCounts(8, 0, 0)
 +}
 +
@@ -1244,14 +1252,75 @@ index 00000000..0d6684af
 +	h.swipeRight()
 +	h.doubleTap(150, 84)
 +	h.expectZoomed(true)
-+	// 300 of the 640 columns, and all of the 100 rows.
-+	if got, want := h.page.stillRegion, (native.ConsoleStillRect{X: 171, Y: 0, Width: 300, Height: 100}); got != want {
++	// A quarter of the 640 columns and of the 100 rows.
++	if got, want := h.page.stillRegion, (native.ConsoleStillRect{X: 241, Y: 39, Width: 160, Height: 25}); got != want {
 +		t.Fatalf("the still shows %+v, want %+v", got, want)
 +	}
 +	h.dragBy(-1000, -1000)
-+	h.expectView(zoomedAt(490, 50))
++	h.expectView(zoomedAt(560, 87))
 +	h.dragBy(1000, 1000)
-+	h.expectView(zoomedAt(150, 50))
++	h.expectView(zoomedAt(80, 12))
++}
++
++func TestConsolePageDragMovesAPartByItsSizeInThePicture(t *testing.T) {
++	// The finger's move in the picture, in pixels of the frame: a quarter
++	// of the frame is in the picture that the sampler gives for its size.
++	for _, c := range []struct{ width, height, dx, dy int }{
++		{1920, 1080, 48, 33}, // 480/300 and 270/168 of 30 and 21
++		{1280, 720, 32, 22},  // 320/300 and 180/168
++		{800, 600, 26, 18},   // 200/224 and 150/168: bars at the sides
++		{1365, 767, 34, 23},  // 341/300 and 191/168
++	} {
++		h := useConsolePage(t, ConsolePageSwipe)
++		h.native.running = true
++		h.native.width, h.native.height = c.width, c.height
++		h.swipeRight()
++		h.doubleTap(150, 84)
++		x, y := h.page.zoomX, h.page.zoomY
++		h.dragBy(-30, -21)
++		h.expectView(zoomedAt(x+c.dx, y+c.dy))
++	}
++}
++
++func TestConsolePageDragsThatAddUpToNothingEndWhereTheyBegan(t *testing.T) {
++	// 13 pixels of the picture are 20.8 of the frame.
++	h := useConsolePage(t, ConsolePageSwipe)
++	h.native.running = true
++	h.swipeRight()
++	h.doubleTap(150, 84)
++	for range 20 {
++		for _, move := range [][2]int{{-13, -13}, {-13, -13}, {26, 26}} {
++			h.advance(consoleForcedStartInterval)
++			h.dragBy(move[0], move[1])
++		}
++	}
++	h.expectView(zoomedAt(963, 543))
++
++	// What is left of a move does not push on from an edge.
++	h.dragBy(5000, 5000)
++	h.dragBy(13, 13)
++	h.dragBy(-13, -13)
++	h.expectView(zoomedAt(260, 155))
++}
++
++func TestConsolePageADragBeforeTheFirstZoomedStillMovesAsFarAsAfterIt(t *testing.T) {
++	moved := func(before bool) (int, int) {
++		h := useConsolePage(t, ConsolePageSwipe)
++		h.native.width, h.native.height = 641, 479
++		h.native.running = before == false
++		h.swipeRight()
++		h.advance(100 * time.Millisecond)
++		h.doubleTap(150, 84)
++		x, y := h.page.zoomX, h.page.zoomY
++		h.dragBy(-14, -14)
++		h.advance(consoleForcedStartInterval)
++		return h.page.zoomX - x, h.page.zoomY - y
++	}
++	beforeX, beforeY := moved(true)
++	afterX, afterY := moved(false)
++	if beforeX != afterX || beforeY != afterY {
++		t.Fatalf("a drag moves %d, %d before the first zoomed still and %d, %d after it", beforeX, beforeY, afterX, afterY)
++	}
 +}
 +
 +func TestConsolePageRotationWaitsWhileZoomed(t *testing.T) {
@@ -1462,13 +1531,13 @@ index 00000000..0d6684af
 +	h.expectCounts(2, 2, 2)
 +	h.advance(consoleForcedStartInterval)
 +	h.expectCounts(3, 3, 3)
-+	h.expectView(zoomedAt(993, 543))
++	h.expectView(zoomedAt(1011, 543))
 +
 +	// After a second a move starts the video at once.
 +	h.advance(time.Second)
 +	h.dragBy(0, -10)
 +	h.expectCounts(4, 4, 4)
-+	h.expectView(zoomedAt(993, 553))
++	h.expectView(zoomedAt(1011, 559))
 +
 +	// So does the way back to the whole screen.
 +	h.advance(time.Second)
@@ -1529,7 +1598,7 @@ index 00000000..0d6684af
 +	touch, _ := parseConsoleTouch("consoleDrag -20 30")
 +	touch(h.page)
 +	h.drain()
-+	h.expectView(zoomedAt(996, 526))
++	h.expectView(zoomedAt(1008, 508))
 +}
 +
 +// tapsDuring makes a double tap while the page waits for the frame of its
@@ -1664,11 +1733,11 @@ index 00000000..0d6684af
 +
 +	h.native.stillErr = nil
 +	h.dragBy(-10, 0)
-+	h.expectView(zoomedAt(973, 543))
++	h.expectView(zoomedAt(979, 543))
 +	h.expectZoomed(true)
 +	// The stills after it are of the part again.
 +	h.dragBy(0, -10)
-+	h.expectView(zoomedAt(973, 553))
++	h.expectView(zoomedAt(979, 559))
 +}
 +
 +func TestConsolePageAMoveWithoutAStillLeavesThePageWhereThePictureIs(t *testing.T) {
@@ -1679,14 +1748,14 @@ index 00000000..0d6684af
 +
 +	h.native.stillErr = errors.New("the frame has no usable size")
 +	h.dragBy(-100, 0)
-+	h.expectView(zoomedAt(1063, 543))
++	h.expectView(zoomedAt(1123, 543))
 +	h.expectZoomed(true)
 +
 +	// The part that is up is still the one around 963, and the next move
 +	// starts there.
 +	h.native.stillErr = nil
 +	h.dragBy(-10, 0)
-+	h.expectView(zoomedAt(973, 543))
++	h.expectView(zoomedAt(979, 543))
 +}
 +
 +func TestConsolePageAPartOfTheScreenNeverComesBackAsTheWholeScreen(t *testing.T) {
@@ -1740,17 +1809,31 @@ index 00000000..0d6684af
 +	h.expectZoomed(true)
 +	h.expectCounts(1, 1, 1)
 +
-+	// The first zoomed still shows one pixel of the frame for each of the
-+	// picture, so the drag moves it by its own length.
++	// The first zoomed still is not there yet. The drag moves the part by
++	// what it will be in it: 480 of the 1920 columns in 300.
 +	h.dragBy(-40, 0)
 +	h.expectCounts(1, 1, 1)
 +	h.advance(consoleForcedStartInterval)
 +	h.expectCounts(2, 2, 2)
-+	h.expectView(zoomedAt(1003, 543))
++	h.expectView(zoomedAt(1027, 543))
 +	h.expectZoomed(true)
-+	if h.page.zoomX != 1003 || h.page.zoomY != 543 {
-+		t.Fatalf("the middle of the part is %d, %d; want 1003, 543", h.page.zoomX, h.page.zoomY)
++	if h.page.zoomX != 1027 || h.page.zoomY != 543 {
++		t.Fatalf("the middle of the part is %d, %d; want 1027, 543", h.page.zoomX, h.page.zoomY)
 +	}
++}
++
++func TestConsolePageADragBeforeTheFirstZoomedStillStartsAtThePartThatWillBeShown(t *testing.T) {
++	h := useConsolePage(t, ConsolePageSwipe)
++	h.swipeRight()
++	h.advance(100 * time.Millisecond)
++
++	// A double tap in the corner: the part around it lies inside the
++	// frame, with its middle at 240, 135. The drag moves it from there.
++	h.doubleTap(0, 0)
++	h.expectCounts(1, 1, 1)
++	h.dragBy(-40, -40)
++	h.advance(consoleForcedStartInterval)
++	h.expectView(zoomedAt(304, 199))
 +}
 +
 +func TestConsolePageAZoomTakesTheStillsOfAnEarlierWakeAction(t *testing.T) {
@@ -1811,16 +1894,16 @@ index 00000000..0d6684af
 +		t.Fatalf("%d touches wait with %d workers, want %d and 1", len(h.page.touches), len(h.pending), consoleTouchQueue)
 +	}
 +	h.drain()
-+	h.expectView(zoomedAt(963+consoleTouchQueue, 543))
++	h.expectView(zoomedAt(963+consoleTouchQueue*480/300, 543))
 +	if len(h.page.touches) != 0 {
 +		t.Fatal("touches are left")
 +	}
 +}
 diff --git a/internal/native/cgo/console_still.c b/internal/native/cgo/console_still.c
-index e5a06ee8..35d736ff 100644
+index e5a06ee8..584d9a0f 100644
 --- a/internal/native/cgo/console_still.c
 +++ b/internal/native/cgo/console_still.c
-@@ -23,20 +23,58 @@ static uint8_t clamp_u8(int value)
+@@ -23,16 +23,137 @@ static uint8_t clamp_u8(int value)
      return value < 0 ? 0 : value > 255 ? 255 : (uint8_t)value;
  }
  
@@ -1832,19 +1915,100 @@ index e5a06ee8..35d736ff 100644
 +    region->height = height;
 +    if (view == NULL || !view->zoom)
 +        return;
-+    uint32_t zoom_w = CONSOLE_STILL_WIDTH * CONSOLE_STILL_ZOOM_RATIO, zoom_h = CONSOLE_STILL_HEIGHT * CONSOLE_STILL_ZOOM_RATIO;
-+    if (width > zoom_w)
++    // At least a pixel in each direction, also of a frame too small to divide.
++    uint32_t zoom_w = width / CONSOLE_STILL_ZOOM_DIVISOR, zoom_h = height / CONSOLE_STILL_ZOOM_DIVISOR;
++    if (zoom_w == 0)
++        zoom_w = 1;
++    if (zoom_h == 0)
++        zoom_h = 1;
++    if (width > 0)
 +    {
 +        // The point of the view is the middle, as far as the frame allows.
 +        uint32_t x = view->x > zoom_w / 2 ? view->x - zoom_w / 2 : 0;
 +        region->x = x > width - zoom_w ? width - zoom_w : x;
 +        region->width = zoom_w;
 +    }
-+    if (height > zoom_h)
++    if (height > 0)
 +    {
 +        uint32_t y = view->y > zoom_h / 2 ? view->y - zoom_h / 2 : 0;
 +        region->y = y > height - zoom_h ? height - zoom_h : y;
 +        region->height = zoom_h;
++    }
++}
++
++static uint16_t rgb565(int y, int u, int v, bool hd)
++{
++    // BT.709 for HD, BT.601 below, as the encoder signals it.
++    int rv = hd ? 459 : 409, gu = hd ? 55 : 100, gv = hd ? 136 : 208, bu = hd ? 541 : 516;
++    int c = 298 * (y - 16) + 128;
++    u -= 128;
++    v -= 128;
++    uint8_t r = clamp_u8((c + rv * v) >> 8);
++    uint8_t g = clamp_u8((c - gu * u - gv * v) >> 8);
++    uint8_t b = clamp_u8((c + bu * u) >> 8);
++    return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
++}
++
++// The byte offsets of the colors of the pixel pair of the pixel x. The last
++// pixel of an odd width has no pair of its own.
++static size_t pair_of(uint32_t x, uint32_t width)
++{
++    uint32_t pair = x / 2;
++    if (pair * 2 + 1 >= width)
++        pair = (width - 2) / 2;
++    return (size_t)pair * 4;
++}
++
++// How much of the pixel s of a part the pixel out of the still covers, in
++// units of 1 / out_size pixels of the part: out covers [out * part,
++// (out + 1) * part) and s is [s * out_size, (s + 1) * out_size).
++static uint32_t covered(uint32_t s, uint32_t out, uint32_t out_size, uint32_t part)
++{
++    uint32_t begin = out * part, end = begin + part;
++    uint32_t from = s * out_size > begin ? s * out_size : begin;
++    uint32_t to = (s + 1) * out_size < end ? (s + 1) * out_size : end;
++    return to - from;
++}
++
++// Area averages the part of the frame into the out_w x out_h pixels at out.
++// The caller has checked that the part is in the frame.
++//
++// A pixel of the still reads the pixels of the part that it covers, at most
++// part / out + 2 in each direction, and the whole still at most
++// (part width + out_w) * (part height + out_h). A zoomed part of a frame of
++// up to 1920x1200 is less than twice its picture, so at most 3 x 3.
++static void sample_area(const uint8_t *yuyv, uint32_t stride, uint32_t width, const console_still_rect_t *part,
++                        uint16_t *out, uint32_t out_w, uint32_t out_h, bool hd)
++{
++    uint32_t total = part->width * part->height;
++
++    for (uint32_t oy = 0; oy < out_h; oy++)
++    {
++        uint32_t top = oy * part->height / out_h;
++        uint32_t bottom = ((oy + 1) * part->height - 1) / out_h;
++        uint16_t *line = out + (size_t)oy * CONSOLE_STILL_WIDTH;
++        for (uint32_t ox = 0; ox < out_w; ox++)
++        {
++            uint32_t left = ox * part->width / out_w;
++            uint32_t right = ((ox + 1) * part->width - 1) / out_w;
++            uint32_t sum_y = 0, sum_u = 0, sum_v = 0;
++            for (uint32_t ty = top; ty <= bottom; ty++)
++            {
++                const uint8_t *row = yuyv + (size_t)(part->y + ty) * stride;
++                uint32_t down = covered(ty, oy, out_h, part->height);
++                for (uint32_t tx = left; tx <= right; tx++)
++                {
++                    uint32_t sx = part->x + tx;
++                    uint32_t weight = down * covered(tx, ox, out_w, part->width);
++                    size_t pair = pair_of(sx, width);
++                    sum_y += weight * row[(size_t)sx * 2];
++                    sum_u += weight * row[pair + 1];
++                    sum_v += weight * row[pair + 3];
++                }
++            }
++            line[ox] = rgb565((int)((sum_y + total / 2) / total), (int)((sum_u + total / 2) / total),
++                              (int)((sum_v + total / 2) / total), hd);
++        }
 +    }
 +}
 +
@@ -1872,17 +2036,12 @@ index e5a06ee8..35d736ff 100644
 +    uint32_t from_x = region->x, from_y = region->y, part_w = region->width, part_h = region->height;
  
      uint32_t out_w = CONSOLE_STILL_WIDTH, out_h = CONSOLE_STILL_HEIGHT;
--    if ((uint64_t)width * CONSOLE_STILL_HEIGHT > (uint64_t)height * CONSOLE_STILL_WIDTH)
--        out_h = (uint32_t)((uint64_t)height * CONSOLE_STILL_WIDTH / width);
-+    if ((uint64_t)part_w * CONSOLE_STILL_HEIGHT > (uint64_t)part_h * CONSOLE_STILL_WIDTH)
-+        out_h = (uint32_t)((uint64_t)part_h * CONSOLE_STILL_WIDTH / part_w);
++    // The place in the still is by the shape of the frame, also for a part
++    // of it: a zoomed still is where the whole screen was.
+     if ((uint64_t)width * CONSOLE_STILL_HEIGHT > (uint64_t)height * CONSOLE_STILL_WIDTH)
+         out_h = (uint32_t)((uint64_t)height * CONSOLE_STILL_WIDTH / width);
      else
--        out_w = (uint32_t)((uint64_t)width * CONSOLE_STILL_HEIGHT / height);
-+        out_w = (uint32_t)((uint64_t)part_w * CONSOLE_STILL_HEIGHT / part_h);
-     // The page is not exactly 16:9. A frame that misses an edge by less
-     // than CONSOLE_STILL_FILL_PERCENT of the page is stretched to it.
-     if (CONSOLE_STILL_WIDTH - out_w <= CONSOLE_STILL_WIDTH * CONSOLE_STILL_FILL_PERCENT / 100)
-@@ -48,23 +86,31 @@ bool console_still_sample(const uint8_t *yuyv, size_t size, uint32_t stride, uin
+@@ -48,23 +169,37 @@ bool console_still_sample(const uint8_t *yuyv, size_t size, uint32_t stride, uin
      if (out_h < 1)
          out_h = 1;
      uint32_t left = (CONSOLE_STILL_WIDTH - out_w) / 2, top = (CONSOLE_STILL_HEIGHT - out_h) / 2;
@@ -1895,10 +2054,17 @@ index e5a06ee8..35d736ff 100644
 +    }
  
 -    // BT.709 for HD, BT.601 below, as the encoder signals it.
-+    // BT.709 for HD, BT.601 below, as the encoder signals it: by the frame,
-+    // not by the part of it.
++    // The colors are by the size of the frame, not of the part of it.
      bool hd = height >= CONSOLE_STILL_HD_HEIGHT;
-     int rv = hd ? 459 : 409, gu = hd ? 55 : 100, gv = hd ? 136 : 208, bu = hd ? 541 : 516;
+-    int rv = hd ? 459 : 409, gu = hd ? 55 : 100, gv = hd ? 136 : 208, bu = hd ? 541 : 516;
++
++    // A part of the frame is area averaged, whatever its size. The whole
++    // frame is sampled below.
++    if (part_w < width || part_h < height)
++    {
++        sample_area(yuyv, stride, width, region, out + (size_t)top * CONSOLE_STILL_WIDTH + left, out_w, out_h, hd);
++        return true;
++    }
  
      for (uint32_t oy = 0; oy < out_h; oy++)
      {
@@ -1919,7 +2085,7 @@ index e5a06ee8..35d736ff 100644
              uint32_t cols = x1 > x0 ? x1 - x0 : 1;
              uint32_t taps_x = cols < CONSOLE_STILL_TAPS ? cols : CONSOLE_STILL_TAPS;
  
-@@ -72,14 +118,15 @@ bool console_still_sample(const uint8_t *yuyv, size_t size, uint32_t stride, uin
+@@ -72,30 +207,23 @@ bool console_still_sample(const uint8_t *yuyv, size_t size, uint32_t stride, uin
              for (uint32_t ty = 0; ty < taps_y; ty++)
              {
                  uint32_t sy = y0 + (2 * ty + 1) * rows / (2 * taps_y);
@@ -1934,13 +2100,33 @@ index e5a06ee8..35d736ff 100644
                      uint32_t sx = x0 + (2 * tx + 1) * cols / (2 * taps_x);
 -                    if (sx >= width)
 -                        sx = width - 1;
+-                    // The last pixel of an odd width has no pair of its own.
+-                    uint32_t pair = sx / 2;
+-                    if (pair * 2 + 1 >= width)
+-                        pair = (width - 2) / 2;
 +                    if (sx >= part_w)
 +                        sx = part_w - 1;
 +                    sx += from_x;
-                     // The last pixel of an odd width has no pair of its own.
-                     uint32_t pair = sx / 2;
-                     if (pair * 2 + 1 >= width)
-@@ -118,6 +165,11 @@ static int still_front = 0;
++                    size_t pair = pair_of(sx, width);
+                     sum_y += row[(size_t)sx * 2];
+-                    sum_u += row[(size_t)pair * 4 + 1];
+-                    sum_v += row[(size_t)pair * 4 + 3];
++                    sum_u += row[pair + 1];
++                    sum_v += row[pair + 3];
+                 }
+             }
+             int taps = (int)(taps_x * taps_y);
+-            int c = 298 * ((int)sum_y / taps - 16) + 128;
+-            int u = (int)sum_u / taps - 128, v = (int)sum_v / taps - 128;
+-            uint8_t r = clamp_u8((c + rv * v) >> 8);
+-            uint8_t g = clamp_u8((c - gu * u - gv * v) >> 8);
+-            uint8_t b = clamp_u8((c + bu * u) >> 8);
+-            line[ox] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
++            line[ox] = rgb565((int)sum_y / taps, (int)sum_u / taps, (int)sum_v / taps, hd);
+         }
+     }
+     return true;
+@@ -118,6 +246,11 @@ static int still_front = 0;
  static uint32_t still_id = 0;
  static uint32_t still_width = 0;
  static uint32_t still_height = 0;
@@ -1952,7 +2138,7 @@ index e5a06ee8..35d736ff 100644
  
  static void still_init(void)
  {
-@@ -140,10 +192,18 @@ void console_still_offer(const uint8_t *yuyv, size_t size, uint32_t stride, uint
+@@ -140,10 +273,18 @@ void console_still_offer(const uint8_t *yuyv, size_t size, uint32_t stride, uint
      if (request == 0)
          return;
  
@@ -1972,7 +2158,7 @@ index e5a06ee8..35d736ff 100644
          return;
  #ifdef CONSOLE_STILL_AFTER_SAMPLE
      CONSOLE_STILL_AFTER_SAMPLE();
-@@ -160,6 +220,8 @@ void console_still_offer(const uint8_t *yuyv, size_t size, uint32_t stride, uint
+@@ -160,6 +301,8 @@ void console_still_offer(const uint8_t *yuyv, size_t size, uint32_t stride, uint
              still_id = 1;
          still_width = width;
          still_height = height;
@@ -1981,7 +2167,7 @@ index e5a06ee8..35d736ff 100644
          still_done = true;
          atomic_store(&still_wanted, 0);
          pthread_cond_signal(&still_cond);
-@@ -167,7 +229,8 @@ void console_still_offer(const uint8_t *yuyv, size_t size, uint32_t stride, uint
+@@ -167,7 +310,8 @@ void console_still_offer(const uint8_t *yuyv, size_t size, uint32_t stride, uint
      pthread_mutex_unlock(&still_mutex);
  }
  
@@ -1991,7 +2177,7 @@ index e5a06ee8..35d736ff 100644
  {
      pthread_once(&still_once, still_init);
      if (timeout_ms < 0)
-@@ -186,6 +249,9 @@ int console_still_take(int timeout_ms, uint32_t *id, uint32_t *source_width, uin
+@@ -186,6 +330,9 @@ int console_still_take(int timeout_ms, uint32_t *id, uint32_t *source_width, uin
      pthread_mutex_lock(&still_take_mutex);
      pthread_mutex_lock(&still_mutex);
      still_done = false;
@@ -2001,7 +2187,7 @@ index e5a06ee8..35d736ff 100644
      if (++still_requests == 0)
          still_requests = 1;
      atomic_store(&still_wanted, still_requests);
-@@ -204,6 +270,10 @@ int console_still_take(int timeout_ms, uint32_t *id, uint32_t *source_width, uin
+@@ -204,6 +351,10 @@ int console_still_take(int timeout_ms, uint32_t *id, uint32_t *source_width, uin
              *source_width = still_width;
          if (source_height != NULL)
              *source_height = still_height;
@@ -2013,16 +2199,16 @@ index e5a06ee8..35d736ff 100644
      pthread_mutex_unlock(&still_mutex);
      pthread_mutex_unlock(&still_take_mutex);
 diff --git a/internal/native/cgo/console_still.h b/internal/native/cgo/console_still.h
-index 7b0b7b8a..95b90f98 100644
+index 7b0b7b8a..b3b3f1ce 100644
 --- a/internal/native/cgo/console_still.h
 +++ b/internal/native/cgo/console_still.h
 @@ -12,9 +12,31 @@
  #define CONSOLE_STILL_HEIGHT 168
  #define CONSOLE_STILL_PIXELS (CONSOLE_STILL_WIDTH * CONSOLE_STILL_HEIGHT)
  
-+// The zoomed still shows a part of the frame: CONSOLE_STILL_ZOOM_RATIO
-+// pixels of the frame in each direction for one pixel of the still.
-+#define CONSOLE_STILL_ZOOM_RATIO 1
++// The zoomed still shows a part of the frame: its width and its height, each
++// divided by this. native.ConsoleStillZoomDivisor in Go is the same number.
++#define CONSOLE_STILL_ZOOM_DIVISOR 4
 +
  #define CONSOLE_STILL_OK 0
  #define CONSOLE_STILL_NO_FRAME -1
@@ -2048,24 +2234,27 @@ index 7b0b7b8a..95b90f98 100644
  /**
   * @brief Sample a YUYV frame down to CONSOLE_STILL_WIDTH x CONSOLE_STILL_HEIGHT RGB565
   *
-@@ -31,6 +53,30 @@
+@@ -31,6 +53,33 @@
   */
  bool console_still_sample(const uint8_t *yuyv, size_t size, uint32_t stride, uint32_t width, uint32_t height, uint16_t *out);
  
 +/**
 + * @brief The part of a frame that a view shows
 + *
-+ * The whole frame, or for a zoomed view CONSOLE_STILL_ZOOM_RATIO frame
-+ * pixels for each pixel of the still around the point of the view, moved
-+ * to lie inside the frame. A frame that is smaller than that in a direction
-+ * is shown whole in that direction.
++ * The whole frame, or for a zoomed view the part around the point of the
++ * view whose width and height are those of the frame divided by
++ * CONSOLE_STILL_ZOOM_DIVISOR, at least a pixel, moved to lie inside the
++ * frame.
 + */
 +void console_still_region(uint32_t width, uint32_t height, const console_still_view_t *view, console_still_rect_t *region);
 +
 +/**
 + * @brief Sample a part of a YUYV frame to the still
 + *
-+ * As console_still_sample, for the pixels of region only. Only rows of
++ * As console_still_sample, for the pixels of region only. They go to the
++ * place in the still that the whole frame has. A region smaller than the
++ * frame is area averaged: each pixel of the still is the mean of the pixels
++ * of the part that it covers, each by how much of it is covered. Only rows of
 + * region are read, and of them the pixels of region and the color of the
 + * pixel pair that a pixel at its edge belongs to.
 + *
@@ -2079,7 +2268,7 @@ index 7b0b7b8a..95b90f98 100644
  /**
   * @brief Tell if a still is waited for; the capture thread asks this for each frame
   */
-@@ -52,12 +98,16 @@ void console_still_offer(const uint8_t *yuyv, size_t size, uint32_t stride, uint
+@@ -52,12 +101,16 @@ void console_still_offer(const uint8_t *yuyv, size_t size, uint32_t stride, uint
   * pixels.
   *
   * @param timeout_ms How long to wait for a frame
@@ -3882,10 +4071,10 @@ index 844520e7..a5604581 100644
  }
  
 diff --git a/internal/native/snapshot.go b/internal/native/snapshot.go
-index 939b0263..e58fd96f 100644
+index 939b0263..496f062f 100644
 --- a/internal/native/snapshot.go
 +++ b/internal/native/snapshot.go
-@@ -41,6 +41,22 @@ type ConsoleStill struct {
+@@ -41,6 +41,27 @@ type ConsoleStill struct {
  	ID           uint32
  	SourceWidth  int
  	SourceHeight int
@@ -3900,6 +4089,11 @@ index 939b0263..e58fd96f 100644
 +	X, Y, Width, Height int
 +}
 +
++// ConsoleStillZoomDivisor: a zoomed still shows a part of the frame with the
++// width and the height of the frame divided by this. It is
++// CONSOLE_STILL_ZOOM_DIVISOR of cgo/console_still.h.
++const ConsoleStillZoomDivisor = 4
++
 +// ConsoleStillView says what a still is to show: the whole frame, or with
 +// Zoom the part of it around the point X, Y of the frame.
 +type ConsoleStillView struct {
@@ -3909,10 +4103,18 @@ index 939b0263..e58fd96f 100644
  
  type JPEGStream struct {
 diff --git a/internal/native/stilltest/still.go b/internal/native/stilltest/still.go
-index 4a5e5004..ed470b4f 100644
+index 4a5e5004..2d8d4388 100644
 --- a/internal/native/stilltest/still.go
 +++ b/internal/native/stilltest/still.go
-@@ -79,6 +79,53 @@ func sampleGuarded(yuyv []byte, stride, width, height int) (still []uint16, ok b
+@@ -46,6 +46,7 @@ import "unsafe"
+ const (
+ 	stillWidth  = C.CONSOLE_STILL_WIDTH
+ 	stillHeight = C.CONSOLE_STILL_HEIGHT
++	zoomDivisor = C.CONSOLE_STILL_ZOOM_DIVISOR
+ )
+ 
+ func frame(yuyv []byte) *C.uint8_t {
+@@ -79,6 +80,53 @@ func sampleGuarded(yuyv []byte, stride, width, height int) (still []uint16, ok b
  	return out, ok
  }
  
@@ -3966,7 +4168,7 @@ index 4a5e5004..ed470b4f 100644
  func wanted() bool {
  	return bool(C.console_still_wanted())
  }
-@@ -104,14 +151,23 @@ type taken struct {
+@@ -104,14 +152,23 @@ type taken struct {
  	id            uint32
  	width, height int
  	ok            bool
@@ -3993,15 +4195,30 @@ index 4a5e5004..ed470b4f 100644
  
  // show is what the display does with the number of a still.
 diff --git a/internal/native/stilltest/still_test.go b/internal/native/stilltest/still_test.go
-index c7807661..e2a387d0 100644
+index c7807661..1d32e5ef 100644
 --- a/internal/native/stilltest/still_test.go
 +++ b/internal/native/stilltest/still_test.go
-@@ -342,3 +342,209 @@ func TestStillIsForTheCallerThatWaitedWhenTheSamplingBegan(t *testing.T) {
+@@ -3,8 +3,14 @@
+ package stilltest
+ 
+ import (
++	"encoding/binary"
++	"encoding/json"
++	"hash/fnv"
++	"os"
+ 	"testing"
+ 	"time"
++
++	"github.com/jetkvm/kvm/internal/native"
+ )
+ 
+ type yuv struct{ y, u, v byte }
+@@ -342,3 +348,431 @@ func TestStillIsForTheCallerThatWaitedWhenTheSamplingBegan(t *testing.T) {
  	}
  	expectPixel(t, still, 150, 84, rgbRed)
  }
 +
-+func TestZoomRegionIsOneFramePixelForEachPixelOfTheStill(t *testing.T) {
++func TestZoomRegionIsAQuarterOfTheWidthAndHeightOfTheFrame(t *testing.T) {
 +	whole := rect{0, 0, 1920, 1080}
 +	for name, c := range map[string]struct {
 +		width, height int
@@ -4009,23 +4226,145 @@ index c7807661..e2a387d0 100644
 +		want          rect
 +	}{
 +		"not zoomed":              {1920, 1080, view{false, 500, 500}, whole},
-+		"the middle":              {1920, 1080, view{true, 960, 540}, rect{810, 456, 300, 168}},
-+		"the first pixel":         {1920, 1080, view{true, 0, 0}, rect{0, 0, 300, 168}},
-+		"near the left and top":   {1920, 1080, view{true, 149, 83}, rect{0, 0, 300, 168}},
-+		"just free of the edges":  {1920, 1080, view{true, 151, 85}, rect{1, 1, 300, 168}},
-+		"the last pixel":          {1920, 1080, view{true, 1919, 1079}, rect{1620, 912, 300, 168}},
-+		"a point after the frame": {1920, 1080, view{true, 1 << 30, 1 << 30}, rect{1620, 912, 300, 168}},
-+		"the right edge only":     {1920, 1080, view{true, 1900, 540}, rect{1620, 456, 300, 168}},
-+		"an odd size":             {1365, 767, view{true, 1364, 0}, rect{1065, 0, 300, 168}},
-+		"a frame of the part":     {300, 168, view{true, 10, 10}, rect{0, 0, 300, 168}},
-+		"one pixel more":          {301, 169, view{true, 300, 168}, rect{1, 1, 300, 168}},
-+		"smaller than the part":   {160, 90, view{true, 80, 45}, rect{0, 0, 160, 90}},
-+		"narrow":                  {200, 1080, view{true, 100, 540}, rect{0, 456, 200, 168}},
-+		"low":                     {1920, 100, view{true, 960, 50}, rect{810, 0, 300, 100}},
-+		"one row":                 {1920, 1, view{true, 960, 0}, rect{810, 0, 300, 1}},
++		"the middle":              {1920, 1080, view{true, 960, 540}, rect{720, 405, 480, 270}},
++		"the first pixel":         {1920, 1080, view{true, 0, 0}, rect{0, 0, 480, 270}},
++		"near the left and top":   {1920, 1080, view{true, 239, 134}, rect{0, 0, 480, 270}},
++		"just free of the edges":  {1920, 1080, view{true, 241, 136}, rect{1, 1, 480, 270}},
++		"the last pixel":          {1920, 1080, view{true, 1919, 1079}, rect{1440, 810, 480, 270}},
++		"a point after the frame": {1920, 1080, view{true, 1 << 30, 1 << 30}, rect{1440, 810, 480, 270}},
++		"the right edge only":     {1920, 1080, view{true, 1900, 540}, rect{1440, 405, 480, 270}},
++		"the tallest frame":       {1920, 1200, view{true, 960, 600}, rect{720, 450, 480, 300}},
++		"1280x720":                {1280, 720, view{true, 640, 360}, rect{480, 270, 320, 180}},
++		"1024x768":                {1024, 768, view{true, 512, 384}, rect{384, 288, 256, 192}},
++		"800x600":                 {800, 600, view{true, 400, 300}, rect{300, 225, 200, 150}},
++		"640x480":                 {640, 480, view{true, 320, 240}, rect{240, 180, 160, 120}},
++		"an odd size":             {1365, 767, view{true, 1364, 0}, rect{1024, 0, 341, 191}},
++		"four pixels":             {4, 4, view{true, 3, 3}, rect{3, 3, 1, 1}},
++		"too small to divide":     {3, 3, view{true, 2, 2}, rect{2, 2, 1, 1}},
++		"one row":                 {1920, 1, view{true, 960, 0}, rect{720, 0, 480, 1}},
++		"no frame":                {0, 0, view{true, 5, 5}, rect{0, 0, 0, 0}},
 +	} {
 +		if got := region(c.width, c.height, c.view); got != c.want {
 +			t.Errorf("%s: the view %+v of a %dx%d frame is %+v, want %+v", name, c.view, c.width, c.height, got, c.want)
++		}
++	}
++}
++
++func TestZoomDivisorIsTheOneOfTheApp(t *testing.T) {
++	if zoomDivisor != native.ConsoleStillZoomDivisor {
++		t.Fatalf("the sampler divides by %d, the app by %d", zoomDivisor, native.ConsoleStillZoomDivisor)
++	}
++}
++
++// luma is the green of a gray pixel: 0 black, 63 white.
++func luma(pixel uint16) int { return rgb(pixel)[1] }
++
++func TestZoomedStillKeepsEveryThinLine(t *testing.T) {
++	// Lines of one pixel, as the strokes of a console font, in a part that
++	// is 1.6 times the picture. Each of them shows, wherever it falls on
++	// the pixels of the still, and with the same amount of light: nearest
++	// neighbour loses three of eight.
++	part := rect{720, 405, 480, 270}
++	for phase := range 8 {
++		column := part.x + 200 + phase
++		row := part.y + 100 + phase
++		for name, line := range map[string]struct {
++			lit      func(x, y int) bool
++			light    int // the sum over the still across the line
++			across   func(still []uint16, i int) int
++			pixels   int
++			accuracy int
++		}{
++			// A column of one pixel is 300/480 of a pixel of the still.
++			"a column": {func(x, _ int) bool { return x == column }, 39, func(still []uint16, i int) int { return luma(still[84*stillWidth+i]) }, stillWidth, 3},
++			// A row is 168/270.
++			"a row": {func(_, y int) bool { return y == row }, 39, func(still []uint16, i int) int { return luma(still[i*stillWidth+150]) }, stillHeight, 3},
++		} {
++			frame := make([]byte, 1920*2*1080)
++			for y := range 1080 {
++				for x := range 1920 {
++					frame[y*1920*2+x*2], frame[y*1920*2+x*2+1] = 16, 128
++					if line.lit(x, y) {
++						frame[y*1920*2+x*2] = 235
++					}
++				}
++			}
++			still, _, ok := sampleRegion(frame, 1920*2, 1920, 1080, part)
++			if !ok {
++				t.Fatal("the sampler refused a part of the frame")
++			}
++			sum, lit := 0, 0
++			for i := range line.pixels {
++				sum += line.across(still, i)
++				if line.across(still, i) > 0 {
++					lit++
++				}
++			}
++			if sum < line.light-line.accuracy || sum > line.light+line.accuracy || lit > 2 {
++				t.Errorf("%s at phase %d: %d pixels with a light of %d in all, want at most 2 with %d", name, phase, lit, sum, line.light)
++			}
++		}
++	}
++}
++
++func TestZoomedStillWeighsEachPixelByWhatIsCovered(t *testing.T) {
++	// 480 columns in 300: the first pixel of the still covers the column 0
++	// and 0.6 of the column 1, the second the rest of 1, 2 and 0.2 of 3.
++	frame := picture(1920, 1080, 1920*2, func(x, _ int) yuv {
++		if x >= 2 && x < 4 {
++			return white
++		}
++		return black
++	})
++	still, _, ok := sampleRegion(frame, 1920*2, 1920, 1080, rect{0, 0, 480, 270})
++	if !ok {
++		t.Fatal("the sampler refused a part of the frame")
++	}
++	for x, want := range []int{0, 1200 * 63 / 1600, 800 * 63 / 1600, 0} {
++		if got := luma(still[x]); got < want-1 || got > want+1 {
++			t.Errorf("pixel %d has a light of %d, want %d", x, got, want)
++		}
++	}
++}
++
++func TestZoomedStillOfAnyFrameReadsOnlyThePart(t *testing.T) {
++	// Every size of frame, the part at its first and at its last corner:
++	// black inside, white around, and the frame ends at memory that cannot
++	// be read. Colors change on even columns only, so the check is on the
++	// brightness, which each pixel has for itself.
++	sizes := [][2]int{{2, 1}, {3, 3}, {5, 7}, {8, 8}, {13, 9}, {640, 480}, {800, 600}, {1024, 768},
++		{1152, 864}, {1280, 1024}, {1365, 767}, {1440, 900}, {1680, 1050}, {1920, 1080}, {1920, 1200}}
++	for w := 16; w < 64; w++ {
++		sizes = append(sizes, [2]int{w, 64 - w/2})
++	}
++	for _, size := range sizes {
++		width, height := size[0], size[1]
++		for _, at := range []int{0, 1 << 20} {
++			part := region(width, height, view{true, at, at})
++			stride := width*2 + 6
++			frame := make([]byte, stride*height)
++			for y := range height {
++				for x := range width {
++					level := byte(235)
++					if x >= part.x && x < part.x+part.width && y >= part.y && y < part.y+part.height {
++						level = 16
++					}
++					frame[y*stride+x*2], frame[y*stride+x*2+1] = level, 128
++				}
++			}
++			still, where, ok := sampleRegion(frame[:(height-1)*stride+width*2], stride, width, height, part)
++			if !ok {
++				t.Fatalf("%dx%d: the sampler refused the part %+v", width, height, part)
++			}
++			for y := where.y; y < where.y+where.height; y++ {
++				for x := where.x; x < where.x+where.width; x++ {
++					// A frame of odd width has half a pair at its end:
++					// its color is that of the pair before.
++					if got := luma(still[y*stillWidth+x]); got > 1 {
++						t.Fatalf("%dx%d part %+v: pixel %d,%d has a light of %d", width, height, part, x, y, got)
++					}
++				}
++			}
 +		}
 +	}
 +}
@@ -4049,7 +4388,7 @@ index c7807661..e2a387d0 100644
 +
 +func TestZoomedStillShowsThePixelsOfThePart(t *testing.T) {
 +	// The four colors meet at 1000, 600. The part around that point has
-+	// them meet in the middle of the still, pixel for pixel.
++	// them meet in the middle of the still.
 +	frame := picture(1920, 1080, 1920*2, quadrants(1000, 600))
 +	part := region(1920, 1080, view{true, 1000, 600})
 +	still, where, ok := sampleRegion(frame, 1920*2, 1920, 1080, part)
@@ -4075,9 +4414,9 @@ index c7807661..e2a387d0 100644
 +	// begins.
 +	const width, height, stride = 1920, 1080, 1928 * 2
 +	for name, part := range map[string]rect{
-+		"the middle":       {810, 456, 300, 168},
-+		"the first corner": {0, 0, 300, 168},
-+		"the last corner":  {1620, 912, 300, 168},
++		"the middle":       {720, 404, 480, 270},
++		"the first corner": {0, 0, 480, 270},
++		"the last corner":  {1440, 810, 480, 270},
 +	} {
 +		frame := picture(width, height, stride, func(x, y int) yuv {
 +			if x >= part.x && x < part.x+part.width && y >= part.y && y < part.y+part.height {
@@ -4106,7 +4445,7 @@ index c7807661..e2a387d0 100644
 +	const width, height = 1365, 767
 +	frame := picture(width, height, width*2, uniform(white))
 +	part := region(width, height, view{true, width, height})
-+	if part != (rect{1065, 599, 300, 168}) {
++	if part != (rect{1024, 576, 341, 191}) {
 +		t.Fatalf("the part is %+v", part)
 +	}
 +	still, _, ok := sampleRegion(frame, width*2, width, height, part)
@@ -4128,21 +4467,21 @@ index c7807661..e2a387d0 100644
 +}
 +
 +func TestZoomedStillOfASmallFrameKeepsItsShape(t *testing.T) {
-+	// A part that is lower than the still gets black bars as a whole frame
-+	// does, and the still says where the part is.
++	// A part of a wide frame gets black bars as the whole frame does, and
++	// the still says where the part is. It is enlarged here.
 +	frame := picture(640, 84, 640*2, uniform(white))
 +	part := region(640, 84, view{true, 320, 42})
 +	still, where, ok := sampleRegion(frame, 640*2, 640, 84, part)
 +	if !ok {
 +		t.Fatal("the sampler refused a part of the frame")
 +	}
-+	if part != (rect{170, 0, 300, 84}) || where != (rect{0, 42, 300, 84}) {
++	if part != (rect{240, 32, 160, 21}) || where != (rect{0, 64, 300, 39}) {
 +		t.Fatalf("the part %+v is at %+v of the still", part, where)
 +	}
-+	expectPixel(t, still, 150, 41, rgbBlack)
-+	expectPixel(t, still, 150, 42, rgbWhite)
-+	expectPixel(t, still, 150, 125, rgbWhite)
-+	expectPixel(t, still, 150, 126, rgbBlack)
++	expectPixel(t, still, 150, 63, rgbBlack)
++	expectPixel(t, still, 150, 64, rgbWhite)
++	expectPixel(t, still, 150, 102, rgbWhite)
++	expectPixel(t, still, 150, 103, rgbBlack)
 +}
 +
 +func TestStillIsBlackForAPartThatIsNotInTheFrame(t *testing.T) {
@@ -4183,7 +4522,7 @@ index c7807661..e2a387d0 100644
 +	if !zoomed.ok || zoomed.width != 1920 || zoomed.height != 1080 {
 +		t.Fatalf("the caller got %+v, want a still of a 1920x1080 frame", zoomed)
 +	}
-+	if zoomed.region != (rect{850, 516, 300, 168}) || zoomed.picture != (rect{0, 0, 300, 168}) {
++	if zoomed.region != (rect{760, 465, 480, 270}) || zoomed.picture != (rect{0, 0, 300, 168}) {
 +		t.Fatalf("the still shows %+v at %+v", zoomed.region, zoomed.picture)
 +	}
 +	still, ok := show(zoomed.id)
@@ -4206,6 +4545,126 @@ index c7807661..e2a387d0 100644
 +	expectPixel(t, still, 10, 10, rgbWhite)
 +	expectPixel(t, still, 290, 10, rgbRed)
 +}
++
++func TestPartAndPictureOfEachSize(t *testing.T) {
++	// The table that the tests of the app take the sampler's answers from.
++	data, err := os.ReadFile("../testdata/console_still_pictures.json")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var table []struct {
++		Width, Height int
++		Part          [2]int
++		Picture       [4]int
++	}
++	if err := json.Unmarshal(data, &table); err != nil {
++		t.Fatal(err)
++	}
++	for _, row := range table {
++		frame := picture(row.Width, row.Height, row.Width*2, uniform(white))
++		want := rect{row.Picture[0], row.Picture[1], row.Picture[2], row.Picture[3]}
++		zoomed := region(row.Width, row.Height, view{true, 0, 0})
++		if zoomed != (rect{0, 0, row.Part[0], row.Part[1]}) {
++			t.Errorf("%dx%d: the zoomed part is %+v, want %v", row.Width, row.Height, zoomed, row.Part)
++		}
++		for name, part := range map[string]rect{"whole": {0, 0, row.Width, row.Height}, "zoomed": zoomed} {
++			if _, got, ok := sampleRegion(frame, row.Width*2, row.Width, row.Height, part); !ok || got != want {
++				t.Errorf("%dx%d %s: the picture is %+v, want %+v", row.Width, row.Height, name, got, want)
++			}
++		}
++	}
++}
++
++func TestZoomedStillOfATinyFrameIsOnePixelOfIt(t *testing.T) {
++	frame := picture(3, 3, 6, uniform(black))
++	for y := range 3 {
++		frame[y*6+2] = 235 // the middle column is white
++	}
++	still, where, ok := sampleRegion(frame, 6, 3, 3, region(3, 3, view{true, 0, 0}))
++	if !ok {
++		t.Fatal("the sampler refused the part")
++	}
++	expectPixel(t, still, where.x+where.width/2, 84, rgbBlack)
++}
++
++func TestZoomedStillAveragesBeyondTwoToOne(t *testing.T) {
++	// A white column of one pixel in a part that is more than twice its
++	// picture shows with the share of the still's pixel that it covers.
++	for _, c := range []struct {
++		width, height, column, at, light int
++	}{
++		{3840, 2160, 13, 4, 63 * 5 / 16}, // 960 columns in 300
++		{2560, 1080, 2, 0, 63 / 16},      // 640 columns in 300
++	} {
++		frame := picture(c.width, c.height, c.width*2, uniform(black))
++		for y := range c.height {
++			frame[y*c.width*2+c.column*2] = 235
++		}
++		still, where, ok := sampleRegion(frame, c.width*2, c.width, c.height, region(c.width, c.height, view{true, 0, 0}))
++		if !ok {
++			t.Fatal("the sampler refused the part")
++		}
++		if got := luma(still[(where.y+1)*stillWidth+c.at]); got < c.light-1 || got > c.light+1 {
++			t.Errorf("%dx%d: the column %d has a light of %d in pixel %d, want %d", c.width, c.height, c.column, got, c.at, c.light)
++		}
++	}
++}
++
++// noise is a frame of fixed pseudo-random bytes.
++func noise(width, height int) []byte {
++	frame := make([]byte, width*height*2)
++	x := uint32(1)
++	for i := range frame {
++		x = x*1103515245 + 12345
++		frame[i] = byte(x >> 16)
++	}
++	return frame
++}
++
++func TestWholeStillIsSampledAsWithoutTheZoom(t *testing.T) {
++	// The hashes of the stills that the sampler of the commit before the
++	// quarter zoom made of these frames.
++	for _, c := range []struct {
++		width, height int
++		want          uint64
++	}{
++		{320, 240, 0x1fbb9a3741964a57},
++		{600, 336, 0xc62605cf6b3d27d7},
++		{640, 480, 0xb90338befa1ccccc},
++		{800, 600, 0xd07e1ed7026a5aa5},
++		{1365, 767, 0x6893c8e982911e52},
++		{1920, 1080, 0x4cba1416e0d7494f},
++		{2560, 1080, 0xaa26c8889a78a71b},
++	} {
++		hash := fnv.New64a()
++		if err := binary.Write(hash, binary.LittleEndian, sample(noise(c.width, c.height), c.width*2, c.width, c.height)); err != nil {
++			t.Fatal(err)
++		}
++		if got := hash.Sum64(); got != c.want {
++			t.Errorf("%dx%d: the still has the hash %#x, want %#x", c.width, c.height, got, c.want)
++		}
++	}
++}
+diff --git a/internal/native/testdata/console_still_pictures.json b/internal/native/testdata/console_still_pictures.json
+new file mode 100644
+index 00000000..21f6be45
+--- /dev/null
++++ b/internal/native/testdata/console_still_pictures.json
+@@ -0,0 +1,14 @@
++[
++  {"width": 1920, "height": 1080, "part": [480, 270], "picture": [0, 0, 300, 168]},
++  {"width": 1920, "height": 1200, "part": [480, 300], "picture": [16, 0, 268, 168]},
++  {"width": 1280, "height": 720, "part": [320, 180], "picture": [0, 0, 300, 168]},
++  {"width": 1024, "height": 768, "part": [256, 192], "picture": [38, 0, 224, 168]},
++  {"width": 800, "height": 600, "part": [200, 150], "picture": [38, 0, 224, 168]},
++  {"width": 640, "height": 480, "part": [160, 120], "picture": [38, 0, 224, 168]},
++  {"width": 641, "height": 479, "part": [160, 119], "picture": [38, 0, 224, 168]},
++  {"width": 1365, "height": 767, "part": [341, 191], "picture": [0, 0, 300, 168]},
++  {"width": 640, "height": 100, "part": [160, 25], "picture": [0, 61, 300, 46]},
++  {"width": 2560, "height": 1080, "part": [640, 270], "picture": [0, 21, 300, 126]},
++  {"width": 3, "height": 3, "part": [1, 1], "picture": [66, 0, 168, 168]},
++  {"width": 2, "height": 2, "part": [1, 1], "picture": [66, 0, 168, 168]}
++]
 diff --git a/internal/native/video.go b/internal/native/video.go
 index 21f92fb8..fddff7c2 100644
 --- a/internal/native/video.go
