@@ -1,0 +1,2886 @@
+From 3ab9e1bd6814dfae66eaf4b05a3e85ea4105749d Mon Sep 17 00:00:00 2001
+From: overlay-build <overlay-build@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:42:40 -0600
+Subject: [PATCH] feat(cloud): let a cloud enrollment wait for days and outlive
+ a reboot
+
+"Request enrollment" gave a code that lived 15 minutes and was lost when the
+app restarted. A device is often racked and approved much later, so:
+
+- The device takes an enrollment that lives up to 7 days (plus the hour of
+  clock difference it already allowed). One made by address keeps its limit
+  of 25 hours.
+- What is needed to go on is kept in /userdata/jetkvm/cloud-enrollment.json
+  (mode 0600, written atomically). After a restart or a reboot the device
+  polls the same enrollment again. A reboot no longer withdraws it. The
+  record is read with a size limit and without following a link, and one
+  that cannot be used is removed. It is resumed only for the cloud it was
+  made for, never on an adopted device. Until the clock is known to be set
+  the device does not expire it itself and lets the cloud's answer decide.
+- Every end marks the record as ended and removes it: approved, rejected,
+  expired, cancelled, unknown to the cloud, another cloud URL, adoption,
+  deregistration, config reset, factory reset. If it cannot be removed, the
+  RPC that asked says so and the device keeps trying. A reset that has begun
+  refuses new enrollments and pairings until the reboot.
+- The device polls at the cloud's interval for 15 minutes and then once a
+  minute, spreads its first poll after a restart, and waits as long as the
+  cloud says after a 429, also across a restart.
+- The page with the code leaves the display by touch or after 15 minutes.
+  The home screen then has a line with the code while the enrollment waits
+  ("Cloud code: " or, on an upright display, "Code "); with an IPv6 address
+  shown it takes the place of the MAC address.
+- An enrollment made by address is not stored, shows no code, and its code
+  is no longer in the state RPC. One that the device refuses is withdrawn.
+- Errors and log lines carry fixed texts, never the target of a redirect.
+
+While an enrollment waits, the device answers "pending" to a cloud that
+wants to add it by address; Cancel on the device ends that.
+---
+ API.md                                        |   16 +
+ DEVELOPMENT.md                                |    5 +-
+ cloud.go                                      |    5 +-
+ cloud_enrollment.go                           |  390 ++++--
+ cloud_enrollment_display.go                   |   52 +-
+ cloud_enrollment_display_test.go              |   19 +
+ cloud_enrollment_store.go                     |  305 +++++
+ cloud_enrollment_store_test.go                | 1055 +++++++++++++++++
+ cloud_enrollment_test.go                      |   44 +-
+ cloud_enrollment_withdraw_test.go             |   11 -
+ cloud_pairing.go                              |    2 +-
+ hw.go                                         |    5 +-
+ .../native/cloud_enrollment_screen_test.go    |   47 +
+ internal/native/eez/jetkvm.eez-project        |   40 +
+ internal/native/eez/src/ui/screens.c          |   10 +
+ internal/native/eez/src/ui/screens.h          |    1 +
+ jsonrpc.go                                    |   12 +-
+ main.go                                       |    3 +
+ ui/e2e/enrollment-lifetime.spec.ts            |  133 +++
+ ui/src/lab/device/device.ts                   |    2 +-
+ ui/src/lab/device/scenarios.ts                |    1 -
+ ui/tests/cloud-enrollment-ui.mjs              |   11 +
+ ui/tests/cloud-enrollment.mjs                 |    1 +
+ ui/tests/cloud-pairing.mjs                    |    8 +
+ 24 files changed, 2074 insertions(+), 104 deletions(-)
+ create mode 100644 cloud_enrollment_store.go
+ create mode 100644 cloud_enrollment_store_test.go
+ create mode 100644 ui/e2e/enrollment-lifetime.spec.ts
+
+diff --git a/API.md b/API.md
+index af871aad..b59d55d0 100644
+--- a/API.md
++++ b/API.md
+@@ -243,6 +243,22 @@ write the list.
+   screenshot, the web UI shows a border around the screen, the name of the
+   token, and its last action.
+ 
++## Cloud enrollment
++
++`startCloudEnrollment` asks the cloud for a code. A person enters the code in
++the cloud to add the JetKVM.
++
++- The code can wait for up to 7 days. The cloud sets the time. The enrollment
++  continues after a restart of the JetKVM.
++- While it waits, a second call of `startCloudEnrollment` returns the same code.
++- While it waits, the cloud cannot add the same JetKVM by its address. The
++  JetKVM tells the cloud that an enrollment is pending. To add it by its
++  address, first call `cancelCloudEnrollment` or select **Cancel** on the page.
++- If `cancelCloudEnrollment` returns an error, the enrollment ended, but the
++  JetKVM could not remove it from its storage. It can return after a restart.
++- `getCloudEnrollmentState` gives no `userCode` when `byPairing` is true. Then
++  the cloud adds the JetKVM by its address, and nobody enters a code.
++
+ ## Security
+ 
+ - The JetKVM stores a hash of each token. It cannot show a token again.
+diff --git a/DEVELOPMENT.md b/DEVELOPMENT.md
+index 0cb3090b..f0ed57a4 100644
+--- a/DEVELOPMENT.md
++++ b/DEVELOPMENT.md
+@@ -392,7 +392,10 @@ On a device that is in use, keep `JETKVM_DEVICE_SSH=0` and leave
+ `BASELINE_BINARY_PATH` unset, also for a spec that only reads. The global
+ teardown resets the configuration of a device with a shell, and the global setup
+ does when `BASELINE_BINARY_PATH` is set. `ui/e2e/enrollment-by-address.spec.ts`
+-can then run on it: it undoes only what it did itself.
++can then run on it: it undoes only what it did itself. The same goes for
++`ui/e2e/enrollment-lifetime.spec.ts`, which does nothing until
++`JETKVM_ENROLLMENT_CLOUD_HOST` names an address of the test runner, and reboots
++the device only with `JETKVM_ALLOW_REBOOT=1`.
+ 
+ `--no-deps` prevents excluded dependency projects from being added back to the
+ selection. Choose exclusions for the available equipment and capabilities.
+diff --git a/cloud.go b/cloud.go
+index 8b7950d6..13f8b554 100644
+--- a/cloud.go
++++ b/cloud.go
+@@ -699,7 +699,10 @@ func rpcDeregisterDevice() error {
+ 	if err := keepRemoteWayIn(remoteWayCloud); err != nil {
+ 		return err
+ 	}
+-	return deregisterDevice()
++	if err := deregisterDevice(); err != nil {
++		return err
++	}
++	return cloudEnrollment.leftoverError()
+ }
+ 
+ func deregisterDevice() error {
+diff --git a/cloud_enrollment.go b/cloud_enrollment.go
+index 19a7b3d2..6e4618db 100644
+--- a/cloud_enrollment.go
++++ b/cloud_enrollment.go
+@@ -3,16 +3,21 @@ package kvm
+ import (
+ 	"bytes"
+ 	"context"
+-	"crypto/rand"
++	cryptorand "crypto/rand"
+ 	"crypto/sha256"
++	"crypto/tls"
+ 	"encoding/hex"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"math/rand/v2"
++	"net"
+ 	"net/http"
+ 	"regexp"
++	"strconv"
+ 	"strings"
++	"syscall"
+ 	"time"
+ 
+ 	"github.com/jetkvm/kvm/internal/sync"
+@@ -22,9 +27,19 @@ const (
+ 	cloudEnrollmentDefaultInterval = 5
+ 	// An interval above this is not believed. The device never polls faster than the cloud asks.
+ 	cloudEnrollmentMaxInterval = 300
+-	// The cloud lets an enrollment live for up to a day. A longer lifetime is not believed.
+-	cloudEnrollmentMaxLifetime = 25 * time.Hour
+-	cloudEnrollmentMaxResponse = 64 << 10
++	// The cloud lets an enrollment live for up to 7 days by its own clock. The hour on top is
++	// meant: a clock of the device that is behind sees more than 7 days. A longer lifetime is
++	// not believed, neither from the cloud nor from storage.
++	cloudEnrollmentMaxLifetime = 7*24*time.Hour + time.Hour
++	// An enrollment that a pairing starts is claimed by its cloud right away.
++	cloudPairedEnrollmentMaxLifetime = 25 * time.Hour
++	// An enrollment that is not new is polled at this interval, or at the one the cloud asked
++	// for when that is longer.
++	cloudEnrollmentSlowInterval = 60
++	// The device waits as long as a 429 of the cloud says. No limit of the cloud is longer than
++	// an enrollment lives.
++	cloudEnrollmentMaxRetryAfter = int64(cloudEnrollmentMaxLifetime / time.Second)
++	cloudEnrollmentMaxResponse   = 64 << 10
+ )
+ 
+ // cloudEnrollmentUserCode is the shape of a user code: 8 characters without vowels or look-alikes, with a dash.
+@@ -37,6 +52,11 @@ var cloudEnrollmentWithdrawTimeout = 5 * time.Second
+ // cloudEnrollmentIntervalUnit is the unit of the poll interval the cloud sends. Tests make it shorter.
+ var cloudEnrollmentIntervalUnit = time.Second
+ 
++// cloudEnrollmentNewPeriod is how long an enrollment counts as new: the device polls at the
++// interval of the cloud, and the built-in display may show the page with the code. Tests make
++// it shorter.
++var cloudEnrollmentNewPeriod = 15 * time.Minute
++
+ type CloudEnrollmentStatus string
+ 
+ const (
+@@ -76,6 +96,43 @@ type cloudEnrollmentSession struct {
+ 	screenSent bool
+ 	// byPairing is CloudEnrollmentState.ByPairing. The display does not show such a code.
+ 	byPairing bool
++	// startedAt is when this process got the enrollment from the cloud.
++	startedAt time.Time
++	// resumed is set when an earlier run of the app started the enrollment.
++	resumed bool
++	// stored is set when the enrollment outlives a restart.
++	stored bool
++	// record is what storage has of a stored enrollment. Only the poll uses it, and the two
++	// below, once the enrollment is pending.
++	record storedCloudEnrollment
++	// hold is the wait after the last poll, when the cloud refused it as one too many.
++	hold time.Duration
++	// failing is set when the last poll got no usable answer.
++	failing bool
++}
++
++// clockTrusted reports that the clock can tell if the enrollment has expired. When this
++// process started it, the lifetime was checked against the clock.
++func (s *cloudEnrollmentSession) clockTrusted() bool {
++	return !s.resumed || cloudEnrollmentClockSet()
++}
++
++// overlong reports that storage gave an expiry that no cloud gives.
++func (s *cloudEnrollmentSession) overlong() bool {
++	return s.resumed && s.clockTrusted() && time.Until(s.expiresAt) > cloudEnrollmentMaxLifetime
++}
++
++func (s *cloudEnrollmentSession) expired() bool {
++	return s.clockTrusted() && !time.Now().Before(s.expiresAt)
++}
++
++// isNew is cloudEnrollmentNewPeriod.
++func (s *cloudEnrollmentSession) isNew() bool {
++	return !s.resumed && time.Since(s.startedAt) < cloudEnrollmentNewPeriod
++}
++
++func cloudEnrollmentSlow(interval time.Duration) time.Duration {
++	return max(interval, cloudEnrollmentSlowInterval*cloudEnrollmentIntervalUnit)
+ }
+ 
+ type cloudEnrollmentManager struct {
+@@ -86,7 +143,16 @@ type cloudEnrollmentManager struct {
+ 	current *cloudEnrollmentSession
+ 	// started is what the running enrollment answered at start.
+ 	started CloudEnrollmentStart
+-	wg      sync.WaitGroup
++	// refusedBy is the cloud that refused a start as one too many, until refusedUntil.
++	refusedBy    string
++	refusedUntil time.Time
++	wg           sync.WaitGroup
++	// resetting is set from a reset of the config to the reboot after it. No enrollment starts.
++	resetting bool
++	// leftover is set while storage has an enrollment that ended and could not be removed.
++	// removal is the next try.
++	leftover bool
++	removal  *time.Timer
+ 	// withdrawals counts the requests that tell the cloud about a cancelled enrollment.
+ 	withdrawals sync.WaitGroup
+ }
+@@ -98,9 +164,44 @@ var (
+ 	errCloudEnrollmentCancelled = errors.New("enrollment was cancelled")
+ 	errCloudEnrollmentAdopted   = errors.New("device is already adopted by a cloud account")
+ 	errCloudEnrollmentPairing   = errors.New("a pairing started from a cloud is pending")
++	errCloudEnrollmentResetting = errors.New("the device is being reset")
+ 	errCloudRedirected          = errors.New("the cloud redirected the request")
++	// errCloudEnrollmentLeftover is the answer to a request that ended the enrollment.
++	errCloudEnrollmentLeftover = errors.New("the enrollment ended, but it could not be removed from storage and may return after a restart")
+ )
+ 
++// cloudUnreachableError is a request that got no answer. The error of the HTTP client can hold
++// text of the other side, such as the address of a redirect, so only a fixed text is shown.
++type cloudUnreachableError struct{ err error }
++
++func (e *cloudUnreachableError) Unwrap() error { return e.err }
++
++func (e *cloudUnreachableError) Error() string {
++	const text = "failed to reach the cloud"
++	var (
++		timeout      net.Error
++		name         *net.DNSError
++		verification *tls.CertificateVerificationError
++		notTLS       tls.RecordHeaderError
++		alert        tls.AlertError
++	)
++	switch {
++	case errors.Is(e.err, errCloudRedirected):
++		return text + ": it redirected the request"
++	case errors.As(e.err, &name):
++		return text + ": its name was not found"
++	case errors.As(e.err, &verification):
++		return text + ": its certificate does not verify"
++	case errors.As(e.err, &notTLS), errors.As(e.err, &alert), errors.Is(e.err, http.ErrSchemeMismatch):
++		return text + ": it does not answer with TLS the device can use"
++	case errors.Is(e.err, syscall.ECONNREFUSED):
++		return text + ": it refused the connection"
++	case errors.As(e.err, &timeout) && timeout.Timeout():
++		return text + ": it did not answer in time"
++	}
++	return text
++}
++
+ // pairedCloudEnrollment is an enrollment that a pairing starts (see cloud_pairing.go). It
+ // goes to a cloud that is not the configured one yet.
+ type pairedCloudEnrollment struct {
+@@ -117,22 +218,50 @@ type pairedCloudEnrollment struct {
+ 	commit func() error
+ }
+ 
+-// cloudEnrollmentPost sends one JSON request to the cloud and decodes a 2xx answer into out.
++// cloudEnrollmentPostVia sends one JSON request to the cloud and decodes a 2xx answer into out.
+ // It returns the status code. The body of an error answer is not read, and with a nil out no
+ // body is read at all.
+-func cloudEnrollmentPost(ctx context.Context, cloudURL string, path string, body any, out any) (int, error) {
+-	return cloudEnrollmentPostVia(ctx, cloudTransport(), cloudURL, path, body, out)
++func cloudEnrollmentPostVia(ctx context.Context, transport http.RoundTripper, cloudURL string, path string, body any, out any) (int, error) {
++	status, _, err := cloudEnrollmentRequest(ctx, transport, cloudURL, path, body, out)
++	return status, err
+ }
+ 
+-func cloudEnrollmentPostVia(ctx context.Context, transport http.RoundTripper, cloudURL string, path string, body any, out any) (int, error) {
++// cloudEnrollmentRetryAfter is how long a 429 asks to wait, 0 when it does not say. It says so
++// in seconds or as a date. The date counts from the clock of the cloud: the one of the device
++// may not be set.
++func cloudEnrollmentRetryAfter(resp *http.Response) time.Duration {
++	if resp.StatusCode != http.StatusTooManyRequests {
++		return 0
++	}
++	header := resp.Header.Get("Retry-After")
++	seconds, err := strconv.ParseInt(header, 10, 64)
++	if err != nil {
++		until, err := http.ParseTime(header)
++		if err != nil {
++			return 0
++		}
++		now, err := http.ParseTime(resp.Header.Get("Date"))
++		if err != nil {
++			now = time.Now()
++		}
++		seconds = int64(until.Sub(now) / time.Second)
++	}
++	if seconds <= 0 {
++		return 0
++	}
++	return time.Duration(min(seconds, cloudEnrollmentMaxRetryAfter)) * cloudEnrollmentIntervalUnit
++}
++
++// cloudEnrollmentRequest also returns the wait that a 429 asks for.
++func cloudEnrollmentRequest(ctx context.Context, transport http.RoundTripper, cloudURL string, path string, body any, out any) (int, time.Duration, error) {
+ 	payload, err := json.Marshal(body)
+ 	if err != nil {
+-		return 0, fmt.Errorf("failed to encode the request: %w", err)
++		return 0, 0, fmt.Errorf("failed to encode the request: %w", err)
+ 	}
+ 
+ 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cloudURL+path, bytes.NewReader(payload))
+ 	if err != nil {
+-		return 0, fmt.Errorf("failed to create the request: %w", err)
++		return 0, 0, fmt.Errorf("failed to create the request: %w", err)
+ 	}
+ 	req.Header.Set("Content-Type", "application/json")
+ 
+@@ -146,22 +275,22 @@ func cloudEnrollmentPostVia(ctx context.Context, transport http.RoundTripper, cl
+ 	}
+ 	resp, err := client.Do(req)
+ 	if err != nil {
+-		return 0, fmt.Errorf("failed to reach the cloud: %w", err)
++		return 0, 0, &cloudUnreachableError{err}
+ 	}
+ 	defer resp.Body.Close()
+ 
+ 	if out == nil || resp.StatusCode < 200 || resp.StatusCode > 299 {
+-		return resp.StatusCode, nil
++		return resp.StatusCode, cloudEnrollmentRetryAfter(resp), nil
+ 	}
+ 	// The text of a bad answer is not reported: it could hold anything.
+ 	decoder := json.NewDecoder(io.LimitReader(resp.Body, cloudEnrollmentMaxResponse))
+ 	if err := decoder.Decode(out); err != nil {
+-		return resp.StatusCode, errors.New("the cloud sent an answer that cannot be read")
++		return resp.StatusCode, 0, errors.New("the cloud sent an answer that cannot be read")
+ 	}
+ 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+-		return resp.StatusCode, errors.New("the cloud sent data after its answer")
++		return resp.StatusCode, 0, errors.New("the cloud sent data after its answer")
+ 	}
+-	return resp.StatusCode, nil
++	return resp.StatusCode, 0, nil
+ }
+ 
+ func (m *cloudEnrollmentManager) snapshot() CloudEnrollmentState {
+@@ -193,6 +322,12 @@ func (m *cloudEnrollmentManager) start(sendScreen bool) (CloudEnrollmentStart, e
+ 	return m.startWith(sendScreen, nil)
+ }
+ 
++// cloudEnrollmentRefusal is the error of a start that the cloud takes only after the wait.
++func cloudEnrollmentRefusal(wait time.Duration) error {
++	minutes := int64((wait + time.Minute - 1) / time.Minute)
++	return fmt.Errorf("the cloud refused the enrollment: status %d, try again in %d min", http.StatusTooManyRequests, minutes)
++}
++
+ // startWith is start, for the configured cloud or for the one of a pairing.
+ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudEnrollment) (CloudEnrollmentStart, error) {
+ 	m.startMu.Lock()
+@@ -217,8 +352,12 @@ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudE
+ 	cloudURL, transport := cloudAPIURL(), cloudTransport()
+ 	var refused error
+ 	switch {
++	case m.resetting:
++		refused = errCloudEnrollmentResetting
+ 	case paired == nil && cloudPairing.enrolling():
+ 		refused = errCloudEnrollmentPairing
++	case paired == nil && config.CloudToken == "" && m.refusedBy == cloudURL && time.Now().Before(m.refusedUntil):
++		refused = cloudEnrollmentRefusal(time.Until(m.refusedUntil))
+ 	case paired != nil && paired.ctx.Err() != nil:
+ 		refused = errCloudEnrollmentCancelled
+ 	case paired != nil:
+@@ -244,7 +383,7 @@ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudE
+ 	}
+ 
+ 	raw := make([]byte, 32)
+-	if _, err := rand.Read(raw); err != nil {
++	if _, err := cryptorand.Read(raw); err != nil {
+ 		m.mu.Unlock()
+ 		localAccessMu.Unlock()
+ 		return CloudEnrollmentStart{}, fmt.Errorf("failed to create enrollment secret: %w", err)
+@@ -293,16 +432,22 @@ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudE
+ 		endWait()
+ 	}
+ 	_, screenSent := request["screen"]
+-	status, err := cloudEnrollmentPostVia(ctx, transport, cloudURL, "/devices/enrollments", request, &created)
++	status, retryAfter, err := cloudEnrollmentRequest(ctx, transport, cloudURL, "/devices/enrollments", request, &created)
+ 
++	maxLifetime := cloudEnrollmentMaxLifetime
++	if paired != nil {
++		maxLifetime = cloudPairedEnrollmentMaxLifetime
++	}
+ 	if err == nil {
+ 		switch {
+ 		case status == http.StatusConflict:
+ 			err = errors.New("the cloud already has this device")
++		case retryAfter > 0:
++			err = cloudEnrollmentRefusal(retryAfter)
+ 		case status != http.StatusCreated:
+ 			err = fmt.Errorf("the cloud refused the enrollment: status %d", status)
+ 		case !cloudEnrollmentUserCode.MatchString(created.UserCode) || time.Until(created.ExpiresAt) <= 0 ||
+-			time.Until(created.ExpiresAt) > cloudEnrollmentMaxLifetime ||
++			time.Until(created.ExpiresAt) > maxLifetime ||
+ 			created.Interval < 0 || created.Interval > cloudEnrollmentMaxInterval:
+ 			err = errors.New("the cloud sent an unusable enrollment")
+ 		}
+@@ -315,6 +460,9 @@ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudE
+ 	}
+ 	m.mu.Lock()
+ 	defer m.mu.Unlock()
++	if paired == nil && retryAfter > 0 {
++		m.refusedBy, m.refusedUntil = cloudURL, time.Now().Add(retryAfter)
++	}
+ 	attached := detach()
+ 	if m.current != session || !attached {
+ 		// Cancelled, or the cloud URL changed, while the request was in flight.
+@@ -333,11 +481,14 @@ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudE
+ 		return CloudEnrollmentStart{}, errCloudEnrollmentCancelled
+ 	}
+ 	if err == nil && paired != nil {
+-		if err = paired.commit(); err != nil {
+-			m.withdraw(transport, session, created.ExpiresAt)
+-		}
++		err = paired.commit()
+ 	}
+ 	if err != nil {
++		if status >= 200 && status <= 299 {
++			// The cloud has an enrollment that the device does not go on with. Its expiry may
++			// be what the device does not believe.
++			m.withdraw(transport, session, time.Now().Add(cloudEnrollmentWithdrawTimeout))
++		}
+ 		cancel()
+ 		m.current = nil
+ 		return CloudEnrollmentStart{}, err
+@@ -347,32 +498,56 @@ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudE
+ 	if seconds <= 0 {
+ 		seconds = cloudEnrollmentDefaultInterval
+ 	}
+-	interval := time.Duration(seconds) * cloudEnrollmentIntervalUnit
+-
+-	expiresAt := created.ExpiresAt
+-	session.expiresAt = expiresAt
++	session.expiresAt = created.ExpiresAt
+ 	session.screenSent = screenSent
+-	m.started = CloudEnrollmentStart{
+-		UserCode:  created.UserCode,
+-		ExpiresAt: expiresAt,
+-		Interval:  seconds,
++	session.startedAt = time.Now()
++	if paired == nil {
++		session.record = storedCloudEnrollment{
++			CloudURL:   cloudURL,
++			Secret:     secret,
++			UserCode:   created.UserCode,
++			ExpiresAt:  created.ExpiresAt,
++			Interval:   seconds,
++			ScreenSent: screenSent,
++		}
++		session.stored = m.storeLocked(session.record)
++	}
++	m.pendLocked(session, CloudEnrollmentStart{UserCode: created.UserCode, ExpiresAt: created.ExpiresAt, Interval: seconds})
++
++	cloudLogger.Info().Time("expiresAt", created.ExpiresAt).Bool("screenSent", screenSent).Msg("cloud enrollment started")
++	return m.started, nil
++}
++
++// pendLocked makes the session the enrollment that waits for approval, and polls for it. The
++// caller holds mu.
++func (m *cloudEnrollmentManager) pendLocked(session *cloudEnrollmentSession, started CloudEnrollmentStart) {
++	ctx, cancel := context.WithCancel(context.Background())
++	if session.cancel != nil {
++		// The context of the start has done its work.
++		session.cancel()
++	}
++	session.cancel = cancel
++	m.current = session
++	m.started = started
++	expiresAt := started.ExpiresAt
++	userCode := started.UserCode
++	if session.byPairing {
++		// Its cloud has the code. Nobody types it.
++		userCode = ""
+ 	}
+ 	m.setState(CloudEnrollmentState{
+ 		Status:     CloudEnrollmentPending,
+-		UserCode:   created.UserCode,
++		UserCode:   userCode,
+ 		ExpiresAt:  &expiresAt,
+-		ScreenSent: screenSent,
++		ScreenSent: session.screenSent,
+ 		ByPairing:  session.byPairing,
+ 	})
+ 
+ 	m.wg.Add(1)
+ 	go func() {
+ 		defer m.wg.Done()
+-		m.poll(ctx, session, interval, expiresAt)
++		m.poll(ctx, session, time.Duration(started.Interval)*cloudEnrollmentIntervalUnit)
+ 	}()
+-
+-	cloudLogger.Info().Time("expiresAt", expiresAt).Bool("screenSent", screenSent).Msg("cloud enrollment started")
+-	return m.started, nil
+ }
+ 
+ func (m *cloudEnrollmentManager) getState() CloudEnrollmentState {
+@@ -386,15 +561,24 @@ func (m *cloudEnrollmentManager) getState() CloudEnrollmentState {
+ func (m *cloudEnrollmentManager) cancel() {
+ 	m.mu.Lock()
+ 	defer m.mu.Unlock()
++	m.cancelLocked()
++}
+ 
++func (m *cloudEnrollmentManager) cancelLocked() {
+ 	if session := m.current; session != nil {
+ 		session.cancel()
+ 		m.current = nil
+ 		// Only an enrollment that has a code and has not ended is known to the cloud as pending.
+-		if m.state.Status == CloudEnrollmentPending && time.Now().Before(session.expiresAt) {
+-			m.withdraw(cloudTransport(), session, session.expiresAt)
++		if m.state.Status == CloudEnrollmentPending && !session.expired() {
++			expiresAt := session.expiresAt
++			if !session.clockTrusted() {
++				expiresAt = time.Now().Add(cloudEnrollmentWithdrawTimeout)
++			}
++			m.withdraw(cloudTransport(), session, expiresAt)
+ 		}
+ 	}
++	// The file goes whatever the cloud answers, also one that no session belongs to.
++	m.unstoreLocked()
+ 	m.setState(CloudEnrollmentState{Status: CloudEnrollmentIdle})
+ }
+ 
+@@ -407,21 +591,23 @@ func (m *cloudEnrollmentManager) withdraw(transport http.RoundTripper, session *
+ 	}()
+ }
+ 
+-// busy reports that an enrollment is waiting for approval or is being asked for.
++// busy reports that an enrollment is waiting for approval or is being asked for, or that the
++// device is being reset.
+ func (m *cloudEnrollmentManager) busy() bool {
+ 	m.mu.Lock()
+ 	defer m.mu.Unlock()
+-	return m.current != nil
++	return m.current != nil || m.resetting
+ }
+ 
+-// displayCode is the user code the built-in display has to show, or "".
+-func (m *cloudEnrollmentManager) displayCode() string {
++// displayCode is the user code of the pending enrollment for the built-in display, or "".
++// isNew says that the page with the code may take the display.
++func (m *cloudEnrollmentManager) displayCode() (code string, isNew bool) {
+ 	m.mu.Lock()
+ 	defer m.mu.Unlock()
+-	if m.state.Status != CloudEnrollmentPending || m.state.ByPairing {
+-		return ""
++	if m.current == nil || m.state.Status != CloudEnrollmentPending || m.state.ByPairing {
++		return "", false
+ 	}
+-	return m.state.UserCode
++	return m.state.UserCode, m.current.isNew()
+ }
+ 
+ // withdrawCloudEnrollment tells the cloud that the device has given up a pending enrollment, so
+@@ -467,6 +653,7 @@ func (m *cloudEnrollmentManager) finish(session *cloudEnrollmentSession, state C
+ 	}
+ 	session.cancel()
+ 	m.current = nil
++	m.unstoreLocked()
+ 	state.ScreenSent, state.ByPairing = session.screenSent, session.byPairing
+ 	m.setState(state)
+ }
+@@ -476,69 +663,129 @@ func (m *cloudEnrollmentManager) fail(session *cloudEnrollmentSession, err error
+ 	m.finish(session, CloudEnrollmentState{Status: CloudEnrollmentFailed, Error: err.Error()})
+ }
+ 
+-func (m *cloudEnrollmentManager) poll(ctx context.Context, session *cloudEnrollmentSession, interval time.Duration, expiresAt time.Time) {
+-	expiry := time.NewTimer(time.Until(expiresAt))
+-	defer expiry.Stop()
+-	tick := time.NewTimer(interval)
+-	defer tick.Stop()
+-
++// poll asks the cloud until the enrollment ends: at the interval of the cloud while the
++// enrollment is new, then more slowly, because it can wait for days.
++func (m *cloudEnrollmentManager) poll(ctx context.Context, session *cloudEnrollmentSession, interval time.Duration) {
++	delay := interval
++	if session.resumed {
++		delay = resumedPollDelay(interval)
++	} else {
++		// The page with the code leaves the display.
++		page := time.AfterFunc(cloudEnrollmentNewPeriod, func() {
++			requestDisplayUpdate(false, "cloud_enrollment")
++		})
++		defer page.Stop()
++	}
++
++	started := time.Now()
++	next := started.Add(delay)
++	// left is how long the next poll has to wait. The first one after a restart also waits as
++	// long as the cloud said before it. When that ends is only known by a clock that is set.
++	held := session.record.wait()
++	left := func() time.Duration {
++		if held == 0 {
++			return time.Until(next)
++		}
++		hold := held - time.Since(started)
++		if session.clockTrusted() {
++			hold = min(hold, time.Until(session.record.NotBefore))
++		}
++		return max(hold, time.Until(next))
++	}
++	timer := time.NewTimer(0)
++	defer timer.Stop()
+ 	for {
+ 		select {
+ 		case <-ctx.Done():
+ 			return
+-		case <-expiry.C:
++		case <-timer.C:
++		}
++
++		// The clock can be set while the enrollment waits, so the expiry is looked at again
++		// every time.
++		if session.expired() {
+ 			m.finish(session, CloudEnrollmentState{Status: CloudEnrollmentExpired})
+ 			return
+-		case <-tick.C:
+ 		}
+-
+-		if done := m.pollOnce(ctx, session, expiresAt); done {
++		if session.overlong() {
++			m.withdraw(cloudTransport(), session, time.Now().Add(cloudEnrollmentWithdrawTimeout))
++			m.fail(session, errors.New("the stored enrollment cannot be used"))
+ 			return
+ 		}
+-		tick.Reset(interval)
++		if left() <= 0 {
++			if done := m.pollOnce(ctx, session); done {
++				return
++			}
++			held = 0
++			delay = max(interval, session.hold)
++			if !session.isNew() {
++				delay = max(delay, cloudEnrollmentSlow(interval))
++			}
++			next = time.Now().Add(delay)
++		}
++		wait := left()
++		if session.clockTrusted() {
++			wait = min(wait, max(time.Until(session.expiresAt), time.Millisecond))
++		} else {
++			// The clock can be set any time.
++			wait = min(wait, cloudEnrollmentSlow(0))
++		}
++		timer.Reset(wait)
+ 	}
+ }
+ 
+ // pollOnce asks the cloud once. It returns true when the enrollment has ended.
+-func (m *cloudEnrollmentManager) pollOnce(ctx context.Context, session *cloudEnrollmentSession, expiresAt time.Time) bool {
++func (m *cloudEnrollmentManager) pollOnce(ctx context.Context, session *cloudEnrollmentSession) bool {
+ 	var answer struct {
+ 		Status         string `json:"status"`
+ 		SecretToken    string `json:"secretToken"`
+ 		GoogleIdentity string `json:"googleIdentity"`
+ 		OIDCIssuer     string `json:"oidcIssuer"`
+ 	}
+-	// A poll cannot outlive the enrollment.
+-	pollCtx, cancelPoll := context.WithDeadline(ctx, expiresAt)
+-	defer cancelPoll()
+-	status, err := cloudEnrollmentPost(pollCtx, session.cloudURL, "/devices/enrollments/poll", map[string]string{
++	pollCtx := ctx
++	if session.clockTrusted() {
++		// A poll cannot outlive the enrollment.
++		var cancelPoll context.CancelFunc
++		pollCtx, cancelPoll = context.WithDeadline(ctx, session.expiresAt)
++		defer cancelPoll()
++	}
++	status, retryAfter, err := cloudEnrollmentRequest(pollCtx, cloudTransport(), session.cloudURL, "/devices/enrollments/poll", map[string]string{
+ 		"deviceId": GetDeviceID(),
+ 		"secret":   session.secret,
+ 	}, &answer)
+ 	if ctx.Err() != nil {
+ 		return true
+ 	}
+-	if !time.Now().Before(expiresAt) {
++	if session.expired() {
+ 		m.finish(session, CloudEnrollmentState{Status: CloudEnrollmentExpired})
+ 		return true
+ 	}
++	hold := time.Duration(0)
++	if status == http.StatusTooManyRequests {
++		// Devices that were refused together do not come back together.
++		hold = max(retryAfter, cloudEnrollmentSlow(0)) + rand.N(cloudEnrollmentSlow(0))
++	}
++	m.hold(session, hold)
++	// An outage can last for hours. Only its first poll is a warning.
++	failed := cloudLogger.Warn()
++	if session.failing {
++		failed = cloudLogger.Debug()
++	}
++	session.failing = err != nil || (status != http.StatusOK && status != http.StatusNotFound)
+ 	if err != nil {
+ 		// The cloud may be unreachable for a while. Try again at the next interval.
+-		cloudLogger.Warn().Err(err).Msg("cloud enrollment poll failed")
++		failed.Err(err).Msg("cloud enrollment poll failed")
+ 		return false
+ 	}
+ 
+ 	switch {
+ 	case status == http.StatusNotFound:
+ 		// Unknown, expired and wrong secret look the same to the cloud.
+-		if !time.Now().Before(expiresAt) {
+-			m.finish(session, CloudEnrollmentState{Status: CloudEnrollmentExpired})
+-		} else {
+-			m.fail(session, errors.New("the cloud no longer knows this enrollment"))
+-		}
++		m.fail(session, errors.New("the cloud no longer knows this enrollment"))
+ 		return true
+ 	case status != http.StatusOK:
+ 		// Includes rate limits and cloud outages. Try again at the next interval.
+-		cloudLogger.Warn().Int("status", status).Msg("cloud enrollment poll refused")
++		failed.Int("status", status).Msg("cloud enrollment poll refused")
+ 		return false
+ 	}
+ 
+@@ -581,7 +828,7 @@ func (m *cloudEnrollmentManager) approve(session *cloudEnrollmentSession, secret
+ 	if m.current != session || cloudAPIURL() != session.cloudURL || config.CloudToken != "" {
+ 		return errors.New("enrollment was cancelled before the cloud approved it")
+ 	}
+-	if !time.Now().Before(session.expiresAt) {
++	if session.expired() {
+ 		return errors.New("the enrollment expired before the cloud approved it")
+ 	}
+ 
+@@ -591,6 +838,7 @@ func (m *cloudEnrollmentManager) approve(session *cloudEnrollmentSession, secret
+ 
+ 	session.cancel()
+ 	m.current = nil
++	m.unstoreLocked()
+ 	m.setState(CloudEnrollmentState{Status: CloudEnrollmentApproved, ScreenSent: session.screenSent, ByPairing: session.byPairing})
+ 	cloudLogger.Info().Msg("cloud enrollment approved")
+ 	return nil
+@@ -607,5 +855,5 @@ func rpcGetCloudEnrollmentState() CloudEnrollmentState {
+ 
+ func rpcCancelCloudEnrollment() error {
+ 	cloudEnrollment.cancel()
+-	return nil
++	return cloudEnrollment.leftoverError()
+ }
+diff --git a/cloud_enrollment_display.go b/cloud_enrollment_display.go
+index 8130d6b8..4e8e5af4 100644
+--- a/cloud_enrollment_display.go
++++ b/cloud_enrollment_display.go
+@@ -13,6 +13,7 @@ const (
+ 	cloudEnrollmentCodeLabel     = "cloud_enrollment_code"
+ 	cloudEnrollmentHostLabel     = "cloud_enrollment_host"
+ 	cloudEnrollmentHeadlineLabel = "cloud_enrollment_headline"
++	cloudEnrollmentHomeLabel     = "home_info_cloud_code"
+ 
+ 	// The line under the headline is the host of the cloud, or the address that asked
+ 	// for a pairing. The display has no cloud to name for a pairing: the configured one
+@@ -63,9 +64,11 @@ func cloudEnrollmentDisplayHost() string {
+ }
+ 
+ // cloudEnrollmentDisplayContent is what the page has to show. Without a code there is
+-// nothing to show. An enrollment and a pairing are never pending at the same time.
++// nothing to show. An enrollment can wait for days, so only a new one has the page: after
++// that its code is on the home screen alone. An enrollment and a pairing are never pending
++// at the same time.
+ func cloudEnrollmentDisplayContent() (code, headline, line string) {
+-	if code := cloudEnrollment.displayCode(); code != "" {
++	if code, isNew := cloudEnrollment.displayCode(); isNew {
+ 		return code, cloudEnrollmentHeadline, cloudEnrollmentDisplayHost()
+ 	}
+ 	if state := cloudPairing.getState(); state.Code != "" {
+@@ -74,7 +77,48 @@ func cloudEnrollmentDisplayContent() (code, headline, line string) {
+ 	return "", "", ""
+ }
+ 
+-// updateCloudEnrollmentDisplay shows the user code while an enrollment waits for approval,
++// cloudEnrollmentHomeText is what stands before the code on the home screen. A display that is
++// upright (0 and 180) has less width.
++func cloudEnrollmentHomeText(rotation uint16) string {
++	if rotation == 90 || rotation == 270 {
++		return "Cloud code: "
++	}
++	return "Code "
++}
++
++// updateCloudEnrollmentHomeLine shows the user code on the home screen for as long as the
++// enrollment is pending. The caller holds cloudEnrollmentDisplayMu.
++func updateCloudEnrollmentHomeLine() {
++	text := ""
++	if code, _ := cloudEnrollment.displayCode(); code != "" {
++		text = cloudEnrollmentHomeText(config.GetDisplayRotation()) + code
++	}
++	// Set directly, as on the page: the code must not reach a log.
++	if _, err := nativeInstance.UIObjSetLabelText(cloudEnrollmentHomeLabel, text); err != nil && text != "" {
++		displayLogger.Warn().Err(err).Msg("failed to update the cloud enrollment code of the home screen")
++	}
++	if text == "" {
++		_, _ = nativeInstance.UIObjHide(cloudEnrollmentHomeLabel)
++		_, _ = nativeInstance.UIObjShow("home_info_mac_addr")
++		return
++	}
++	// The home screen has room for three lines. With an IPv6 address the code takes the
++	// place of the MAC address.
++	if homeInfoShowsIPv6() {
++		_, _ = nativeInstance.UIObjHide("home_info_mac_addr")
++	} else {
++		_, _ = nativeInstance.UIObjShow("home_info_mac_addr")
++	}
++	_, _ = nativeInstance.UIObjShow(cloudEnrollmentHomeLabel)
++}
++
++// homeInfoShowsIPv6 reports that the home screen has a line with an IPv6 address. Tests
++// replace it.
++var homeInfoShowsIPv6 = func() bool {
++	return networkManager != nil && networkManager.IPv6String() != ""
++}
++
++// updateCloudEnrollmentDisplay shows the user code while a new enrollment waits for approval,
+ // or the code of a pending pairing,
+ // and returns to the main screen when it ends. It shows the page once for each code, so a
+ // user who leaves the page is not brought back to it.
+@@ -89,6 +133,8 @@ func updateCloudEnrollmentDisplay() {
+ 	// A touch after this point gets its own look at the page.
+ 	cloudEnrollmentTouchQueued.Store(false)
+ 
++	updateCloudEnrollmentHomeLine()
++
+ 	userCode, headline, line := cloudEnrollmentDisplayContent()
+ 	if userCode == "" {
+ 		endCloudEnrollmentDisplay()
+diff --git a/cloud_enrollment_display_test.go b/cloud_enrollment_display_test.go
+index f0e40a3e..d3e8f0a4 100644
+--- a/cloud_enrollment_display_test.go
++++ b/cloud_enrollment_display_test.go
+@@ -20,6 +20,7 @@ type enrollmentDisplayNative struct {
+ 	mu     sync.Mutex
+ 	screen string
+ 	labels map[string]string
++	hidden map[string]bool
+ 	// logged are the texts that went through a call that logs them.
+ 	logged   []string
+ 	labelErr error
+@@ -39,6 +40,24 @@ func (n *enrollmentDisplayNative) UIObjSetLabelText(objName string, text string)
+ 	return changed, nil
+ }
+ 
++func (n *enrollmentDisplayNative) UIObjHide(objName string) (bool, error) {
++	return true, n.setHidden(objName, true)
++}
++
++func (n *enrollmentDisplayNative) UIObjShow(objName string) (bool, error) {
++	return true, n.setHidden(objName, false)
++}
++
++func (n *enrollmentDisplayNative) setHidden(objName string, hidden bool) error {
++	n.set(func(n *enrollmentDisplayNative) {
++		if n.hidden == nil {
++			n.hidden = map[string]bool{}
++		}
++		n.hidden[objName] = hidden
++	})
++	return nil
++}
++
+ func (n *enrollmentDisplayNative) UpdateLabelIfChanged(objName string, newText string) {
+ 	n.mu.Lock()
+ 	n.logged = append(n.logged, newText)
+diff --git a/cloud_enrollment_store.go b/cloud_enrollment_store.go
+new file mode 100644
+index 00000000..3b898300
+--- /dev/null
++++ b/cloud_enrollment_store.go
+@@ -0,0 +1,305 @@
++package kvm
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"io"
++	"math/rand/v2"
++	"net/url"
++	"os"
++	"path/filepath"
++	"regexp"
++	"syscall"
++	"time"
++)
++
++// cloudEnrollmentPath keeps the pending enrollment, so it goes on after a restart of the app
++// or a reboot. It holds the secret of the enrollment: only the owner can read it, and it is
++// removed when the enrollment ends.
++var cloudEnrollmentPath = "/userdata/jetkvm/cloud-enrollment.json"
++
++// cloudEnrollmentClockSet reports that the clock of the device is known to be right. After a
++// reboot it is not until the first time sync. Tests replace it.
++var cloudEnrollmentClockSet = func() bool {
++	return timeSync != nil && timeSync.IsSyncSuccess()
++}
++
++// cloudEnrollmentMaxStored is far above the size of a record.
++const cloudEnrollmentMaxStored = 64 << 10
++
++// cloudEnrollmentRemovalRetry is the time between two tries to remove an enrollment that ended.
++// Tests make it shorter.
++var cloudEnrollmentRemovalRetry = time.Minute
++
++type storedCloudEnrollment struct {
++	CloudURL   string    `json:"cloud_url"`
++	Secret     string    `json:"secret"`
++	UserCode   string    `json:"user_code"`
++	ExpiresAt  time.Time `json:"expires_at"`
++	Interval   int       `json:"interval"`
++	ScreenSent bool      `json:"screen_sent"`
++	// NotBefore is when the next poll may come, after the cloud refused one as one too many.
++	// WaitMS is how long that was from then on, for a clock that is not set.
++	NotBefore time.Time `json:"not_before,omitzero"`
++	WaitMS    int64     `json:"wait_ms,omitempty"`
++	// Ended marks an enrollment that is over. Nothing goes on with it.
++	Ended bool `json:"ended,omitempty"`
++}
++
++var cloudEnrollmentSecret = regexp.MustCompile(`^[0-9a-f]{64}$`)
++
++func (s storedCloudEnrollment) usable() bool {
++	parsed, err := url.Parse(s.CloudURL)
++	return err == nil && (parsed.Scheme == "https" || parsed.Scheme == "http") && parsed.Host != "" &&
++		cloudEnrollmentSecret.MatchString(s.Secret) &&
++		cloudEnrollmentUserCode.MatchString(s.UserCode) && !s.ExpiresAt.IsZero() &&
++		s.Interval > 0 && s.Interval <= cloudEnrollmentMaxInterval &&
++		s.WaitMS >= 0 && s.WaitMS <= 2*cloudEnrollmentMaxLifetime.Milliseconds() &&
++		s.NotBefore.IsZero() == (s.WaitMS == 0)
++}
++
++func (s storedCloudEnrollment) wait() time.Duration {
++	return time.Duration(s.WaitMS) * time.Millisecond
++}
++
++func (s storedCloudEnrollment) write() error {
++	data, err := json.Marshal(s)
++	if err != nil {
++		return err
++	}
++	return writeFileAtomic(cloudEnrollmentPath, data, 0o600)
++}
++
++// storeLocked writes a new enrollment. When it fails, no record is left: the enrollment goes
++// on, and ends with the app. The caller holds mu.
++func (m *cloudEnrollmentManager) storeLocked(record storedCloudEnrollment) bool {
++	if err := record.write(); err != nil {
++		cloudLogger.Warn().Err(err).Msg("the cloud enrollment is not stored and will not outlive a restart")
++		m.unstoreLocked()
++		return false
++	}
++	// It has taken the place of whatever was left there.
++	m.leftover = false
++	return true
++}
++
++// hold sets the wait before the next poll, 0 for the usual one, and keeps it for a restart.
++func (m *cloudEnrollmentManager) hold(session *cloudEnrollmentSession, wait time.Duration) {
++	session.hold = wait
++	if wait == 0 && session.record.WaitMS == 0 {
++		return
++	}
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if m.current != session || !session.stored {
++		return
++	}
++	session.record.NotBefore, session.record.WaitMS = time.Time{}, 0
++	if wait > 0 {
++		session.record.NotBefore, session.record.WaitMS = time.Now().Add(wait), max(wait.Milliseconds(), 1)
++	}
++	if err := session.record.write(); err != nil {
++		// The enrollment is still stored, with the wait from before.
++		cloudLogger.Warn().Err(err).Msg("failed to store the wait of the cloud enrollment")
++	}
++}
++
++// unstoreLocked removes the stored enrollment. When that fails it is tried again until it
++// works. The caller holds mu.
++func (m *cloudEnrollmentManager) unstoreLocked() {
++	err := endStoredCloudEnrollment(m.leftover)
++	if m.removal != nil {
++		m.removal.Stop()
++		m.removal = nil
++	}
++	if err == nil {
++		m.leftover = false
++		return
++	}
++	if !m.leftover {
++		cloudLogger.Error().Err(err).Msg("failed to remove the stored cloud enrollment, it may return after a restart")
++	}
++	m.leftover = true
++	m.removal = time.AfterFunc(cloudEnrollmentRemovalRetry, func() {
++		m.mu.Lock()
++		defer m.mu.Unlock()
++		// The record of a new enrollment clears leftover.
++		if m.leftover {
++			m.unstoreLocked()
++		}
++	})
++}
++
++// leftoverError tells whoever ended the enrollment that storage still has it.
++func (m *cloudEnrollmentManager) leftoverError() error {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if m.leftover {
++		return errCloudEnrollmentLeftover
++	}
++	return nil
++}
++
++// endStoredCloudEnrollment sees to it that no restart goes on with the stored enrollment. The
++// record is marked as ended before it is removed, so it is enough that one of the two works.
++// again is set when an earlier try failed.
++func endStoredCloudEnrollment(again bool) error {
++	// What a write that was cut off left. Nothing reads these, but they hold the secret.
++	leftovers, _ := filepath.Glob(filepath.Join(filepath.Dir(cloudEnrollmentPath), "."+filepath.Base(cloudEnrollmentPath)+".*"))
++	for _, path := range leftovers {
++		_ = os.Remove(path)
++	}
++
++	info, err := os.Lstat(cloudEnrollmentPath)
++	if errors.Is(err, os.ErrNotExist) {
++		if again {
++			// It was removed, but storage may not have that yet.
++			return extraCASyncDir(filepath.Dir(cloudEnrollmentPath))
++		}
++		return nil
++	}
++	if err != nil {
++		return err
++	}
++	ended := info.Mode().IsRegular() && markStoredCloudEnrollmentEnded() == nil
++	if info.IsDir() {
++		err = os.RemoveAll(cloudEnrollmentPath)
++	} else {
++		// Of a link this is the link itself.
++		err = os.Remove(cloudEnrollmentPath)
++	}
++	if err == nil {
++		err = extraCASyncDir(filepath.Dir(cloudEnrollmentPath))
++	}
++	if err != nil && ended {
++		cloudLogger.Warn().Err(err).Msg("the stored cloud enrollment is marked as ended, but not removed")
++		return nil
++	}
++	return err
++}
++
++// markStoredCloudEnrollmentEnded overwrites the record where it is: that needs no new file.
++func markStoredCloudEnrollmentEnded() error {
++	file, err := os.OpenFile(cloudEnrollmentPath, os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
++	if err != nil {
++		return err
++	}
++	defer file.Close()
++	// An empty record is one that ended too, so a full disk does not matter.
++	_, _ = file.WriteString(`{"ended":true}`)
++	return file.Sync()
++}
++
++// readStoredCloudEnrollment returns the record. It follows no link and reads no more than a
++// record can have.
++func readStoredCloudEnrollment() ([]byte, error) {
++	file, err := os.OpenFile(cloudEnrollmentPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
++	if err != nil {
++		return nil, err
++	}
++	defer file.Close()
++	if info, err := file.Stat(); err != nil || !info.Mode().IsRegular() {
++		return nil, errors.New("not a regular file")
++	}
++	data, err := io.ReadAll(io.LimitReader(file, cloudEnrollmentMaxStored+1))
++	if err == nil && len(data) > cloudEnrollmentMaxStored {
++		err = errors.New("too large")
++	}
++	return data, err
++}
++
++// loadStoredCloudEnrollment returns false when there is nothing to go on with. The content of
++// the file is never logged.
++func loadStoredCloudEnrollment() (storedCloudEnrollment, bool) {
++	data, err := readStoredCloudEnrollment()
++	if errors.Is(err, os.ErrNotExist) {
++		return storedCloudEnrollment{}, false
++	}
++	if err != nil {
++		cloudLogger.Warn().Err(err).Msg("the stored cloud enrollment cannot be read, dropping it")
++		return storedCloudEnrollment{}, false
++	}
++	if len(data) == 0 {
++		return storedCloudEnrollment{}, false
++	}
++	var stored storedCloudEnrollment
++	decoder := json.NewDecoder(bytes.NewReader(data))
++	decoder.DisallowUnknownFields()
++	err = decoder.Decode(&stored)
++	if err == nil && stored.Ended {
++		return storedCloudEnrollment{}, false
++	}
++	if err != nil || !errors.Is(decoder.Decode(&struct{}{}), io.EOF) || !stored.usable() {
++		cloudLogger.Warn().Msg("the stored cloud enrollment is not usable, dropping it")
++		return storedCloudEnrollment{}, false
++	}
++	return stored, true
++}
++
++// resume goes on with the enrollment that was pending when the app stopped. It runs once, at
++// the start of the app. One that has expired is dropped by the poll, which knows about a
++// clock that is not set yet.
++func (m *cloudEnrollmentManager) resume() {
++	localAccessMu.Lock()
++	defer localAccessMu.Unlock()
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if m.current != nil {
++		return
++	}
++
++	stored, ok := loadStoredCloudEnrollment()
++	if ok && (stored.CloudURL != cloudAPIURL() || config.CloudToken != "") {
++		cloudLogger.Info().Msg("the stored cloud enrollment is not for the present cloud settings, dropping it")
++		ok = false
++	}
++	if !ok {
++		m.unstoreLocked()
++		return
++	}
++
++	m.pendLocked(&cloudEnrollmentSession{
++		cloudURL:   stored.CloudURL,
++		secret:     stored.Secret,
++		expiresAt:  stored.ExpiresAt,
++		screenSent: stored.ScreenSent,
++		resumed:    true,
++		stored:     true,
++		record:     stored,
++	}, CloudEnrollmentStart{UserCode: stored.UserCode, ExpiresAt: stored.ExpiresAt, Interval: stored.Interval})
++	cloudLogger.Info().Time("expiresAt", stored.ExpiresAt).Msg("cloud enrollment resumed")
++}
++
++// cancelBeforeReboot ends an enrollment that the device cannot go on with after a reboot, so
++// nobody approves it then. One that is stored stays.
++func (m *cloudEnrollmentManager) cancelBeforeReboot() {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if m.current != nil && !m.current.stored {
++		m.cancelLocked()
++	} else if m.leftover {
++		m.unstoreLocked()
++	}
++}
++
++// beginReset ends the enrollment and refuses new ones and pairings until the reboot.
++func (m *cloudEnrollmentManager) beginReset() {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	m.resetting = true
++	m.cancelLocked()
++}
++
++// endReset takes enrollments again, when the reset or the reboot after it failed.
++func (m *cloudEnrollmentManager) endReset() {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	m.resetting = false
++}
++
++// resumedPollDelay spreads the first polls of devices that got their power back together, over
++// at least one interval.
++func resumedPollDelay(interval time.Duration) time.Duration {
++	return interval + rand.N(cloudEnrollmentSlow(interval))
++}
+diff --git a/cloud_enrollment_store_test.go b/cloud_enrollment_store_test.go
+new file mode 100644
+index 00000000..f760d0f3
+--- /dev/null
++++ b/cloud_enrollment_store_test.go
+@@ -0,0 +1,1055 @@
++package kvm
++
++import (
++	"encoding/json"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/jetkvm/kvm/internal/native"
++	"github.com/rs/zerolog"
++)
++
++// stopEnrollmentApp ends the app as a restart does: nothing is cancelled. The next one has a
++// new manager and finds what is stored.
++func stopEnrollmentApp() {
++	cloudEnrollment.mu.Lock()
++	if cloudEnrollment.removal != nil {
++		cloudEnrollment.removal.Stop()
++	}
++	cloudEnrollment.leftover = false
++	if cloudEnrollment.current != nil {
++		cloudEnrollment.current.cancel()
++		cloudEnrollment.current = nil
++	}
++	cloudEnrollment.mu.Unlock()
++	cloudEnrollment.wg.Wait()
++	cloudEnrollment.withdrawals.Wait()
++	cloudEnrollment = cloudEnrollmentManager{}
++}
++
++func restartEnrollmentApp() {
++	stopEnrollmentApp()
++	cloudEnrollment.resume()
++}
++
++func startStoredEnrollment(t *testing.T) storedCloudEnrollment {
++	t.Helper()
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
++		t.Fatal(err)
++	}
++	stored, ok := loadStoredCloudEnrollment()
++	if !ok {
++		t.Fatal("the enrollment is not stored")
++	}
++	return stored
++}
++
++func expectNoStoredEnrollment(t *testing.T) {
++	t.Helper()
++	entries, err := os.ReadDir(filepath.Dir(cloudEnrollmentPath))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(entries) != 0 {
++		t.Fatalf("%s is left", entries[0].Name())
++	}
++}
++
++// setAnswers replaces what the cloud answers to the polls from now on.
++func (f *fakeEnrollmentCloud) setAnswers(answers []fakeEnrollmentAnswer) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	f.answers = answers
++}
++
++func rebootForTest(t *testing.T) {
++	t.Helper()
++	previousNative, previousCommand := nativeInstance, rebootCommand
++	t.Cleanup(func() { nativeInstance, rebootCommand = previousNative, previousCommand })
++	nativeInstance = &native.EmptyNativeInterface{}
++	rebootCommand = func(...string) error { return errors.New("this test does not reboot") }
++	if err := hwReboot(true, nil, 0); err == nil {
++		t.Fatal("the test rebooted the machine")
++	}
++}
++
++func TestCloudEnrollmentGoesOnAfterARestart(t *testing.T) {
++	f := setupCloudEnrollmentTest(t)
++	f.lifetime = 48 * time.Hour
++	cloudEnrollmentIntervalUnit = time.Millisecond
++	fakeEnrollmentCapture(t, enrollmentTestJPEG(t, 320, 180, false), nil)
++
++	stored := startStoredEnrollment(t)
++	before := rpcGetCloudEnrollmentState()
++	if !before.ScreenSent {
++		t.Fatal("the test sent no image")
++	}
++	info, err := os.Stat(cloudEnrollmentPath)
++	if err != nil || info.Mode().Perm() != 0o600 {
++		t.Fatalf("the file has mode %v, %v", info.Mode(), err)
++	}
++
++	restartEnrollmentApp()
++	after := rpcGetCloudEnrollmentState()
++	if after.Status != CloudEnrollmentPending || after.UserCode != before.UserCode || !after.ScreenSent ||
++		after.ExpiresAt == nil || !after.ExpiresAt.Equal(*before.ExpiresAt) {
++		t.Fatalf("the state is %+v, want %+v", after, before)
++	}
++	// Asking again gives the same code.
++	if started, err := rpcStartCloudEnrollment(nil); err != nil || started.UserCode != before.UserCode {
++		t.Fatalf("a start gave %+v, %v", started, err)
++	}
++
++	f.mu.Lock()
++	polls := len(f.polls)
++	f.mu.Unlock()
++	f.setAnswers(approvedAnswer("issued-token", "client:subject"))
++	waitForEnrollmentStatus(t, CloudEnrollmentApproved)
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	if len(f.starts) != 1 || len(f.polls) <= polls || f.polls[len(f.polls)-1]["secret"] != stored.Secret {
++		t.Fatalf("the cloud got %d starts and %d polls", len(f.starts), len(f.polls))
++	}
++	if config.CloudToken != "issued-token" {
++		t.Fatalf("token is %q", config.CloudToken)
++	}
++	expectNoStoredEnrollment(t)
++}
++
++func TestCloudEnrollmentFileGoesWithTheEnrollment(t *testing.T) {
++	answer := func(status int, body map[string]any) func(*testing.T, *fakeEnrollmentCloud) {
++		return func(t *testing.T, f *fakeEnrollmentCloud) {
++			f.setAnswers([]fakeEnrollmentAnswer{{status, body}})
++		}
++	}
++	for name, end := range map[string]struct {
++		act  func(*testing.T, *fakeEnrollmentCloud)
++		want CloudEnrollmentStatus
++	}{
++		"approved": {func(t *testing.T, f *fakeEnrollmentCloud) { f.setAnswers(approvedAnswer("token", "a:b")) }, CloudEnrollmentApproved},
++		"rejected": {answer(http.StatusOK, map[string]any{"status": "rejected"}), CloudEnrollmentRejected},
++		"unknown":  {answer(http.StatusNotFound, nil), CloudEnrollmentFailed},
++		"cancelled": {func(*testing.T, *fakeEnrollmentCloud) {
++			_ = rpcCancelCloudEnrollment()
++		}, CloudEnrollmentIdle},
++		"cancelled without the cloud": {func(t *testing.T, f *fakeEnrollmentCloud) {
++			f.server.Close()
++			_ = rpcCancelCloudEnrollment()
++		}, CloudEnrollmentIdle},
++		"cloud changed": {func(t *testing.T, f *fakeEnrollmentCloud) {
++			if err := rpcSetCloudUrl("https://other.example.test", ""); err != nil {
++				t.Fatal(err)
++			}
++		}, CloudEnrollmentIdle},
++		"adopted": {func(t *testing.T, f *fakeEnrollmentCloud) {
++			if err := adoptCloudRegistration("browser-token", "a:b", ""); err != nil {
++				t.Fatal(err)
++			}
++		}, CloudEnrollmentIdle},
++		"config reset": {func(t *testing.T, f *fakeEnrollmentCloud) {
++			if err := resetConfig(); err != nil {
++				t.Fatal(err)
++			}
++		}, CloudEnrollmentIdle},
++		"factory reset": {func(*testing.T, *fakeEnrollmentCloud) { beginConfigDiscard()() }, CloudEnrollmentIdle},
++	} {
++		t.Run(name, func(t *testing.T) {
++			f := setupCloudEnrollmentTest(t)
++			startStoredEnrollment(t)
++			end.act(t, f)
++			waitForEnrollmentStatus(t, end.want)
++			expectNoStoredEnrollment(t)
++			restartEnrollmentApp()
++			if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
++				t.Fatalf("after a restart the state is %+v", state)
++			}
++		})
++	}
++
++	t.Run("expired", func(t *testing.T) {
++		f := setupCloudEnrollmentTest(t)
++		f.lifetime = 150 * time.Millisecond
++		startStoredEnrollment(t)
++		waitForEnrollmentStatus(t, CloudEnrollmentExpired)
++		expectNoStoredEnrollment(t)
++	})
++	if !slices.Contains(factoryResetPaths, "/userdata/jetkvm/cloud-enrollment.json") {
++		t.Error("the factory reset does not remove the file")
++	}
++}
++
++func TestCloudEnrollmentDropsAStoredOneItCannotUse(t *testing.T) {
++	change := func(change func(*storedCloudEnrollment)) func(*testing.T) {
++		return func(t *testing.T) {
++			stored, _ := loadStoredCloudEnrollment()
++			change(&stored)
++			if err := stored.write(); err != nil {
++				t.Fatal(err)
++			}
++		}
++	}
++	edit := func(edit func(record string) string) func(*testing.T) {
++		return func(t *testing.T) {
++			data, err := os.ReadFile(cloudEnrollmentPath)
++			if err == nil {
++				err = os.WriteFile(cloudEnrollmentPath, []byte(edit(string(data))), 0o600)
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++		}
++	}
++	replaceWith := func(replace func(target string) error) func(*testing.T) {
++		return func(t *testing.T) {
++			target := filepath.Join(t.TempDir(), "target")
++			err := os.Rename(cloudEnrollmentPath, target)
++			if err == nil {
++				err = replace(target)
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++		}
++	}
++	for name, prepare := range map[string]func(*testing.T){
++		"another cloud": func(*testing.T) { config.CloudURL = "https://other.example.test" },
++		"adopted":       func(*testing.T) { config.CloudToken = "token" },
++		"junk": func(t *testing.T) {
++			if err := os.WriteFile(cloudEnrollmentPath, []byte(`{"secret":"leak-marker`), 0o600); err != nil {
++				t.Fatal(err)
++			}
++		},
++		"bad secret":          change(func(s *storedCloudEnrollment) { s.Secret = "leak-marker" }),
++		"bad code":            change(func(s *storedCloudEnrollment) { s.UserCode = "leak-marker" }),
++		"no expiry":           change(func(s *storedCloudEnrollment) { s.ExpiresAt = time.Time{} }),
++		"another scheme":      change(func(s *storedCloudEnrollment) { s.CloudURL = "file:///leak-marker" }),
++		"wait without an end": change(func(s *storedCloudEnrollment) { s.WaitMS = 5 }),
++		"ended":               change(func(s *storedCloudEnrollment) { s.Ended = true }),
++		"empty":               edit(func(string) string { return "" }),
++		"unknown field":       edit(func(record string) string { return strings.Replace(record, "{", `{"leak-marker":1,`, 1) }),
++		"more after it":       edit(func(record string) string { return record + "{}" }),
++		"too large":           edit(func(record string) string { return record + strings.Repeat(" ", 64<<10) }),
++		"link":                replaceWith(func(target string) error { return os.Symlink(target, cloudEnrollmentPath) }),
++		"broken link":         replaceWith(func(target string) error { return os.Symlink(target+"-gone", cloudEnrollmentPath) }),
++		"directory":           replaceWith(func(string) error { return os.Mkdir(cloudEnrollmentPath, 0o700) }),
++		"pipe":                replaceWith(func(string) error { return syscall.Mkfifo(cloudEnrollmentPath, 0o600) }),
++		"bad interval":        change(func(s *storedCloudEnrollment) { s.Interval = -1 }),
++	} {
++		t.Run(name, func(t *testing.T) {
++			var logged lockedBuffer
++			previousLogger := cloudLogger
++			logger := zerolog.New(&logged).Level(zerolog.TraceLevel)
++			cloudLogger = &logger
++			t.Cleanup(func() { cloudLogger = previousLogger })
++			f := setupCloudEnrollmentTest(t)
++			startStoredEnrollment(t)
++			stopEnrollmentApp()
++			// What a write leaves that the power cut off.
++			if err := os.WriteFile(filepath.Join(filepath.Dir(cloudEnrollmentPath), ".cloud-enrollment.json.123"), nil, 0o600); err != nil {
++				t.Fatal(err)
++			}
++			prepare(t)
++			before := f.pollCount()
++			cloudEnrollment.resume()
++			if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
++				t.Fatalf("the state is %+v", state)
++			}
++			expectNoStoredEnrollment(t)
++			cloudEnrollment.wg.Wait()
++			if f.pollCount() != before {
++				t.Fatal("the cloud was asked")
++			}
++			if strings.Contains(logged.String(), "leak-marker") {
++				t.Fatalf("the log has the content of the file: %s", logged.String())
++			}
++		})
++	}
++}
++
++// storeEnrollmentThatExpired leaves an enrollment in storage that is over by the clock.
++func storeEnrollmentThatExpired(t *testing.T) {
++	t.Helper()
++	stored := startStoredEnrollment(t)
++	stopEnrollmentApp()
++	stored.ExpiresAt = time.Now().Add(-time.Hour)
++	if err := stored.write(); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestCloudEnrollmentStoredOneThatExpiredIsDropped(t *testing.T) {
++	f := setupCloudEnrollmentTest(t)
++	storeEnrollmentThatExpired(t)
++	before := f.pollCount()
++	cloudEnrollment.resume()
++	waitForEnrollmentStatus(t, CloudEnrollmentExpired)
++	expectPollEnded(t)
++	expectNoStoredEnrollment(t)
++	if f.pollCount() != before {
++		t.Fatal("the cloud was asked for an enrollment that is over")
++	}
++}
++
++func TestCloudEnrollmentWaitsForTheClock(t *testing.T) {
++	setup := func(t *testing.T) (*fakeEnrollmentCloud, chan struct{}) {
++		f := setupCloudEnrollmentTest(t)
++		cloudEnrollmentIntervalUnit = time.Millisecond
++		clockSet := make(chan struct{})
++		cloudEnrollmentClockSet = func() bool {
++			select {
++			case <-clockSet:
++				return true
++			default:
++				return false
++			}
++		}
++		storeEnrollmentThatExpired(t)
++		before := f.pollCount()
++		cloudEnrollment.resume()
++		deadline := time.Now().Add(5 * time.Second)
++		for f.pollCount() < before+2 && time.Now().Before(deadline) {
++			time.Sleep(time.Millisecond)
++		}
++		if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentPending || f.pollCount() < before+2 {
++			t.Fatalf("the state is %+v after %d polls", state, f.pollCount()-before)
++		}
++		return f, clockSet
++	}
++	t.Run("then it expires", func(t *testing.T) {
++		_, clockSet := setup(t)
++		close(clockSet)
++		waitForEnrollmentStatus(t, CloudEnrollmentExpired)
++		expectNoStoredEnrollment(t)
++	})
++	t.Run("the cloud decides", func(t *testing.T) {
++		f, _ := setup(t)
++		f.setAnswers(approvedAnswer("issued-token", "client:subject"))
++		waitForEnrollmentStatus(t, CloudEnrollmentApproved)
++	})
++	t.Run("the cloud has dropped it", func(t *testing.T) {
++		f, _ := setup(t)
++		f.setAnswers([]fakeEnrollmentAnswer{{http.StatusNotFound, nil}})
++		waitForEnrollmentStatus(t, CloudEnrollmentFailed)
++		expectNoStoredEnrollment(t)
++	})
++	t.Run("a cancel is sent", func(t *testing.T) {
++		f, _ := setup(t)
++		cloudEnrollment.cancel()
++		waitForWithdrawal(t, f)
++	})
++}
++
++func TestCloudEnrollmentReboot(t *testing.T) {
++	t.Run("a stored one goes on", func(t *testing.T) {
++		f := setupCloudEnrollmentTest(t)
++		startStoredEnrollment(t)
++		rebootForTest(t)
++		expectNoWithdrawal(t, f)
++		restartEnrollmentApp()
++		waitForEnrollmentStatus(t, CloudEnrollmentPending)
++	})
++	t.Run("before the app has read the file", func(t *testing.T) {
++		setupCloudEnrollmentTest(t)
++		startStoredEnrollment(t)
++		stopEnrollmentApp()
++		rebootForTest(t)
++		cloudEnrollment.resume()
++		waitForEnrollmentStatus(t, CloudEnrollmentPending)
++	})
++	t.Run("one that storage did not take is withdrawn", func(t *testing.T) {
++		f := setupCloudEnrollmentTest(t)
++		// The directory cannot be made, because a file has its name.
++		blocked := filepath.Join(t.TempDir(), "file")
++		if err := os.WriteFile(blocked, nil, 0o600); err != nil {
++			t.Fatal(err)
++		}
++		cloudEnrollmentPath = filepath.Join(blocked, "cloud-enrollment.json")
++		if _, err := rpcStartCloudEnrollment(nil); err != nil {
++			t.Fatalf("a full disk stops the enrollment: %v", err)
++		}
++		waitForEnrollmentStatus(t, CloudEnrollmentPending)
++		rebootForTest(t)
++		expectOneWithdrawal(t, f)
++	})
++	t.Run("one of a pairing is withdrawn", func(t *testing.T) {
++		h := setupPairingTest(t, "noPassword")
++		h.expectPaired(h.complete(h.startProof()))
++		rebootForTest(t)
++		waitForWithdrawal(t, h.cloud)
++	})
++}
++
++func TestCloudEnrollmentOfAPairingIsNotStored(t *testing.T) {
++	h := setupPairingTest(t, "noPassword")
++	h.expectPaired(h.complete(h.startProof()))
++	expectNoStoredEnrollment(t)
++	if code, isNew := cloudEnrollment.displayCode(); code != "" || isNew {
++		t.Fatal("the display gets the code of a pairing")
++	}
++	restartEnrollmentApp()
++	if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
++		t.Fatalf("after a restart the state is %+v", state)
++	}
++}
++
++func TestCloudEnrollmentOfAPairingStaysShort(t *testing.T) {
++	h := setupPairingTest(t, "noPassword")
++	h.cloud.lifetime = 48 * time.Hour
++	if rec := h.complete(h.startProof()); rec.Code != http.StatusBadGateway {
++		t.Fatalf("a pairing for two days answered %d", rec.Code)
++	}
++}
++
++func TestCloudEnrollmentSecretStaysInItsFile(t *testing.T) {
++	var logged lockedBuffer
++	previousLogger := cloudLogger
++	logger := zerolog.New(&logged).Level(zerolog.TraceLevel)
++	cloudLogger = &logger
++	t.Cleanup(func() { cloudLogger = previousLogger })
++
++	setupCloudEnrollmentTest(t)
++	started, err := rpcStartCloudEnrollment(nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	stored, _ := loadStoredCloudEnrollment()
++	restartEnrollmentApp()
++	if err := SaveConfig(); err != nil {
++		t.Fatal(err)
++	}
++	saved, err := os.ReadFile(configPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	answers, _ := json.Marshal([]any{started, rpcGetCloudEnrollmentState()})
++	cloudEnrollment.cancel()
++	cloudEnrollment.withdrawals.Wait()
++	for where, text := range map[string]string{"the config": string(saved), "an RPC answer": string(answers), "the log": logged.String()} {
++		if text == "" || strings.Contains(text, stored.Secret) {
++			t.Errorf("%s has the secret, or nothing", where)
++		}
++	}
++}
++
++func TestCloudEnrollmentPollsSlowerWhenItIsNotNew(t *testing.T) {
++	gaps := func(f *fakeEnrollmentCloud, from int) time.Duration {
++		deadline := time.Now().Add(5 * time.Second)
++		for f.pollCount() < from+2 && time.Now().Before(deadline) {
++			time.Sleep(time.Millisecond)
++		}
++		f.mu.Lock()
++		defer f.mu.Unlock()
++		if len(f.pollTimes) < from+2 {
++			t.Fatal("the polls stopped")
++		}
++		return f.pollTimes[from+1].Sub(f.pollTimes[from])
++	}
++	// The slow interval is 60 units.
++	const unit = 5 * time.Millisecond
++	setup := func(t *testing.T) *fakeEnrollmentCloud {
++		f := setupCloudEnrollmentTest(t)
++		cloudEnrollmentIntervalUnit = unit
++		return f
++	}
++	t.Run("old", func(t *testing.T) {
++		f := setup(t)
++		cloudEnrollmentNewPeriod = 0
++		startStoredEnrollment(t)
++		if gap := gaps(f, 0); gap < 60*unit-unit {
++			t.Fatalf("the polls are %s apart", gap)
++		}
++	})
++	t.Run("resumed", func(t *testing.T) {
++		f := setup(t)
++		startStoredEnrollment(t)
++		stopEnrollmentApp()
++		before := f.pollCount()
++		cloudEnrollment.resume()
++		if gap := gaps(f, before); gap < 60*unit-unit {
++			t.Fatalf("the polls are %s apart", gap)
++		}
++	})
++	t.Run("refused as too many", func(t *testing.T) {
++		f := setup(t)
++		f.answers = []fakeEnrollmentAnswer{{http.StatusTooManyRequests, nil}, {http.StatusOK, map[string]any{"status": "pending"}}}
++		startStoredEnrollment(t)
++		if gap := gaps(f, 0); gap < 60*unit-unit {
++			t.Fatalf("the poll after the refusal came %s later", gap)
++		}
++	})
++	t.Run("told how long to wait", func(t *testing.T) {
++		f := setup(t)
++		f.retryAfter = "120"
++		f.answers = []fakeEnrollmentAnswer{{http.StatusTooManyRequests, nil}, {http.StatusOK, map[string]any{"status": "pending"}}}
++		startStoredEnrollment(t)
++		if gap := gaps(f, 0); gap < 120*unit-unit {
++			t.Fatalf("the poll after the refusal came %s later", gap)
++		}
++	})
++	t.Run("the cloud asked for a longer interval", func(t *testing.T) {
++		if got := cloudEnrollmentSlow(300 * cloudEnrollmentIntervalUnit); got != 300*cloudEnrollmentIntervalUnit {
++			t.Fatalf("the interval is %s", got)
++		}
++	})
++}
++
++func TestCloudEnrollmentOutageIsOneWarning(t *testing.T) {
++	var logged lockedBuffer
++	previousLogger := cloudLogger
++	logger := zerolog.New(&logged).Level(zerolog.WarnLevel)
++	cloudLogger = &logger
++	t.Cleanup(func() { cloudLogger = previousLogger })
++	f := setupCloudEnrollmentTest(t)
++	f.answers = []fakeEnrollmentAnswer{{http.StatusBadGateway, nil}}
++	startStoredEnrollment(t)
++	for f.pollCount() < 5 {
++		time.Sleep(time.Millisecond)
++	}
++	if got := strings.Count(logged.String(), "poll refused"); got != 1 {
++		t.Fatalf("%d warnings for one outage", got)
++	}
++}
++
++func TestCloudEnrollmentHomeLine(t *testing.T) {
++	const home = "Cloud code: BCDF-GHJK"
++	previousIPv6 := homeInfoShowsIPv6
++	t.Cleanup(func() { homeInfoShowsIPv6 = previousIPv6 })
++	homeInfoShowsIPv6 = func() bool { return false }
++
++	expect := func(t *testing.T, display *enrollmentDisplayNative, text string, macShown bool) {
++		t.Helper()
++		if got := display.label(cloudEnrollmentHomeLabel); got != text {
++			t.Fatalf("the home screen has %q, want %q", got, text)
++		}
++		display.mu.Lock()
++		defer display.mu.Unlock()
++		if hidden := display.hidden[cloudEnrollmentHomeLabel]; hidden != (text == "") {
++			t.Fatalf("the line is hidden: %v", hidden)
++		}
++		if hidden := display.hidden["home_info_mac_addr"]; hidden == macShown {
++			t.Fatalf("the MAC address is hidden: %v", hidden)
++		}
++		if slices.ContainsFunc(display.logged, func(s string) bool { return strings.Contains(s, "BCDF") }) {
++			t.Fatal("the code went through a call that logs its text")
++		}
++	}
++
++	t.Run("while it is pending", func(t *testing.T) {
++		_, display := setupCloudEnrollmentDisplayTest(t)
++		updateCloudEnrollmentDisplay()
++		expect(t, display, "", true)
++		startEnrollmentOnDisplay(t)
++		display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
++		expect(t, display, home, true)
++		display.setScreen("home_screen")
++		updateCloudEnrollmentDisplay()
++		display.expect(t, "home_screen", "BCDF-GHJK")
++		expect(t, display, home, true)
++		homeInfoShowsIPv6 = func() bool { return true }
++		updateCloudEnrollmentDisplay()
++		expect(t, display, home, false)
++		cloudEnrollment.cancel()
++		updateCloudEnrollmentDisplay()
++		expect(t, display, "", true)
++	})
++	t.Run("the page does not stay", func(t *testing.T) {
++		_, display := setupLiveCloudEnrollmentDisplayTest(t)
++		homeInfoShowsIPv6 = func() bool { return false }
++		cloudEnrollmentNewPeriod = time.Second
++		if _, err := rpcStartCloudEnrollment(nil); err != nil {
++			t.Fatal(err)
++		}
++		display.expectSoon(t, cloudEnrollmentPage, "BCDF-GHJK")
++		display.expectSoon(t, "no_network_screen", "")
++		expect(t, display, home, true)
++		if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentPending {
++			t.Fatalf("the state is %+v", state)
++		}
++	})
++	t.Run("after a restart", func(t *testing.T) {
++		_, display := setupCloudEnrollmentDisplayTest(t)
++		startStoredEnrollment(t)
++		restartEnrollmentApp()
++		updateCloudEnrollmentDisplay()
++		display.expect(t, "no_network_screen", "")
++		expect(t, display, home, true)
++	})
++	t.Run("not for a pairing", func(t *testing.T) {
++		h, display := setupPairingDisplayTest(t, "noPassword")
++		h.expectPaired(h.complete(h.startProof()))
++		updateCloudEnrollmentDisplay()
++		expect(t, display, "", true)
++	})
++}
++
++// A cloud that is not there does not hold a cancel after a restart.
++func TestCloudEnrollmentCancelAfterARestart(t *testing.T) {
++	f := setupCloudEnrollmentTest(t)
++	startStoredEnrollment(t)
++	restartEnrollmentApp()
++	other := httptest.NewServer(http.NotFoundHandler())
++	t.Cleanup(other.Close)
++	if err := rpcSetCloudUrl(other.URL, ""); err != nil {
++		t.Fatal(err)
++	}
++	expectNoStoredEnrollment(t)
++	expectOneWithdrawal(t, f)
++}
++
++func TestCloudEnrollmentStartWaitsAsLongAsTheCloudSays(t *testing.T) {
++	f := setupCloudEnrollmentTest(t)
++	cloudEnrollmentIntervalUnit = time.Millisecond
++	f.startStatus, f.retryAfter = http.StatusTooManyRequests, "500"
++	starts := func() int {
++		f.mu.Lock()
++		defer f.mu.Unlock()
++		return len(f.starts)
++	}
++	for range 3 {
++		if _, err := rpcStartCloudEnrollment(nil); err == nil || !strings.Contains(err.Error(), "status 429, try again in 1 min") {
++			t.Fatalf("the refused start gave %v", err)
++		}
++	}
++	if got := starts(); got != 1 {
++		t.Fatalf("the cloud was asked %d times", got)
++	}
++
++	f.mu.Lock()
++	f.startStatus = http.StatusCreated
++	f.mu.Unlock()
++	// Another cloud has not refused anything.
++	config.CloudURL = f.server.URL + "/."
++	if _, err := rpcStartCloudEnrollment(nil); err == nil || strings.Contains(err.Error(), "429") {
++		t.Fatalf("another cloud gave %v", err)
++	}
++	config.CloudURL = f.server.URL
++	time.Sleep(550 * time.Millisecond)
++	if _, err := rpcStartCloudEnrollment(nil); err != nil {
++		t.Fatalf("the start after the wait gave %v", err)
++	}
++}
++
++func TestCloudEnrollmentRetryAfter(t *testing.T) {
++	for header, want := range map[string]int64{
++		"": 0, "junk": 0, "-5": 0, "0": 0, "90": 90, "7200": 7200, "604800": 604800, "99999999999999999999": 0,
++		"9999999999": cloudEnrollmentMaxRetryAfter, "Fri, 02 Jan 2026 05:04:05 GMT": 7200, "Fri, 02 Jan 2026 01:04:05 GMT": 0,
++	} {
++		resp := &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{
++			// The clock of the cloud, not the one of the device.
++			"Retry-After": {header}, "Date": {"Fri, 02 Jan 2026 03:04:05 GMT"},
++		}}
++		if got := cloudEnrollmentRetryAfter(resp); got != time.Duration(want)*cloudEnrollmentIntervalUnit {
++			t.Errorf("%q is %s", header, got)
++		}
++		resp.StatusCode = http.StatusOK
++		if got := cloudEnrollmentRetryAfter(resp); got != 0 {
++			t.Errorf("%q without a refusal is %s", header, got)
++		}
++	}
++}
++
++// blockRemoval makes storage refuse to unlink the record and, unless it can be overwritten, to
++// change it. It returns what undoes that.
++func blockRemoval(t *testing.T, overwritable bool) func() {
++	t.Helper()
++	if os.Geteuid() == 0 {
++		t.Skip("root is not refused anything")
++	}
++	dir := filepath.Dir(cloudEnrollmentPath)
++	chmod := func(path string, mode os.FileMode) {
++		if err := os.Chmod(path, mode); err != nil && !errors.Is(err, os.ErrNotExist) {
++			t.Error(err)
++		}
++	}
++	if !overwritable {
++		chmod(cloudEnrollmentPath, 0o400)
++	}
++	chmod(dir, 0o500)
++	undo := func() {
++		chmod(dir, 0o700)
++		chmod(cloudEnrollmentPath, 0o600)
++	}
++	t.Cleanup(undo)
++	return undo
++}
++
++func TestCloudEnrollmentThatEndedDoesNotComeBack(t *testing.T) {
++	ends := map[string]func(t *testing.T, f *fakeEnrollmentCloud) error{
++		"cancel": func(*testing.T, *fakeEnrollmentCloud) error { return rpcCancelCloudEnrollment() },
++		"cloud URL change": func(*testing.T, *fakeEnrollmentCloud) error {
++			return rpcSetCloudUrl("https://other.example.test", "")
++		},
++		"rejected": func(t *testing.T, f *fakeEnrollmentCloud) error {
++			f.setAnswers([]fakeEnrollmentAnswer{{http.StatusOK, map[string]any{"status": "rejected"}}})
++			waitForEnrollmentStatus(t, CloudEnrollmentRejected)
++			return cloudEnrollment.leftoverError()
++		},
++		"approved": func(t *testing.T, f *fakeEnrollmentCloud) error {
++			f.setAnswers(approvedAnswer("token", "a:b"))
++			waitForEnrollmentStatus(t, CloudEnrollmentApproved)
++			return cloudEnrollment.leftoverError()
++		},
++		"gone at the cloud": func(t *testing.T, f *fakeEnrollmentCloud) error {
++			f.setAnswers([]fakeEnrollmentAnswer{{http.StatusNotFound, nil}})
++			waitForEnrollmentStatus(t, CloudEnrollmentFailed)
++			return cloudEnrollment.leftoverError()
++		},
++		"expired": func(t *testing.T, f *fakeEnrollmentCloud) error {
++			waitForEnrollmentStatus(t, CloudEnrollmentExpired)
++			return cloudEnrollment.leftoverError()
++		},
++		"reset": func(t *testing.T, f *fakeEnrollmentCloud) error {
++			if err := resetConfig(); err != nil {
++				t.Error(err)
++			}
++			return cloudEnrollment.leftoverError()
++		},
++	}
++	// The settings of the first enrollment, so that nothing but the record keeps it away.
++	restart := func(cloud string) {
++		stopEnrollmentApp()
++		config = &Config{CloudURL: cloud}
++		cloudEnrollment.resume()
++	}
++	start := func(t *testing.T, name string) *fakeEnrollmentCloud {
++		f := setupCloudEnrollmentTest(t)
++		f.dropCancels = true
++		if name == "expired" {
++			f.lifetime = 300 * time.Millisecond
++		}
++		startStoredEnrollment(t)
++		return f
++	}
++	for name, end := range ends {
++		t.Run(name+", overwritten", func(t *testing.T) {
++			f := start(t, name)
++			undo := blockRemoval(t, true)
++			if err := end(t, f); err != nil {
++				t.Fatalf("the record was overwritten, but the end gave %v", err)
++			}
++			data, err := os.ReadFile(cloudEnrollmentPath)
++			if err != nil || string(data) != `{"ended":true}` {
++				t.Fatalf("the record is %q, %v", data, err)
++			}
++			undo()
++			restart(f.server.URL)
++			if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
++				t.Fatalf("after a restart the state is %+v", state)
++			}
++			expectNoStoredEnrollment(t)
++		})
++		t.Run(name+", tried again", func(t *testing.T) {
++			f := start(t, name)
++			cloudEnrollmentRemovalRetry = 20 * time.Millisecond
++			undo := blockRemoval(t, false)
++			if err := end(t, f); !errors.Is(err, errCloudEnrollmentLeftover) {
++				t.Fatalf("the end gave %v", err)
++			}
++			time.Sleep(50 * time.Millisecond)
++			undo()
++			deadline := time.Now().Add(5 * time.Second)
++			for cloudEnrollment.leftoverError() != nil && time.Now().Before(deadline) {
++				time.Sleep(time.Millisecond)
++			}
++			expectNoStoredEnrollment(t)
++			restart(f.server.URL)
++			if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
++				t.Fatalf("after a restart the state is %+v", state)
++			}
++		})
++	}
++	t.Run("a new enrollment is not removed", func(t *testing.T) {
++		start(t, "")
++		cloudEnrollmentRemovalRetry = 50 * time.Millisecond
++		undo := blockRemoval(t, false)
++		if err := rpcCancelCloudEnrollment(); !errors.Is(err, errCloudEnrollmentLeftover) {
++			t.Fatalf("the cancel gave %v", err)
++		}
++		undo()
++		stored := startStoredEnrollment(t)
++		time.Sleep(100 * time.Millisecond)
++		if now, ok := loadStoredCloudEnrollment(); !ok || now.Secret != stored.Secret {
++			t.Fatal("the retry removed the new enrollment")
++		}
++	})
++	t.Run("a removal that is not flushed", func(t *testing.T) {
++		start(t, "")
++		dir := filepath.Dir(cloudEnrollmentPath)
++		failFlushes(t, func(flushed string) bool { return flushed == dir })
++		// The mark is in the file, whether or not its name goes.
++		if err := rpcCancelCloudEnrollment(); err != nil {
++			t.Fatal(err)
++		}
++	})
++}
++
++func TestCloudEnrollmentThatTheDeviceRefusesIsWithdrawn(t *testing.T) {
++	t.Run("too long", func(t *testing.T) {
++		f := setupCloudEnrollmentTest(t)
++		f.lifetime = 8 * 24 * time.Hour
++		if _, err := rpcStartCloudEnrollment(nil); err == nil {
++			t.Fatal("the device took it")
++		}
++		waitForWithdrawal(t, f)
++	})
++	t.Run("not readable", func(t *testing.T) {
++		f := setupCloudEnrollmentTest(t)
++		f.startRaw = "{"
++		if _, err := rpcStartCloudEnrollment(nil); err == nil {
++			t.Fatal("the device took it")
++		}
++		waitForWithdrawal(t, f)
++	})
++	t.Run("too long for a pairing", func(t *testing.T) {
++		h := setupPairingTest(t, "noPassword")
++		h.cloud.lifetime = 48 * time.Hour
++		if rec := h.complete(h.startProof()); rec.Code != http.StatusBadGateway {
++			t.Fatalf("the pairing answered %d", rec.Code)
++		}
++		waitForWithdrawal(t, h.cloud)
++	})
++	t.Run("15 minutes for a pairing", func(t *testing.T) {
++		h := setupPairingTest(t, "noPassword")
++		h.cloud.lifetime = 15 * time.Minute
++		h.expectPaired(h.complete(h.startProof()))
++		expectNoWithdrawal(t, h.cloud)
++	})
++}
++
++func TestCloudEnrollmentLifetimeBoundary(t *testing.T) {
++	const limit = 7*24*time.Hour + time.Hour
++	for name, over := range map[string]time.Duration{"below": -time.Minute, "above": time.Minute} {
++		t.Run(name, func(t *testing.T) {
++			f := setupCloudEnrollmentTest(t)
++			f.expiresAt = time.Now().Add(limit + over)
++			if _, err := rpcStartCloudEnrollment(nil); (err != nil) != (over > 0) {
++				t.Fatalf("the start gave %v", err)
++			}
++		})
++		t.Run(name+", from storage", func(t *testing.T) {
++			f := setupCloudEnrollmentTest(t)
++			stored := startStoredEnrollment(t)
++			stopEnrollmentApp()
++			stored.ExpiresAt = time.Now().Add(limit + over)
++			if err := stored.write(); err != nil {
++				t.Fatal(err)
++			}
++			// A clock that is not set cannot tell.
++			clockSet := make(chan struct{})
++			cloudEnrollmentClockSet = func() bool {
++				select {
++				case <-clockSet:
++					return true
++				default:
++					return false
++				}
++			}
++			cloudEnrollmentIntervalUnit = time.Millisecond
++			cloudEnrollment.resume()
++			time.Sleep(50 * time.Millisecond)
++			if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentPending {
++				t.Fatalf("without a clock the state is %+v", state)
++			}
++			close(clockSet)
++			if over < 0 {
++				time.Sleep(150 * time.Millisecond)
++				waitForEnrollmentStatus(t, CloudEnrollmentPending)
++				return
++			}
++			waitForEnrollmentStatus(t, CloudEnrollmentFailed)
++			expectNoStoredEnrollment(t)
++			waitForWithdrawal(t, f)
++		})
++	}
++}
++
++func TestCloudEnrollmentRefusedDuringAReset(t *testing.T) {
++	reboot := func(t *testing.T, during func()) {
++		previousNative, previousCommand := nativeInstance, rebootCommand
++		t.Cleanup(func() { nativeInstance, rebootCommand = previousNative, previousCommand })
++		nativeInstance = &native.EmptyNativeInterface{}
++		rebootCommand = func(...string) error { during(); return errors.New("this test does not reboot") }
++		if err := hwReboot(true, nil, 0); err == nil {
++			t.Fatal("the test rebooted the machine")
++		}
++	}
++	h := setupPairingTest(t, "noPassword")
++	proof := h.startProof()
++	if err := resetConfig(); err != nil {
++		t.Fatal(err)
++	}
++	h.config("noPassword")
++	refused := func() {
++		if _, err := rpcStartCloudEnrollment(nil); !errors.Is(err, errCloudEnrollmentResetting) {
++			t.Errorf("a start during the reset gave %v", err)
++		}
++		expectRefusal(t, h.send(http.MethodPost, "/cloud/pairing/start", "{}"), http.StatusConflict, "pending")
++		expectRefusal(t, h.complete(proof), http.StatusConflict, "pending")
++		if _, err := os.Stat(cloudEnrollmentPath); !errors.Is(err, os.ErrNotExist) {
++			t.Error("an enrollment is stored")
++		}
++	}
++	refused()
++	reboot(t, refused)
++
++	// The reboot failed: the device goes on.
++	config.CloudURL = h.cloud.server.URL
++	startStoredEnrollment(t)
++}
++
++func TestCloudEnrollmentTakesNewOnesAfterAFailedReset(t *testing.T) {
++	setupCloudEnrollmentTest(t)
++	working := configPath
++	configPath = filepath.Join(t.TempDir(), "gone", "kvm_config.json")
++	before := config
++	if err := resetConfig(); err == nil {
++		t.Fatal("the reset worked")
++	}
++	config, configPath = before, working
++	startStoredEnrollment(t)
++}
++
++func TestCloudEnrollmentWaitOutlivesARestart(t *testing.T) {
++	// The wait is 400 units, the usual one after a restart at most 65.
++	setup := func(t *testing.T) (*fakeEnrollmentCloud, time.Time) {
++		f := setupCloudEnrollmentTest(t)
++		cloudEnrollmentIntervalUnit = 2 * time.Millisecond
++		f.retryAfter = "400"
++		f.answers = []fakeEnrollmentAnswer{{http.StatusTooManyRequests, nil}, {http.StatusOK, map[string]any{"status": "pending"}}}
++		startStoredEnrollment(t)
++		deadline := time.Now().Add(5 * time.Second)
++		for time.Now().Before(deadline) {
++			if stored, _ := loadStoredCloudEnrollment(); stored.WaitMS > 0 {
++				f.mu.Lock()
++				defer f.mu.Unlock()
++				return f, f.pollTimes[0]
++			}
++			time.Sleep(time.Millisecond)
++		}
++		t.Fatal("the wait is not stored")
++		return nil, time.Time{}
++	}
++	expectWait := func(t *testing.T, f *fakeEnrollmentCloud, from time.Time) {
++		t.Helper()
++		deadline := time.Now().Add(5 * time.Second)
++		for f.pollCount() < 2 && time.Now().Before(deadline) {
++			time.Sleep(time.Millisecond)
++		}
++		f.mu.Lock()
++		defer f.mu.Unlock()
++		if len(f.pollTimes) < 2 {
++			t.Fatal("the device does not poll any more")
++		}
++		if gap := f.pollTimes[1].Sub(from); gap < 795*time.Millisecond {
++			t.Fatalf("the next poll came after %s", gap)
++		}
++	}
++	t.Run("by the clock", func(t *testing.T) {
++		f, refusedAt := setup(t)
++		restartEnrollmentApp()
++		expectWait(t, f, refusedAt)
++		// It is over, so the next restart does not wait again.
++		deadline := time.Now().Add(5 * time.Second)
++		for time.Now().Before(deadline) {
++			if stored, _ := loadStoredCloudEnrollment(); stored.WaitMS == 0 {
++				return
++			}
++			time.Sleep(time.Millisecond)
++		}
++		t.Fatal("the wait stays in storage")
++	})
++	t.Run("without a clock", func(t *testing.T) {
++		f, _ := setup(t)
++		cloudEnrollmentClockSet = func() bool { return false }
++		restarted := time.Now()
++		restartEnrollmentApp()
++		expectWait(t, f, restarted)
++	})
++}
++
++func TestCloudEnrollmentErrorsHaveNoTextOfTheRedirect(t *testing.T) {
++	var logged lockedBuffer
++	previousLogger := cloudLogger
++	logger := zerolog.New(&logged).Level(zerolog.TraceLevel)
++	cloudLogger = &logger
++	t.Cleanup(func() { cloudLogger = previousLogger })
++
++	f := setupCloudEnrollmentTest(t)
++	redirect := func(to string) {
++		f.mu.Lock()
++		defer f.mu.Unlock()
++		f.redirectTo = to
++	}
++	redirect("https://leak-marker.example.test/leak-marker?leak-marker")
++	_, err := rpcStartCloudEnrollment(nil)
++	if err == nil || strings.Contains(err.Error(), "leak-marker") || !strings.HasPrefix(err.Error(), "failed to reach the cloud") {
++		t.Fatalf("the start gave %v", err)
++	}
++	redirect("")
++	startStoredEnrollment(t)
++	redirect("https://leak-marker.example.test/")
++	deadline := time.Now().Add(5 * time.Second)
++	for !strings.Contains(logged.String(), "poll failed") && time.Now().Before(deadline) {
++		time.Sleep(time.Millisecond)
++	}
++	cloudEnrollment.cancel()
++	cloudEnrollment.withdrawals.Wait()
++	cloudEnrollment.wg.Wait()
++	if text := logged.String(); !strings.Contains(text, "poll failed") || strings.Contains(text, "leak-marker") {
++		t.Fatalf("the log is %s", text)
++	}
++}
++
++func TestCloudEnrollmentResumedPollsAreSpread(t *testing.T) {
++	for _, seconds := range []time.Duration{5, 60, 120, 300} {
++		interval := seconds * time.Second
++		first, last := time.Duration(1<<62), time.Duration(0)
++		for range 500 {
++			delay := resumedPollDelay(interval)
++			first, last = min(first, delay), max(last, delay)
++		}
++		if first < interval || last-first < interval*8/10 {
++			t.Errorf("at %s the first polls come from %s to %s", interval, first, last)
++		}
++	}
++}
++
++func TestCloudEnrollmentOfAPairingHasNoCodeInTheState(t *testing.T) {
++	h := setupPairingTest(t, "noPassword")
++	h.expectPaired(h.complete(h.startProof()))
++	data, err := json.Marshal(rpcGetCloudEnrollmentState())
++	if err != nil || !strings.Contains(string(data), `"byPairing":true`) || strings.Contains(string(data), "userCode") {
++		t.Fatalf("the state is %s, %v", data, err)
++	}
++}
++
++func TestCloudEnrollmentHomeLineOnAnUprightDisplay(t *testing.T) {
++	_, display := setupLiveCloudEnrollmentDisplayTest(t)
++	config.DisplayRotation = "270"
++	startStoredEnrollment(t)
++	expect := func(want string) {
++		t.Helper()
++		deadline := time.Now().Add(5 * time.Second)
++		for display.label(cloudEnrollmentHomeLabel) != want && time.Now().Before(deadline) {
++			time.Sleep(time.Millisecond)
++		}
++		if got := display.label(cloudEnrollmentHomeLabel); got != want {
++			t.Fatalf("the home screen has %q, want %q", got, want)
++		}
++	}
++	expect("Cloud code: BCDF-GHJK")
++	for rotation, want := range map[string]string{"0": "Code BCDF-GHJK", "90": "Cloud code: BCDF-GHJK", "180": "Code BCDF-GHJK"} {
++		if err := rpcSetDisplayRotation(DisplayRotationSettings{Rotation: rotation}); err != nil {
++			t.Fatal(err)
++		}
++		expect(want)
++	}
++}
+diff --git a/cloud_enrollment_test.go b/cloud_enrollment_test.go
+index eee89bee..82a2dff1 100644
+--- a/cloud_enrollment_test.go
++++ b/cloud_enrollment_test.go
+@@ -23,9 +23,13 @@ type fakeEnrollmentCloud struct {
+ 
+ 	mu          sync.Mutex
+ 	startStatus int
+-	userCode    string
+-	interval    int
+-	lifetime    time.Duration
++	// retryAfter is the header of every 429.
++	retryAfter string
++	// expiresAt replaces the expiry that lifetime gives.
++	expiresAt time.Time
++	userCode  string
++	interval  int
++	lifetime  time.Duration
+ 	// answers are given to the polls in order. The last one repeats.
+ 	answers     []fakeEnrollmentAnswer
+ 	starts      []map[string]string
+@@ -85,6 +89,9 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
+ 		f.mu.Lock()
+ 		defer f.mu.Unlock()
+ 		w.Header().Set("Content-Type", "application/json")
++		if f.retryAfter != "" {
++			w.Header().Set("Retry-After", f.retryAfter)
++		}
+ 		if f.redirectTo != "" {
+ 			http.Redirect(w, r, f.redirectTo, http.StatusTemporaryRedirect)
+ 			return
+@@ -102,9 +109,13 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
+ 			if f.startRaw != "" {
+ 				_, _ = w.Write([]byte(f.startRaw))
+ 			} else if f.startStatus == http.StatusCreated {
++				expiresAt := f.expiresAt
++				if expiresAt.IsZero() {
++					expiresAt = time.Now().Add(f.lifetime)
++				}
+ 				_ = json.NewEncoder(w).Encode(map[string]any{
+ 					"userCode":  f.userCode,
+-					"expiresAt": time.Now().Add(f.lifetime).UTC().Format(time.RFC3339Nano),
++					"expiresAt": expiresAt.UTC().Format(time.RFC3339Nano),
+ 					"interval":  f.interval,
+ 				})
+ 			}
+@@ -164,8 +175,13 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
+ 	cloudEnrollmentCapture = func(time.Duration) (*native.Snapshot, error) {
+ 		return nil, errors.New("this test has no capture")
+ 	}
++	previousStore, previousClockSet, previousNewPeriod := cloudEnrollmentPath, cloudEnrollmentClockSet, cloudEnrollmentNewPeriod
++	previousRemovalRetry := cloudEnrollmentRemovalRetry
++	cloudEnrollment.endReset()
+ 	config = &Config{CloudURL: f.server.URL}
+ 	configPath = filepath.Join(t.TempDir(), "kvm_config.json")
++	cloudEnrollmentPath = filepath.Join(t.TempDir(), "cloud-enrollment.json")
++	cloudEnrollmentClockSet = func() bool { return true }
+ 	cloudEnrollmentIntervalUnit = 10 * time.Millisecond
+ 	t.Cleanup(func() {
+ 		cloudEnrollment.cancel()
+@@ -181,6 +197,14 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
+ 		config, configPath, cloudEnrollmentIntervalUnit = previousConfig, previousPath, previousUnit
+ 		cloudEnrollmentCapture, cloudEnrollmentWithdrawTimeout = previousCapture, previousWithdrawTimeout
+ 		cloudEnrollment.mu.Lock()
++		if cloudEnrollment.removal != nil {
++			cloudEnrollment.removal.Stop()
++		}
++		cloudEnrollment.leftover, cloudEnrollment.resetting = false, false
++		cloudEnrollment.mu.Unlock()
++		cloudEnrollmentRemovalRetry = previousRemovalRetry
++		cloudEnrollmentPath, cloudEnrollmentClockSet, cloudEnrollmentNewPeriod = previousStore, previousClockSet, previousNewPeriod
++		cloudEnrollment.mu.Lock()
+ 		cloudEnrollment.state = CloudEnrollmentState{}
+ 		cloudEnrollment.mu.Unlock()
+ 	})
+@@ -503,9 +527,9 @@ func TestCloudEnrollmentUnusableAnswerToStart(t *testing.T) {
+ 	if _, err := rpcStartCloudEnrollment(nil); err == nil {
+ 		t.Fatal("start accepted an enrollment that is already over")
+ 	}
+-	f.lifetime = 48 * time.Hour
++	f.lifetime = 8 * 24 * time.Hour
+ 	if _, err := rpcStartCloudEnrollment(nil); err == nil {
+-		t.Fatal("start accepted an enrollment that lasts two days")
++		t.Fatal("start accepted an enrollment that lasts eight days")
+ 	}
+ 	f.lifetime = time.Minute
+ 	f.userCode = ""
+@@ -1104,13 +1128,13 @@ func TestCloudEnrollmentUserCodeShapeAndLifetime(t *testing.T) {
+ 	}
+ 
+ 	f := setupCloudEnrollmentTest(t)
+-	f.lifetime = 26 * time.Hour
++	f.lifetime = 7*24*time.Hour + 2*time.Hour
+ 	if _, err := rpcStartCloudEnrollment(nil); err == nil {
+-		t.Fatal("start accepted a lifetime of 26 hours")
++		t.Fatal("start accepted a lifetime of 7 days and 2 hours")
+ 	}
+-	f.lifetime = 24 * time.Hour
++	f.lifetime = 7 * 24 * time.Hour
+ 	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+-		t.Fatalf("start refused a lifetime of 24 hours: %v", err)
++		t.Fatalf("start refused a lifetime of 7 days: %v", err)
+ 	}
+ }
+ 
+diff --git a/cloud_enrollment_withdraw_test.go b/cloud_enrollment_withdraw_test.go
+index bf420a23..09a8b159 100644
+--- a/cloud_enrollment_withdraw_test.go
++++ b/cloud_enrollment_withdraw_test.go
+@@ -4,7 +4,6 @@ import (
+ 	"bytes"
+ 	"crypto/sha256"
+ 	"encoding/hex"
+-	"errors"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"strings"
+@@ -13,7 +12,6 @@ import (
+ 	"testing"
+ 	"time"
+ 
+-	"github.com/jetkvm/kvm/internal/native"
+ 	"github.com/rs/zerolog"
+ )
+ 
+@@ -120,15 +118,6 @@ func TestCloudEnrollmentWithdrawnOnEveryRetirePath(t *testing.T) {
+ 				t.Fatal(err)
+ 			}
+ 		},
+-		"reboot": func(t *testing.T) {
+-			previousNative, previousCommand := nativeInstance, rebootCommand
+-			t.Cleanup(func() { nativeInstance, rebootCommand = previousNative, previousCommand })
+-			nativeInstance = &native.EmptyNativeInterface{}
+-			rebootCommand = func(...string) error { return errors.New("this test does not reboot") }
+-			if err := hwReboot(true, nil, 0); err == nil {
+-				t.Fatal("the test rebooted the machine")
+-			}
+-		},
+ 	}
+ 	for name, retire := range paths {
+ 		t.Run(name, func(t *testing.T) {
+diff --git a/cloud_pairing.go b/cloud_pairing.go
+index a950b20b..80263ea3 100644
+--- a/cloud_pairing.go
++++ b/cloud_pairing.go
+@@ -560,7 +560,7 @@ func cloudPairingStartRefusal(err error) *cloudPairingRefusal {
+ 	switch {
+ 	case errors.Is(err, errCloudEnrollmentAdopted):
+ 		return refusedAdopted
+-	case errors.Is(err, errCloudEnrollmentPending):
++	case errors.Is(err, errCloudEnrollmentPending), errors.Is(err, errCloudEnrollmentResetting):
+ 		return refusedPending
+ 	case errors.Is(err, errCloudEnrollmentCancelled):
+ 		return refusedCancelled
+diff --git a/hw.go b/hw.go
+index 3487391e..ef14c4ac 100644
+--- a/hw.go
++++ b/hw.go
+@@ -39,8 +39,8 @@ var rebootCommand = func(args ...string) error {
+ func hwReboot(force bool, postRebootAction *ota.PostRebootAction, delay time.Duration) error {
+ 	logger.Info().Dur("delayMs", delay).Msg("reboot requested")
+ 
+-	// The secret of a pending enrollment does not outlive the reboot. Nobody should approve it after that.
+-	cloudEnrollment.cancel()
++	// A stored enrollment goes on after the reboot. Nobody should approve one that does not.
++	cloudEnrollment.cancelBeforeReboot()
+ 	cloudPairing.cancel()
+ 
+ 	writeJSONRPCEvent("willReboot", postRebootAction, currentSession)
+@@ -70,6 +70,7 @@ func hwReboot(force bool, postRebootAction *ota.PostRebootAction, delay time.Dur
+ 	if err != nil {
+ 		logger.Error().Err(err).Msg("failed to reboot")
+ 		switchToMainScreen()
++		cloudEnrollment.endReset()
+ 		return fmt.Errorf("failed to reboot: %w", err)
+ 	}
+ 
+diff --git a/internal/native/cloud_enrollment_screen_test.go b/internal/native/cloud_enrollment_screen_test.go
+index bda8a7b9..d12d71c4 100644
+--- a/internal/native/cloud_enrollment_screen_test.go
++++ b/internal/native/cloud_enrollment_screen_test.go
+@@ -229,3 +229,50 @@ func TestCloudEnrollmentScreenFitsTheDisplay(t *testing.T) {
+ 		t.Errorf("the labels need %d pixels and the container has %d", labels, room)
+ 	}
+ }
++
++// The home screen has no room to spare: the line with the code fits when the IPv6 or the MAC
++// address is not there.
++func TestHomeScreenHasRoomForTheCloudCode(t *testing.T) {
++	objects := readUIScreen(t, "home_screen")
++	container, address, code := objects["home_info_container"], objects["home_info_ipv4_addr"], objects["home_info_cloud_code"]
++	if container == nil || address == nil || code == nil || code.parent != container {
++		t.Fatal("the line with the code is not with the addresses of the home screen")
++	}
++	if container.height != "LV_PCT(47)" || code.height != "LV_SIZE_CONTENT" {
++		t.Fatalf("the container is %s high and the line %s: this test reads another layout", container.height, code.height)
++	}
++	_, style, _ := strings.Cut(readUISource(t, "styles.c"), "void init_style_flex_screen_MAIN_DEFAULT(lv_style_t *style) {")
++	style, _, _ = strings.Cut(style, "}")
++	width := 300 - cInt(t, style, `lv_style_set_pad_left\(style, (\d+)\)`) - cInt(t, style, `lv_style_set_pad_right\(style, (\d+)\)`)
++	height := (240 - cInt(t, style, `lv_style_set_pad_top\(style, (\d+)\)`) - cInt(t, style, `lv_style_set_pad_bottom\(style, (\d+)\)`)) * 47 / 100
++
++	// The rows between the lines come from the theme, which gives a small display 8 pixels.
++	const row = 8
++	line := readUIFont(t, "ui_font_font_book16")
++	address4 := readUIFont(t, "ui_font_font_bold30").lineHeight
++	if needed := address4 + 2*(row+line.lineHeight); needed > height {
++		t.Errorf("the lines need %d pixels and the container has %d", needed, height)
++	}
++	if address4+3*(row+line.lineHeight) <= height {
++		t.Error("there is room for four lines: the MAC address does not have to go")
++	}
++
++	// The panel is 240x300. Turned by 90 or 270 the page is 300 wide, at 0 and 180 it is 240
++	// wide, with the same padding. The app has a text for each (cloudEnrollmentHomeText).
++	for before, width := range map[string]int{"Cloud code: ": width, "Code ": width - 60} {
++		for _, char := range "BCDFGHJKLMNPQRSTVWXZ" {
++			text := before + strings.Repeat(string(char), 4) + "-" + strings.Repeat(string(char), 4)
++			needed := 0
++			for i := range len(text) {
++				next := byte(0)
++				if i+1 < len(text) {
++					next = text[i+1]
++				}
++				needed += line.glyphWidth(text[i], next)
++			}
++			if needed > width {
++				t.Errorf("%q needs %d pixels and the line has %d", text, needed, width)
++			}
++		}
++	}
++}
+diff --git a/internal/native/eez/jetkvm.eez-project b/internal/native/eez/jetkvm.eez-project
+index 4e5b8fe1..06964267 100644
+--- a/internal/native/eez/jetkvm.eez-project
++++ b/internal/native/eez/jetkvm.eez-project
+@@ -1374,6 +1374,46 @@
+                       "textType": "literal",
+                       "longMode": "WRAP",
+                       "recolor": false
++                    },
++                    {
++                      "objID": "5bcffca1-2870-4e37-b313-860f3d31ea43",
++                      "type": "LVGLLabelWidget",
++                      "left": 0,
++                      "top": 0,
++                      "width": 128,
++                      "height": 17,
++                      "customInputs": [],
++                      "customOutputs": [],
++                      "style": {
++                        "objID": "6dabef1a-1040-427b-8fd2-fd2245e111a7",
++                        "useStyle": "default",
++                        "conditionalStyles": [],
++                        "childStyles": []
++                      },
++                      "timeline": [],
++                      "eventHandlers": [],
++                      "identifier": "HomeInfoCloudCode",
++                      "leftUnit": "%",
++                      "topUnit": "%",
++                      "widthUnit": "content",
++                      "heightUnit": "content",
++                      "children": [],
++                      "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                      "hiddenFlagType": "literal",
++                      "clickableFlagType": "literal",
++                      "checkedStateType": "literal",
++                      "disabledStateType": "literal",
++                      "states": "",
++                      "useStyle": "LabelFont16",
++                      "localStyles": {
++                        "objID": "dab7869c-1877-4389-8bbe-0e47604dcb7d"
++                      },
++                      "groupIndex": 0,
++                      "text": "Cloud code: BCDF-GHJK",
++                      "textType": "literal",
++                      "longMode": "WRAP",
++                      "recolor": false,
++                      "hiddenFlag": true
+                     }
+                   ],
+                   "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLL_CHAIN_VER|SNAPPABLE|SCROLL_ELASTIC|SCROLL_WITH_ARROW|SCROLL_MOMENTUM|SCROLL_CHAIN_HOR|SCROLLABLE",
+diff --git a/internal/native/eez/src/ui/screens.c b/internal/native/eez/src/ui/screens.c
+index 667121dc..5499a760 100644
+--- a/internal/native/eez/src/ui/screens.c
++++ b/internal/native/eez/src/ui/screens.c
+@@ -343,6 +343,16 @@ void create_screen_home_screen() {
+                             add_style_label_font16(obj);
+                             lv_label_set_text(obj, "01:23:45:67:89:ab");
+                         }
++                        {
++                            // HomeInfoCloudCode
++                            lv_obj_t *obj = lv_label_create(parent_obj);
++                            objects.home_info_cloud_code = obj;
++                            lv_obj_set_pos(obj, LV_PCT(0), LV_PCT(0));
++                            lv_obj_set_size(obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++                            lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
++                            add_style_label_font16(obj);
++                            lv_label_set_text(obj, "Cloud code: BCDF-GHJK");
++                        }
+                     }
+                 }
+                 {
+diff --git a/internal/native/eez/src/ui/screens.h b/internal/native/eez/src/ui/screens.h
+index a59a8d1c..fcd347af 100644
+--- a/internal/native/eez/src/ui/screens.h
++++ b/internal/native/eez/src/ui/screens.h
+@@ -38,6 +38,7 @@ typedef struct _objects_t {
+     lv_obj_t *home_info_ipv4_addr;
+     lv_obj_t *home_info_ipv6_addr;
+     lv_obj_t *home_info_mac_addr;
++    lv_obj_t *home_info_cloud_code;
+     lv_obj_t *divider;
+     lv_obj_t *home_status_container;
+     lv_obj_t *usb_status;
+diff --git a/jsonrpc.go b/jsonrpc.go
+index aee8230e..2d092348 100644
+--- a/jsonrpc.go
++++ b/jsonrpc.go
+@@ -346,6 +346,8 @@ func rpcSetDisplayRotation(params DisplayRotationSettings) error {
+ 	if err != nil {
+ 		return err
+ 	}
++	// The home screen has a shorter text on an upright display.
++	requestDisplayUpdate(false, "display_rotation")
+ 
+ 	if err := SaveConfig(); err != nil {
+ 		return fmt.Errorf("failed to save config: %w", err)
+@@ -823,6 +825,7 @@ func resetConfig() error {
+ 	defaultConfig := getDefaultConfig()
+ 	config = &defaultConfig
+ 	if err := SaveConfig(); err != nil {
++		cloudEnrollment.endReset()
+ 		return fmt.Errorf("failed to reset config: %w", err)
+ 	}
+ 	logger.Info().Msg("Configuration reset to default")
+@@ -842,15 +845,17 @@ var factoryResetPaths = []string{
+ 	SerialCommandHistoryPath,
+ 	failsafeDefaultLastCrashPath,
+ 	cloudPairingStartsPath,
++	cloudEnrollmentPath,
+ 	osServicesKeyPath,
+ }
+ 
+ // beginConfigDiscard takes the lock the registration writers hold and retires a pending
+ // enrollment, so it cannot store a credential into a config that is being deleted or replaced.
++// No new one starts until the reboot, or until the reset or the reboot fails.
+ // It returns the unlock.
+ func beginConfigDiscard() func() {
+ 	localAccessMu.Lock()
+-	cloudEnrollment.cancel()
++	cloudEnrollment.beginReset()
+ 	cloudPairing.cancel()
+ 	return localAccessMu.Unlock
+ }
+@@ -902,7 +907,7 @@ func rpcFactoryReset() error {
+ 		}
+ 	}()
+ 
+-	return nil
++	return cloudEnrollment.leftoverError()
+ }
+ 
+ type DCPowerState struct {
+@@ -1196,6 +1201,9 @@ func rpcSetCloudUrl(apiUrl string, appUrl string) error {
+ 		return fmt.Errorf("failed to save config: %w", err)
+ 	}
+ 
++	if currentCloudURL != apiUrl {
++		return cloudEnrollment.leftoverError()
++	}
+ 	return nil
+ }
+ 
+diff --git a/main.go b/main.go
+index 6c31414b..4ae6a874 100644
+--- a/main.go
++++ b/main.go
+@@ -102,6 +102,9 @@ func Main() {
+ 	initTimeSync()
+ 	timeSync.Start()
+ 
++	// The time sync tells the enrollment when the clock is set.
++	cloudEnrollment.resume()
++
+ 	// Initialize mDNS
+ 	setProcTitle("initMdns")
+ 	if err := initMdns(); err != nil {
+diff --git a/ui/e2e/enrollment-lifetime.spec.ts b/ui/e2e/enrollment-lifetime.spec.ts
+new file mode 100644
+index 00000000..7d4e4f76
+--- /dev/null
++++ b/ui/e2e/enrollment-lifetime.spec.ts
+@@ -0,0 +1,133 @@
++import { createServer, type Server } from "node:http";
++import type { AddressInfo } from "node:net";
++
++import { test, expect, type Page } from "@playwright/test";
++
++import { callJsonRpc, rebootAndReconnect, waitForWebRTCReady } from "./helpers";
++
++// An enrollment that waits for days: the code stays on the page when it is
++// loaded again and, with a reboot, after the device comes back.
++//
++//   JETKVM_ENROLLMENT_CLOUD_HOST=ip  an address of the test runner that the
++//                                    device reaches. This spec runs a test
++//                                    cloud there. The cloud URL of the device
++//                                    is changed and put back.
++//   JETKVM_ALLOW_REBOOT=1            with it, also reboot the device (not the
++//                                    connected computer).
++//
++// It runs only on a device without a password, and never on an adopted one or
++// one that has an enrollment or a pairing pending. Run it with
++// JETKVM_DEVICE_SSH=0 and without BASELINE_BINARY_PATH on a device in use.
++
++const cloudHost = process.env.JETKVM_ENROLLMENT_CLOUD_HOST;
++const userCode = "BCDF-GHJK";
++
++interface TestCloud {
++  server: Server;
++  url: string;
++  starts: number;
++  // The secrets of the polls, in order.
++  polls: string[];
++  cancels: string[];
++}
++
++async function startTestCloud(host: string): Promise<TestCloud> {
++  const cloud: TestCloud = { server: createServer(), url: "", starts: 0, polls: [], cancels: [] };
++  cloud.server.on("request", (request, response) => {
++    let text = "";
++    request.on("data", chunk => (text += chunk));
++    request.on("end", () => {
++      const secret = () => (JSON.parse(text) as { secret: string }).secret;
++      const answer = (status: number, body?: unknown) => {
++        response.writeHead(status, { "Content-Type": "application/json" });
++        response.end(body === undefined ? undefined : JSON.stringify(body));
++      };
++      switch (request.url) {
++        case "/devices/enrollments":
++          cloud.starts += 1;
++          return answer(201, {
++            userCode,
++            expiresAt: new Date(Date.now() + 48 * 3600_000).toISOString(),
++            interval: 5,
++          });
++        case "/devices/enrollments/poll":
++          cloud.polls.push(secret());
++          return answer(200, { status: "pending" });
++        case "/devices/enrollments/cancel":
++          cloud.cancels.push(secret());
++          return answer(204);
++        default:
++          return answer(404);
++      }
++    });
++  });
++  await new Promise<void>((resolve, reject) => {
++    cloud.server.once("error", reject);
++    cloud.server.listen(0, resolve);
++  });
++  cloud.url = `http://${host}:${(cloud.server.address() as AddressInfo).port}`;
++  return cloud;
++}
++
++async function expectCodeOnThePage(page: Page) {
++  await page.goto("/settings/access/cloud");
++  await expect(page.getByTestId("cloud-enrollment-code")).toHaveText(userCode, { timeout: 30_000 });
++}
++
++test.describe("enrollment lifetime", { tag: "@enrollment-lifetime" }, () => {
++  test.skip(!cloudHost, "set JETKVM_ENROLLMENT_CLOUD_HOST to an address of this runner");
++
++  test("a code for two days outlives the page and a reboot", async ({ page }) => {
++    test.setTimeout(300_000);
++    const info = (await (await page.request.get("/cloud/pairing")).json()) as {
++      adopted: boolean;
++      pending: boolean;
++      authMode: string;
++    };
++    test.skip(info.adopted, "the device is adopted");
++    test.skip(info.pending, "an enrollment or a pairing is pending");
++    test.skip(info.authMode !== "noPassword", "needs a device that is set up without a password");
++
++    await page.goto("/");
++    await waitForWebRTCReady(page);
++    const before = (await callJsonRpc(page, "getCloudState")) as { url: string; appUrl: string };
++    const cloud = await startTestCloud(cloudHost!);
++    try {
++      await callJsonRpc(page, "setCloudUrl", { apiUrl: cloud.url, appUrl: cloud.url });
++      const started = await callJsonRpc(
++        page,
++        "startCloudEnrollment",
++        { sendScreen: false },
++        30_000,
++      );
++      expect(started).toMatchObject({ userCode });
++      expect(JSON.stringify(started)).not.toContain("secret");
++
++      await expectCodeOnThePage(page);
++      await page.reload();
++      await expectCodeOnThePage(page);
++      await expect.poll(() => cloud.polls.length, { timeout: 30_000 }).toBeGreaterThan(0);
++
++      if (process.env.JETKVM_ALLOW_REBOOT === "1") {
++        await rebootAndReconnect(page);
++        const polled = cloud.polls.length;
++        await expectCodeOnThePage(page);
++        await expect.poll(() => cloud.polls.length, { timeout: 150_000 }).toBeGreaterThan(polled);
++        expect(new Set(cloud.polls).size, "one secret, before and after").toBe(1);
++      }
++      expect(cloud.starts).toBe(1);
++
++      await callJsonRpc(page, "cancelCloudEnrollment");
++      expect(await callJsonRpc(page, "getCloudEnrollmentState")).toMatchObject({ status: "idle" });
++      await expect.poll(() => cloud.cancels).toEqual([cloud.polls[0]]);
++    } finally {
++      const now = (await callJsonRpc(page, "getCloudState")) as { url: string };
++      // Changing the cloud also ends the enrollment.
++      if (now.url === cloud.url) {
++        await callJsonRpc(page, "setCloudUrl", { apiUrl: before.url, appUrl: before.appUrl });
++      }
++      cloud.server.closeAllConnections();
++      cloud.server.close();
++    }
++  });
++});
+diff --git a/ui/src/lab/device/device.ts b/ui/src/lab/device/device.ts
+index a182052a..722184b2 100644
+--- a/ui/src/lab/device/device.ts
++++ b/ui/src/lab/device/device.ts
+@@ -265,7 +265,7 @@ export function createLabDevice(scenario: string) {
+     startCloudEnrollment: ({ sendScreen }) => {
+       const started = {
+         userCode: "DFGH-JKLM",
+-        expiresAt: new Date(Date.now() + 900_000).toISOString(),
++        expiresAt: new Date(Date.now() + 172_800_000).toISOString(),
+       };
+       values.getCloudEnrollmentState = {
+         status: "pending",
+diff --git a/ui/src/lab/device/scenarios.ts b/ui/src/lab/device/scenarios.ts
+index 69dc6e2e..bfa31e7f 100644
+--- a/ui/src/lab/device/scenarios.ts
++++ b/ui/src/lab/device/scenarios.ts
+@@ -259,7 +259,6 @@ export const scenarios: Record<string, (state: DeviceState) => void> = {
+     state.values.getCloudEnrollmentState = {
+       status: "pending",
+       byPairing: true,
+-      userCode: "DFGH-JKLM",
+       expiresAt: new Date(Date.now() + 872_000).toISOString(),
+     };
+   },
+diff --git a/ui/tests/cloud-enrollment-ui.mjs b/ui/tests/cloud-enrollment-ui.mjs
+index e813f843..c31ac7d5 100644
+--- a/ui/tests/cloud-enrollment-ui.mjs
++++ b/ui/tests/cloud-enrollment-ui.mjs
+@@ -415,6 +415,17 @@ try {
+   await page.waitForFunction(() => window.calls.some(call => call[0] === "startCloudAdoption"));
+   await unmount();
+ 
++  // The page is opened again, or the device restarted, while the code waits for days.
++  for (const view of ["device", "settings"]) {
++    const twoDays = await page.evaluate(() => new Date(Date.now() + 172_800_000).toISOString());
++    await mountDevice({ ...pending, expiresAt: twoDays }, { view });
++    await code.waitFor();
++    assert.equal(await code.textContent(), pending.userCode, `${view}: the code is still there`);
++    assert.match(await outcome.textContent(), /access_enroll_expires_in (48:00:00|47:59:\d\d)/);
++    assert.deepEqual(await calls("startCloudEnrollment"), [], `${view}: no new request`);
++    await unmount();
++  }
++
+   // A code that waited before the page opened went to the cloud the device has saved.
+   await mountDevice({ ...pending }, { view: "settings" });
+   await code.waitFor();
+diff --git a/ui/tests/cloud-enrollment.mjs b/ui/tests/cloud-enrollment.mjs
+index 37412119..5f6b2760 100644
+--- a/ui/tests/cloud-enrollment.mjs
++++ b/ui/tests/cloud-enrollment.mjs
+@@ -34,6 +34,7 @@ test("the countdown shows minutes and seconds, and hours for a long lifetime", (
+   assert.equal(countdown(59), "00:59");
+   assert.equal(countdown(0), "00:00");
+   assert.equal(countdown(86400), "24:00:00");
++  assert.equal(countdown(7 * 86400), "168:00:00");
+   assert.equal(countdown(3723), "1:02:03");
+ });
+ 
+diff --git a/ui/tests/cloud-pairing.mjs b/ui/tests/cloud-pairing.mjs
+index 7c1e166c..e7f4b0af 100644
+--- a/ui/tests/cloud-pairing.mjs
++++ b/ui/tests/cloud-pairing.mjs
+@@ -267,6 +267,14 @@ try {
+     await page.getByText("access_pairing_adding").waitFor({ timeout: 5000 });
+     assert.equal(await code.count(), 0, "no code for a pairing at work");
+     assert.ok(!(await page.locator("#root").textContent()).includes("DFGH-JKLM"));
++
++    // The device gives no code at all.
++    await mountRoute(
++      { status: "pending" },
++      { status: "pending", byPairing: true, expiresAt: soon() },
++    );
++    await page.getByTestId("cloud-enrollment-by-pairing").waitFor({ timeout: 5000 });
++    assert.equal(await code.count(), 0, "no empty code either");
+   });
+ 
+   await check("the card says what the address is", async () => {
+-- 
+2.53.0
+

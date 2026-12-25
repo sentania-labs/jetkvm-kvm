@@ -29,14 +29,15 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are nine: `0001` to `0007`, `0011` and `0012`. The numbers `0008`
-to `0010` were three USB reconnect patches, taken out again until there is
-more data on the fault they were written for; the numbers are not reused.
+Today there are twelve: `0001` to `0007`, `0011`, `0012` and `0019` to `0021`. The numbers
+`0008` to `0010` were three USB reconnect patches, taken out again until there
+is more data on the fault they were written for, and `0013` to `0018` are
+taken by patches that are not in yet; the numbers are not reused.
 `0002` needs `0001`, `0003` needs PR 1944 from `overlay-prs.txt`, `0004`
 needs `0003`, `0005` needs `0003` and `0004`, `0006` needs `0002`, `0003` and
-`0004`, `0007` needs `0006`, `0011` needs `0003`, `0004` and `0005`, and
-`0012` needs `0003`, `0004` and `0005`; apart from that each is droppable on
-its own.
+`0004`, `0007` needs `0006`, `0011` needs `0003`, `0004` and `0005`, `0012` needs `0003`, `0004` and `0005`, and `0019` needs `0001`, `0005`,
+`0006`, `0007`, `0011` and `0012` (it was cut on top of all of them), and `0021` needs `0019` and `0020`;
+apart from that each is droppable on its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -213,6 +214,70 @@ return to the main screen on a dim display held, and the key press woke the
 computer's screen. The removal of the age text after that has not run on a
 device. It needs `0005` for the enrollment page it yields to, and `0003`
 and `0004`, whose code and tests it changes next to.
+
+`0019` lets a self-hosted cloud add this device when a signed-in user there
+names its address ("Add by address" in the cloud app). It needs the cloud API
+fork's patch `0006` with `ENROLLMENT_BY_ADDRESS=true`; without that nothing
+calls the new routes. The cloud calls `GET /cloud/pairing`,
+`POST /cloud/pairing/start` and `POST /cloud/pairing/complete` on the device's
+own web port and has to prove that the user may adopt the device: with the
+code that the device then shows on its display and web page, or with its local
+password. Only then the device stores the cloud's address and CA (added to the
+extra CA file of `0001`, nothing is removed) and requests its own enrollment
+from that cloud over TLS, as `0005` does; the cloud claims it at once.
+
+These routes answer without a login. Before proof they store nothing, and a
+device with a password shows nothing and tells only whether it is adopted or
+has something pending. Five wrong codes end a pairing, password guesses share
+the login's limit, and starts are limited to one in 30 seconds and ten an
+hour, also across restarts. The call from the cloud is plain HTTP unless the
+device serves TLS, so the code or the password crosses the local network in
+the clear. A device that was never set up can be added with the code and may
+get a local password in the same step; its setup page shows the code, so on
+such a device the code does not prove that someone stands at it (anyone on
+its network can already set such a device up). "Request enrollment" ends a
+pairing that nobody has proven. Adoption from the device's page and
+enrollment by user code work as before; an adoption that finds another cloud
+stored meanwhile answers 409 and stores nothing. Its end-to-end spec is
+`ui/e2e/enrollment-by-address.spec.ts`, read-only unless
+`JETKVM_ALLOW_PAIRING=1`; run it with `JETKVM_DEVICE_SSH=0` and without
+`BASELINE_BINARY_PATH` on a device in use. It has not run on a device or
+against a real cloud.
+
+`0020` fixes a data race in the time sync: whether the clock was set is read
+from other goroutines while the sync loop writes it. `0021` is the first to
+read it that way. The history patch `0018`, when it comes in, needs the same
+fix and must not carry it a second time.
+
+`0021` lets an enrollment by user code (`0005`) wait for days. The device
+takes a lifetime of up to 7 days from the cloud; the cloud API fork's patch
+`0007` makes 48 hours the default there. Update the devices before the cloud,
+or keep the cloud at `ENROLLMENT_TTL_SECONDS=900` until they are: a device
+without this patch refuses an enrollment that lives longer than 25 hours.
+
+- The pending enrollment is kept in `/userdata/jetkvm/cloud-enrollment.json`
+  (mode 0600: the device's secret for polling, the code, the cloud it was
+  asked from, the expiry) and goes on after a restart of the app or a reboot.
+  A reboot no longer withdraws it. It is resumed only for the cloud it was
+  made for and never on an adopted device, and until the clock is set the
+  device lets the cloud's answer decide whether it has expired.
+- Every end removes the file: approved, rejected, expired, cancelled, unknown
+  to the cloud, another cloud URL, adoption, deregistration, config reset and
+  factory reset. When storage refuses, the RPC that asked says that the
+  enrollment may return after a restart, and the device tries again every
+  minute.
+- The device polls at the cloud's interval for 15 minutes, then once a
+  minute, and waits as long as the cloud says after a `429`.
+- The page with the code leaves the display by touch or after 15 minutes.
+  The home screen then shows the code for as long as the enrollment waits;
+  with an IPv6 address shown it takes the place of the MAC address. The
+  screen without a network does not show it.
+- While an enrollment waits, the device answers "pending" to a cloud that
+  wants to add it by address (`0019`). That can now last days; Cancel on the
+  device ends it. An enrollment made by address keeps its short life, is not
+  stored and shows no code.
+- Its end-to-end spec is `ui/e2e/enrollment-lifetime.spec.ts`. It has not run
+  on a device; neither has the patch.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the
