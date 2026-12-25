@@ -66,6 +66,8 @@ type MQTTManager struct {
 	// published for.
 	dcValuesMu      sync.Mutex
 	dcValuesSupport string
+	// dcValuesSent says what the topic of the values holds, "" for not known.
+	dcValuesSent string
 
 	// Cached virtual media options to avoid redundant discovery republishes.
 	lastVMOptions []string
@@ -218,8 +220,8 @@ func (m *MQTTManager) onConnect(client mqtt.Client) {
 	}
 	if config.ActiveExtension == "dc-power" {
 		m.publishDCState(getDCState())
-		m.publishDCValues(getDCExtensionState())
 	}
+	m.resumeDCValues()
 	m.publishExtendedStates()
 }
 

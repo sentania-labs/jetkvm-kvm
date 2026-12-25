@@ -160,15 +160,6 @@ func (m *MQTTManager) publishDCState(state DCPowerState) {
 	m.publish(m.topic("dc", "state"), state, true)
 }
 
-// publishDCValues publishes what the DC power extension measured and counted.
-// Without values the last ones stay, as the last reading does.
-func (m *MQTTManager) publishDCValues(state DCExtensionState) {
-	if !m.IsConnected() || state.Values == nil {
-		return
-	}
-	m.publish(m.topic("dc", "values"), state.Values, true)
-}
-
 // publishVideoState publishes the current video state to MQTT.
 func (m *MQTTManager) publishVideoState() {
 	if !m.IsConnected() {
@@ -591,7 +582,6 @@ func (m *MQTTManager) startPeriodicStatusUpdates(interval time.Duration) {
 				// Publish current DC state only if DC extension is active
 				if config.ActiveExtension == "dc-power" {
 					m.publishDCState(getDCState())
-					m.publishDCValues(getDCExtensionState())
 				}
 
 				// Publish extended metric states

@@ -73,11 +73,13 @@ type fakeDCExtension struct {
 	// seen gets the name of every command, when a test listens.
 	seen chan string
 
-	// values answers the commands of firmware 0.4.0; without it they stay
-	// unanswered, as on an older one. valuesAfterUpdate takes its place
+	// values answers the questions about the values; without it they stay
+	// unanswered, as with a firmware that has none. valuesAfterUpdate takes its place
 	// after an install.
 	values            *fakeDCValues
 	valuesAfterUpdate *fakeDCValues
+	// powered are the power commands it carried out.
+	powered []string
 	// timeouts replaces dcTestTimeouts, which has no poll.
 	timeouts *dcLinkTimeouts
 
@@ -168,8 +170,8 @@ func useFakeDCExtension(t *testing.T, configure func(*fakeDCExtension)) *fakeDCE
 	ext := &fakeDCExtension{
 		port:           newFakeSerialPort(),
 		out:            make(chan string, 4096),
-		version:        "0.3.0",
-		newVersion:     "0.4.0",
+		version:        "0.2.0-dev202601010000",
+		newVersion:     "0.2.0-dev202601020000",
 		answersVersion: true,
 		updatable:      true,
 		maxSize:        400 * 1024,
@@ -261,6 +263,12 @@ func (x *fakeDCExtension) set(change func()) {
 	change()
 }
 
+func (x *fakeDCExtension) executed() []string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return append([]string(nil), x.powered...)
+}
+
 func (x *fakeDCExtension) received() []string {
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -301,6 +309,10 @@ func (x *fakeDCExtension) handle(line string) {
 	}
 	defer x.mu.Unlock()
 
+	if x.values != nil && x.values.pending {
+		x.values.dropped = append(x.values.dropped, line)
+		return
+	}
 	if name == "VERSION" {
 		if x.answersVersion {
 			x.out <- "EXTVER;jetkvm-dc;" + x.version
@@ -313,8 +325,8 @@ func (x *fakeDCExtension) handle(line string) {
 		}
 		return
 	}
-	if strings.HasPrefix(name, "PWR_") && x.values != nil && x.values.pending {
-		x.values.powerOverlaps++
+	if strings.HasPrefix(name, "PWR_") {
+		x.powered = append(x.powered, line)
 	}
 	if !x.updatable || !strings.HasPrefix(name, "UPD_") {
 		return
@@ -531,7 +543,7 @@ func TestDCFirmwareVersionAndCapabilityAreReadAfterTheFirstReading(t *testing.T)
 	}
 
 	state := probeDCExtension(t, ext)
-	if state.Version != "0.3.0" || state.Support != dcFirmwareSupportSupported || state.MaxSize != 400*1024 {
+	if state.Version != "0.2.0-dev202601010000" || state.Support != dcFirmwareSupportSupported || state.MaxSize != 400*1024 {
 		t.Fatalf("state after the probe: %+v", state)
 	}
 	if got := ext.port.writtenString(); got != "\nVERSION\n\nUPD_INFO\n" {
@@ -602,7 +614,7 @@ func TestDCFirmwareIsAskedAgainAfterTheReadingsStopped(t *testing.T) {
 	link.timeouts = timeouts
 	link.mu.Unlock()
 
-	if state := probeDCExtension(t, ext); state.Version != "0.3.0" {
+	if state := probeDCExtension(t, ext); state.Version != "0.2.0-dev202601010000" {
 		t.Fatalf("first version: %+v", state)
 	}
 
@@ -630,7 +642,7 @@ func TestDCFirmwareUpdateSendsTheFileAndReportsTheNewVersion(t *testing.T) {
 	if update.Phase != dcFirmwarePhaseDone || update.Error != "" {
 		t.Fatalf("update ended as %+v", update)
 	}
-	if update.OldVersion != "0.3.0" || update.NewVersion != "0.4.0" {
+	if update.OldVersion != "0.2.0-dev202601010000" || update.NewVersion != "0.2.0-dev202601020000" {
 		t.Fatalf("versions of the update: %+v", update)
 	}
 	if update.BytesSent != len(image) || update.BytesTotal != len(image) {
@@ -639,7 +651,7 @@ func TestDCFirmwareUpdateSendsTheFileAndReportsTheNewVersion(t *testing.T) {
 	if !bytes.Equal(ext.appliedImage(), image) {
 		t.Fatal("the extension installed something other than the file")
 	}
-	if state := dcFirmwareState(t); state.Version != "0.4.0" {
+	if state := dcFirmwareState(t); state.Version != "0.2.0-dev202601020000" {
 		t.Fatalf("version after the update: %+v", state)
 	}
 
@@ -902,7 +914,7 @@ func TestDCReadingsAndRepliesShareThePort(t *testing.T) {
 	close(stop)
 	readings.Wait()
 
-	if update.Phase != dcFirmwarePhaseDone || update.NewVersion != "0.4.0" {
+	if update.Phase != dcFirmwarePhaseDone || update.NewVersion != "0.2.0-dev202601020000" {
 		t.Fatalf("update between readings ended as %+v", update)
 	}
 	if !bytes.Equal(ext.appliedImage(), image) {
@@ -1140,7 +1152,7 @@ func TestDCPowerCommandsAreRefusedWhileTheFirmwareIsInstalled(t *testing.T) {
 	}
 
 	close(gate)
-	if update := waitDCFirmwareUpdate(t); update.Phase != dcFirmwarePhaseDone || update.NewVersion != "0.4.0" {
+	if update := waitDCFirmwareUpdate(t); update.Phase != dcFirmwarePhaseDone || update.NewVersion != "0.2.0-dev202601020000" {
 		t.Fatalf("update ended as %+v", update)
 	}
 	if err := rpcSetDCPowerState(false); err != nil {
@@ -1381,14 +1393,14 @@ func TestDCFirmwareInstallEndsOnlyWithTheAnnouncementOfTheNewFirmware(t *testing
 		x.applyGate = gate
 		// A late copy of the old answer to VERSION and broken version
 		// lines, ahead of the reply to UPD_APPLY.
-		x.beforeApplying = []string{"EXTVER;jetkvm-dc;0.3.0", "EXTVER;", "EXTVER;jetkvm-dc"}
+		x.beforeApplying = []string{"EXTVER;jetkvm-dc;0.2.0-dev202601010000", "EXTVER;", "EXTVER;jetkvm-dc"}
 	})
 	probeDCExtension(t, ext)
 
 	startDCFirmwareUpdate(t, dcFirmwareImage(500))
 	eventually(t, "the install", func() bool { return ext.count("UPD_APPLY") == 1 })
 	// Broken version lines after the reply do not end it either.
-	for _, line := range []string{"EXTVER;", "EXTVER;jetkvm-dc;", "EXTVER;;0.4.0", "EXTVER;jetkvm-dc;0.4.0;x"} {
+	for _, line := range []string{"EXTVER;", "EXTVER;jetkvm-dc;", "EXTVER;;0.2.0-dev202601020000", "EXTVER;jetkvm-dc;0.2.0-dev202601020000;x"} {
 		ext.reading(line)
 	}
 	ext.reading("1;12000;777;6000;1")
@@ -1403,7 +1415,7 @@ func TestDCFirmwareInstallEndsOnlyWithTheAnnouncementOfTheNewFirmware(t *testing
 
 	close(gate)
 	update := waitDCFirmwareUpdate(t)
-	if update.Phase != dcFirmwarePhaseDone || update.OldVersion != "0.3.0" || update.NewVersion != "0.4.0" {
+	if update.Phase != dcFirmwarePhaseDone || update.OldVersion != "0.2.0-dev202601010000" || update.NewVersion != "0.2.0-dev202601020000" {
 		t.Fatalf("update ended as %+v", update)
 	}
 }
@@ -1427,7 +1439,7 @@ func TestDCFirmwareInstallOfTheSameVersionIsReportedAsSuch(t *testing.T) {
 	startDCFirmwareUpdate(t, dcFirmwareImage(500))
 	update := waitDCFirmwareUpdate(t)
 
-	if update.Phase != dcFirmwarePhaseDone || update.OldVersion != "0.3.0" || update.NewVersion != "0.3.0" {
+	if update.Phase != dcFirmwarePhaseDone || update.OldVersion != "0.2.0-dev202601010000" || update.NewVersion != "0.2.0-dev202601010000" {
 		t.Fatalf("install of the version that ran before ended as %+v", update)
 	}
 }
@@ -1439,9 +1451,9 @@ func TestDCFirmwareResultNamesTheVersionOfTheAnnouncement(t *testing.T) {
 	startDCFirmwareUpdate(t, dcFirmwareImage(500))
 	eventually(t, "the install", func() bool { return ext.count("UPD_APPLY") == 1 })
 	// Two version lines in one go: the first one is the result.
-	ext.reading("EXTVER;jetkvm-dc;0.4.0")
+	ext.reading("EXTVER;jetkvm-dc;0.2.0-dev202601020000")
 	ext.reading("EXTVER;jetkvm-dc;9.9.9")
-	if update := waitDCFirmwareUpdate(t); update.Phase != dcFirmwarePhaseDone || update.NewVersion != "0.4.0" {
+	if update := waitDCFirmwareUpdate(t); update.Phase != dcFirmwarePhaseDone || update.NewVersion != "0.2.0-dev202601020000" {
 		t.Fatalf("update ended as %+v", update)
 	}
 }
@@ -1763,7 +1775,7 @@ func TestDCInstallInterlockSurvivesARestartOfTheKVM(t *testing.T) {
 	t.Cleanup(func() { dcFirmwareInstallMarkerPath = original })
 	writeMarker := func(deadline time.Time) {
 		t.Helper()
-		data := fmt.Sprintf(`{"deadline":%d,"oldVersion":"0.3.0","bytesTotal":4321}`, deadline.Unix())
+		data := fmt.Sprintf(`{"deadline":%d,"oldVersion":"0.2.0-dev202601010000","bytesTotal":4321}`, deadline.Unix())
 		if err := os.WriteFile(marker, []byte(data), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -1798,7 +1810,7 @@ func TestDCInstallInterlockSurvivesARestartOfTheKVM(t *testing.T) {
 		ext := useFakeDCExtension(t, nil)
 
 		state := dcFirmwareState(t)
-		if state.Update == nil || state.Update.Phase != dcFirmwarePhaseApplying || state.Update.OldVersion != "0.3.0" || state.Update.BytesTotal != 4321 {
+		if state.Update == nil || state.Update.Phase != dcFirmwarePhaseApplying || state.Update.OldVersion != "0.2.0-dev202601010000" || state.Update.BytesTotal != 4321 {
 			t.Fatalf("state after the restart: %+v, update %+v", state, state.Update)
 		}
 		if err := setDCPowerState(true); !errors.Is(err, errDCFirmwareApplying) {
@@ -1817,9 +1829,9 @@ func TestDCInstallInterlockSurvivesARestartOfTheKVM(t *testing.T) {
 			t.Fatalf("the extension was written to during the install: %q", got)
 		}
 
-		ext.reading("EXTVER;jetkvm-dc;0.4.0")
+		ext.reading("EXTVER;jetkvm-dc;0.2.0-dev202601020000")
 		update := waitDCFirmwareUpdate(t)
-		if update.Phase != dcFirmwarePhaseDone || update.NewVersion != "0.4.0" || update.OldVersion != "0.3.0" {
+		if update.Phase != dcFirmwarePhaseDone || update.NewVersion != "0.2.0-dev202601020000" || update.OldVersion != "0.2.0-dev202601010000" {
 			t.Fatalf("install across the restart ended as %+v", update)
 		}
 		if exists() {
@@ -1889,7 +1901,8 @@ func TestDCFirmwareCancelStopsTheTransferAtOnce(t *testing.T) {
 	if err := rpcCancelDCFirmwareUpdate(); err != nil {
 		t.Fatal(err)
 	}
-	if err := rpcCancelDCFirmwareUpdate(); err != nil {
+	// The update may have ended by now, and then there is nothing to cancel.
+	if err := rpcCancelDCFirmwareUpdate(); err != nil && !strings.Contains(err.Error(), "no firmware update is running") {
 		t.Fatalf("a second cancel: %v", err)
 	}
 	update := waitDCFirmwareUpdate(t)
@@ -1967,7 +1980,7 @@ func TestDCFirmwareAbortIsRepeatedWhenTheExtensionDropsIt(t *testing.T) {
 
 func TestDCFirmwareStateIsUnknownWhenTheReadingsStop(t *testing.T) {
 	ext := useFakeDCExtension(t, nil)
-	if state := probeDCExtension(t, ext); state.Support != dcFirmwareSupportSupported || state.Version != "0.3.0" {
+	if state := probeDCExtension(t, ext); state.Support != dcFirmwareSupportSupported || state.Version != "0.2.0-dev202601010000" {
 		t.Fatalf("state with readings: %+v", state)
 	}
 	link := extPort.dcPower()

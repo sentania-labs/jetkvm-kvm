@@ -109,9 +109,6 @@ func (m *MQTTManager) publishDCValuesDiscovery(support string, stop <-chan struc
 		payload.Device = device
 		m.publishDiscovery(entity.component, entity.objectID, payload)
 	}
-	if support != dcValuesSupportSupported {
-		m.publishString(m.topic("dc", "values"), "", true)
-	}
 }
 
 func (m *MQTTManager) removeDCValuesDiscovery() {
@@ -120,8 +117,16 @@ func (m *MQTTManager) removeDCValuesDiscovery() {
 	}
 }
 
+const (
+	dcValuesSentValues  = "values"
+	dcValuesSentNothing = "nothing"
+	dcValuesSentRemoved = "removed"
+)
+
 // followDCValues publishes the state after a round, and the discovery entries
-// when the extension turned out to support the values, or not to.
+// when the extension turned out to support the values, or not to. Only the
+// goroutine that reads the values calls it, and the port waits for that one
+// when it closes, so nothing follows what dropDCValues removes.
 func (m *MQTTManager) followDCValues(state DCExtensionState, stop <-chan struct{}) {
 	if !m.IsConnected() {
 		return
@@ -139,4 +144,53 @@ func (m *MQTTManager) followDCValues(state DCExtensionState, stop <-chan struct{
 	default:
 	}
 	m.publishDCValues(state)
+}
+
+// publishDCValues publishes what the DC power extension measured and counted.
+// The topic is retained, so values that are not current any more are replaced
+// by nulls, and removed when the firmware has none.
+func (m *MQTTManager) publishDCValues(state DCExtensionState) {
+	send := dcValuesSentValues
+	if state.Values == nil {
+		send = dcValuesSentNothing
+		if state.Support == dcValuesSupportUnsupported || state.Support == dcValuesSupportIncompatible {
+			send = dcValuesSentRemoved
+		}
+	}
+	m.dcValuesMu.Lock()
+	repeated := send != dcValuesSentValues && send == m.dcValuesSent
+	m.dcValuesSent = send
+	m.dcValuesMu.Unlock()
+	if repeated {
+		return
+	}
+	switch send {
+	case dcValuesSentValues:
+		m.publish(m.topic("dc", "values"), state.Values, true)
+	case dcValuesSentNothing:
+		m.publish(m.topic("dc", "values"), &DCExtensionValues{}, true)
+	default:
+		m.publishString(m.topic("dc", "values"), "", true)
+	}
+}
+
+// dropDCValues removes the values from the broker once the DC power extension
+// is not the active one.
+func (m *MQTTManager) dropDCValues() {
+	if m.IsConnected() {
+		m.publishDCValues(DCExtensionState{Support: dcValuesSupportUnsupported})
+	}
+}
+
+// resumeDCValues brings the topic up to date after a connect: it may hold
+// anything from before.
+func (m *MQTTManager) resumeDCValues() {
+	m.dcValuesMu.Lock()
+	m.dcValuesSent = ""
+	m.dcValuesMu.Unlock()
+	if link := extPort.dcPower(); link != nil {
+		link.values.nudge()
+	} else if config.ActiveExtension != "dc-power" {
+		m.dropDCValues()
+	}
 }

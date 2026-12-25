@@ -88,6 +88,12 @@ type dcLinkTimeouts struct {
 	pollWaiting time.Duration
 	// quiet is how long the values are not asked for after a power command.
 	quiet time.Duration
+	// settle is how long the extension can be busy with a question about the
+	// values. A command that comes earlier may be lost without a word.
+	settle time.Duration
+	// recheck is the time between two looks whether a firmware that did not
+	// report values has been replaced by one that does.
+	recheck time.Duration
 	// stale is the age from which values no longer count as current.
 	stale time.Duration
 }
@@ -101,6 +107,8 @@ var dcLinkDefaultTimeouts = dcLinkTimeouts{
 	poll:        10 * time.Second,
 	pollWaiting: 2 * time.Second,
 	quiet:       500 * time.Millisecond,
+	settle:      600 * time.Millisecond,
+	recheck:     time.Minute,
 	stale:       time.Minute,
 }
 
@@ -303,13 +311,24 @@ type dcPowerLink struct {
 	midLine bool
 	// lastSent is when the last power command was written. Guarded by txMu.
 	lastSent time.Time
-	// urgent counts the power commands that wait for txMu.
+	// busyUntil is when the extension is done with the last question about
+	// the values at the latest. Guarded by txMu.
+	busyUntil time.Time
+	// powerOn is the last PWR_ON that was written. Guarded by txMu.
+	powerOn dcSentPowerOn
+	// urgent counts the commands that wait for txMu, all but the questions
+	// about the values, and hurry wakes a question that holds it.
 	urgent atomic.Int32
+	hurry  chan struct{}
 
 	values *dcValues
 
-	mu          sync.Mutex
-	waiter      chan string
+	mu     sync.Mutex
+	waiter chan string
+	// question is set while waiter belongs to a question about the values,
+	// and holds the starts of its replies. Lines that answer something else
+	// take no place in waiter.
+	question    []string
 	version     string
 	info        *dcUpdateInfo
 	probed      bool
@@ -334,14 +353,15 @@ func newDCPowerLink(port io.Writer, stop <-chan struct{}) *dcPowerLink {
 		markerPath: dcFirmwareInstallMarkerPath,
 		gate:       dcNoGate{},
 		values:     newDCValues(dcLinkDefaultTimeouts),
+		hurry:      make(chan struct{}, 1),
 	}
 }
 
 // handleLine takes a line the extension sent and reports whether it was a
 // version line or a reply to another command, and so not a reading.
 func (l *dcPowerLink) handleLine(line string) bool {
-	isVersion := strings.HasPrefix(line, "EXTVER;")
-	if !isVersion && !strings.HasPrefix(line, "UPD;") && !strings.HasPrefix(line, "STAT;") {
+	isVersion, isValue := strings.HasPrefix(line, "EXTVER;"), strings.HasPrefix(line, "STAT;")
+	if !isVersion && !isValue && !strings.HasPrefix(line, "UPD;") {
 		return false
 	}
 
@@ -354,7 +374,11 @@ func (l *dcPowerLink) handleLine(line string) bool {
 		}
 		l.version = version
 	}
-	if l.waiter != nil {
+	wanted := isValue == (l.question != nil)
+	if wanted && isValue {
+		wanted = hasAnyPrefix(line, l.question)
+	}
+	if l.waiter != nil && wanted {
 		select {
 		case l.waiter <- line:
 		default:
@@ -473,14 +497,14 @@ func (l *dcPowerLink) shutdown() {
 func (l *dcPowerLink) listen() chan string {
 	waiter := make(chan string, 8)
 	l.mu.Lock()
-	l.waiter = waiter
+	l.waiter, l.question = waiter, nil
 	l.mu.Unlock()
 	return waiter
 }
 
 func (l *dcPowerLink) unlisten() {
 	l.mu.Lock()
-	l.waiter = nil
+	l.waiter, l.question = nil, nil
 	l.mu.Unlock()
 }
 
@@ -570,20 +594,43 @@ func (l *dcPowerLink) await(waiter <-chan string, timeout time.Duration, cancel 
 	}
 }
 
+// claim takes txMu for a power or update command. A question about the values
+// that holds it lets go as soon as the extension is done with it, which is
+// after settle at the latest. The extension can take a command when claim
+// returns.
+func (l *dcPowerLink) claim() error {
+	l.urgent.Add(1)
+	select {
+	case l.hurry <- struct{}{}:
+	default:
+	}
+	l.txMu.Lock()
+	l.urgent.Add(-1)
+
+	if wait := time.Until(l.busyUntil); wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-l.stop:
+			l.txMu.Unlock()
+			return errSerialPortClosed
+		}
+	}
+	return nil
+}
+
 // exchange sends one command and waits for its reply. Nothing else is
 // written to the extension in between.
 func (l *dcPowerLink) exchange(command string, timeout time.Duration, cancel <-chan struct{}, accept func(line string) bool) (string, error) {
-	l.txMu.Lock()
+	if err := l.claim(); err != nil {
+		return "", err
+	}
 	defer l.txMu.Unlock()
 
 	if l.isApplying() {
 		return "", errDCFirmwareApplying
 	}
-	return l.converse(command, timeout, cancel, accept)
-}
-
-// converse writes a command and waits for its reply. The caller holds txMu.
-func (l *dcPowerLink) converse(command string, timeout time.Duration, cancel <-chan struct{}, accept func(line string) bool) (string, error) {
 	waiter := l.listen()
 	defer l.unlisten()
 	if err := l.writeLine(command); err != nil {
@@ -594,9 +641,9 @@ func (l *dcPowerLink) converse(command string, timeout time.Duration, cancel <-c
 
 // send writes a command that has no reply, such as PWR_ON.
 func (l *dcPowerLink) send(command string) error {
-	l.urgent.Add(1)
-	l.txMu.Lock()
-	l.urgent.Add(-1)
+	if err := l.claim(); err != nil {
+		return err
+	}
 	defer l.txMu.Unlock()
 
 	if l.isApplying() {
@@ -605,6 +652,9 @@ func (l *dcPowerLink) send(command string) error {
 	// The empty line ends whatever the extension may hold of a broken line.
 	err := l.writeLine("\n" + command)
 	l.lastSent = time.Now()
+	if command == "PWR_ON" && err == nil {
+		l.powerOn = dcSentPowerOn{count: l.powerOn.count + 1, at: l.lastSent}
+	}
 	l.values.nudge()
 	return err
 }
@@ -853,7 +903,9 @@ func (l *dcPowerLink) transfer(image []byte, cancel <-chan struct{}) (newVersion
 func (l *dcPowerLink) beginInstall(bytesTotal int) (chan string, error) {
 	l.gate.Lock()
 	defer l.gate.Unlock()
-	l.txMu.Lock()
+	if err := l.claim(); err != nil {
+		return nil, err
+	}
 	defer l.txMu.Unlock()
 
 	select {

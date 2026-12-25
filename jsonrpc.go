@@ -934,6 +934,9 @@ func rpcSetActiveExtension(extensionId string) error {
 
 	// Re-publish MQTT HA Discovery for the new extension
 	if mqttManager != nil {
+		if extensionId != "dc-power" {
+			mqttManager.dropDCValues()
+		}
 		mqttManager.republishHADiscovery()
 	}
 
