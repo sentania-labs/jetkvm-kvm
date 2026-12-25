@@ -12,6 +12,9 @@ export interface CloudEnrollmentState {
   expiresAt?: string;
   error?: string;
   screenSent?: boolean;
+  // A cloud that paired the device claims this enrollment itself. Its code is not one to
+  // type anywhere.
+  byPairing?: boolean;
 }
 
 // The cloud compares codes without case and without the dash. A code of the

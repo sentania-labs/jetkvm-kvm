@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ComponentType, useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
 import { isOnDevice } from "@/main";
@@ -6,6 +6,7 @@ import notifications from "@/notifications";
 import { cloudAdoptUrl } from "@/utils";
 import { Button } from "@components/Button";
 import { CloudEnrollment } from "@components/CloudEnrollment";
+import type { CloudPairing as CloudPairingBlock } from "@components/CloudPairing";
 import { ExtraCaSection } from "@components/ExtraCaSection";
 import { InputFieldWithLabel } from "@components/InputField";
 import { LinkCard, LinkCards } from "@components/LinkCard";
@@ -19,7 +20,12 @@ import { m } from "@localizations/messages.js";
 
 import { CloudState } from "./adopt";
 
-export default function SettingsAccessCloudRoute() {
+export default function SettingsAccessCloudRoute({
+  // Shows a pairing that a cloud started with this device. The router passes it in.
+  Pairing,
+}: {
+  Pairing?: ComponentType<Parameters<typeof CloudPairingBlock>[0]>;
+}) {
   const navigate = useNavigate();
   const { send } = useJsonRpc();
 
@@ -32,6 +38,9 @@ export default function SettingsAccessCloudRoute() {
   const [savedCloud, setSavedCloud] = useState({ apiUrl: "", appUrl: "" });
   const [enrolling, setEnrolling] = useState(false);
   const readingApproval = useRef(false);
+  const [pairing, setPairing] = useState(false);
+  // Counts the pairings that ended, each of which may have left an enrollment.
+  const [pairingsEnded, setPairingsEnded] = useState(0);
 
   const getCloudState = useCallback(
     (options?: { timeoutMs: number; done: () => void }) => {
@@ -69,6 +78,11 @@ export default function SettingsAccessCloudRoute() {
     if (readingApproval.current) return;
     readingApproval.current = true;
     getCloudState({ timeoutMs: 10_000, done: () => (readingApproval.current = false) });
+  }, [getCloudState]);
+
+  const onPairingEnded = useCallback(() => {
+    setPairingsEnded(ended => ended + 1);
+    getCloudState();
   }, [getCloudState]);
 
   const deregisterDevice = () => {
@@ -194,6 +208,8 @@ export default function SettingsAccessCloudRoute() {
         </SettingsSection>
       ) : (
         <>
+          {Pairing && <Pairing onPending={setPairing} onEnded={onPairingEnded} />}
+
           <LinkCards>
             <LinkCard
               onClick={() => onCloudAdoptClick(cloudApiUrl, cloudAppUrl)}
@@ -210,6 +226,8 @@ export default function SettingsAccessCloudRoute() {
             savedAppUrl={savedCloud.appUrl}
             onApproved={onEnrollmentApproved}
             onActive={setEnrolling}
+            blocked={pairing}
+            refreshOn={pairingsEnded}
           />
 
           <SettingsSection footer={securityNote}>

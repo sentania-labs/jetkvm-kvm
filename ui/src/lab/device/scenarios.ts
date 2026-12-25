@@ -1,5 +1,5 @@
 import { type ExtraCaFile, extraCaFile } from "./extraCa";
-import type { DeviceState } from "./state";
+import type { DeviceState, LabKvms } from "./state";
 
 const merge = (state: DeviceState, getter: string, patch: Record<string, unknown>) => {
   state.values[getter] = { ...(state.values[getter] as Record<string, unknown>), ...patch };
@@ -99,6 +99,38 @@ const firstRun = (state: DeviceState) => {
   });
 };
 
+// A rack of KVMs as "Add by address" finds it, in a range of a documentation network.
+const rack = (from: number, to: number, kind: (host: number) => LabKvms[string] | null) => {
+  const kvms: LabKvms = {};
+  for (let host = from; host <= to; host++) {
+    const kvm = kind(host);
+    if (kvm) kvms[`192.0.2.${host}`] = kvm;
+  }
+  return kvms;
+};
+
+const mixedRack: Record<number, LabKvms[string]["kind"] | null> = {
+  14: "adopted",
+  15: "code",
+  16: "code",
+  17: "new",
+  18: "new",
+  19: "code",
+  20: null,
+  22: "pending",
+  23: "unsupported",
+  24: null,
+  26: "code",
+  27: "new",
+  28: "new",
+  29: "adopted",
+  33: "code",
+  36: "code",
+  37: null,
+  39: "code",
+  41: null,
+};
+
 const lf = { label: "LF (\\n)", value: "\n" };
 
 const certificate = (state: DeviceState, cert: Record<string, unknown>) => {
@@ -192,6 +224,43 @@ export const scenarios: Record<string, (state: DeviceState) => void> = {
     state.values.getCloudEnrollmentState = {
       status: "failed",
       error: "the cloud already has this device",
+    };
+  },
+  "cloud-by-address-password": state => {
+    state.cloud.kvms = { "192.0.2.21": { kind: "password", password: "kvm-lab" } };
+  },
+  "cloud-by-address-code": state => {
+    state.cloud.kvms = { "192.0.2.22": { kind: "code" } };
+  },
+  "cloud-by-address-mixed": state => {
+    state.cloud.kvms = rack(10, 44, host => {
+      const kind = host in mixedRack ? mixedRack[host] : "password";
+      const password = host === 31 || host === 32 ? "rack-b-admin" : "kvm-lab";
+      return kind && { kind, password };
+    });
+  },
+  "cloud-by-address-new": state => {
+    state.cloud.kvms = rack(100, 131, () => ({ kind: "new" }));
+  },
+  "cloud-pairing-pending": state => {
+    state.values.getCloudPairingState = {
+      status: "pending",
+      code: "BKRT-MQXZ",
+      askedBy: "192.0.2.5",
+      expiresAt: new Date(Date.now() + 582_000).toISOString(),
+    };
+  },
+  // Paired before it was ever set up: the setup page asks over HTTP.
+  "cloud-pairing-setup": state => {
+    scenarios["not-set-up"](state);
+    scenarios["cloud-pairing-pending"](state);
+  },
+  "cloud-enroll-by-pairing": state => {
+    state.values.getCloudEnrollmentState = {
+      status: "pending",
+      byPairing: true,
+      userCode: "DFGH-JKLM",
+      expiresAt: new Date(Date.now() + 872_000).toISOString(),
     };
   },
   "cloud-no-lookup": state => {
