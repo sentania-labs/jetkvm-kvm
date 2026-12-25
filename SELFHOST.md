@@ -29,14 +29,15 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are nine: `0001` to `0007`, `0011` and `0012`. The numbers `0008`
-to `0010` were three USB reconnect patches, taken out again until there is
-more data on the fault they were written for; the numbers are not reused.
+Today there are ten: `0001` to `0007`, `0011`, `0012` and `0019`. The numbers
+`0008` to `0010` were three USB reconnect patches, taken out again until there
+is more data on the fault they were written for, and `0013` to `0018` are
+taken by patches that are not in yet; the numbers are not reused.
 `0002` needs `0001`, `0003` needs PR 1944 from `overlay-prs.txt`, `0004`
 needs `0003`, `0005` needs `0003` and `0004`, `0006` needs `0002`, `0003` and
-`0004`, `0007` needs `0006`, `0011` needs `0003`, `0004` and `0005`, and
-`0012` needs `0003`, `0004` and `0005`; apart from that each is droppable on
-its own.
+`0004`, `0007` needs `0006`, `0011` needs `0003`, `0004` and `0005`, `0012` needs `0003`, `0004` and `0005`, and `0019` needs `0001`, `0005`,
+`0006`, `0007`, `0011` and `0012` (it was cut on top of all of them);
+apart from that each is droppable on its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -213,6 +214,35 @@ return to the main screen on a dim display held, and the key press woke the
 computer's screen. The removal of the age text after that has not run on a
 device. It needs `0005` for the enrollment page it yields to, and `0003`
 and `0004`, whose code and tests it changes next to.
+
+`0019` lets a self-hosted cloud add this device when a signed-in user there
+names its address ("Add by address" in the cloud app). It needs the cloud API
+fork's patch `0006` with `ENROLLMENT_BY_ADDRESS=true`; without that nothing
+calls the new routes. The cloud calls `GET /cloud/pairing`,
+`POST /cloud/pairing/start` and `POST /cloud/pairing/complete` on the device's
+own web port and has to prove that the user may adopt the device: with the
+code that the device then shows on its display and web page, or with its local
+password. Only then the device stores the cloud's address and CA (added to the
+extra CA file of `0001`, nothing is removed) and requests its own enrollment
+from that cloud over TLS, as `0005` does; the cloud claims it at once.
+
+These routes answer without a login. Before proof they store nothing, and a
+device with a password shows nothing and tells only whether it is adopted or
+has something pending. Five wrong codes end a pairing, password guesses share
+the login's limit, and starts are limited to one in 30 seconds and ten an
+hour, also across restarts. The call from the cloud is plain HTTP unless the
+device serves TLS, so the code or the password crosses the local network in
+the clear. A device that was never set up can be added with the code and may
+get a local password in the same step; its setup page shows the code, so on
+such a device the code does not prove that someone stands at it (anyone on
+its network can already set such a device up). "Request enrollment" ends a
+pairing that nobody has proven. Adoption from the device's page and
+enrollment by user code work as before; an adoption that finds another cloud
+stored meanwhile answers 409 and stores nothing. Its end-to-end spec is
+`ui/e2e/enrollment-by-address.spec.ts`, read-only unless
+`JETKVM_ALLOW_PAIRING=1`; run it with `JETKVM_DEVICE_SSH=0` and without
+`BASELINE_BINARY_PATH` on a device in use. It has not run on a device or
+against a real cloud.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the
