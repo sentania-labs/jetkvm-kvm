@@ -922,10 +922,9 @@ func rpcSetActiveExtension(extensionId string) error {
 	if config.ActiveExtension == extensionId && extPort.active(extensionId) {
 		return nil
 	}
-	if link := extPort.dcPower(); link != nil && link.isApplying() {
-		return errDCFirmwareApplying
-	}
-	if err := extPort.activate(extensionId); err != nil {
+	if err := extPort.activate(extensionId); errors.Is(err, errDCFirmwareApplying) {
+		return err
+	} else if err != nil {
 		return fmt.Errorf("failed to open the serial port: %w", err)
 	}
 	config.ActiveExtension = extensionId
@@ -1740,7 +1739,7 @@ var rpcHandlers = map[string]RPCHandler{
 	"setDCRestoreState":          {Func: rpcSetDCRestoreState, Params: []string{"state"}},
 	"getDCFirmwareState":         {Func: rpcGetDCFirmwareState, Role: APIRoleView},
 	"uploadDCFirmwareChunk":      {Func: rpcUploadDCFirmwareChunk, Params: []string{"offset", "data"}, Role: APIRoleControl},
-	"startDCFirmwareUpdate":      {Func: rpcStartDCFirmwareUpdate, Role: APIRoleControl},
+	"startDCFirmwareUpdate":      {Func: rpcStartDCFirmwareUpdate, Params: []string{"size", "crc32"}, Role: APIRoleControl},
 	"cancelDCFirmwareUpdate":     {Func: rpcCancelDCFirmwareUpdate, Role: APIRoleControl},
 	"getActiveExtension":         {Func: rpcGetActiveExtension, Role: APIRoleView},
 	"setActiveExtension":         {Func: rpcSetActiveExtension, Params: []string{"extensionId"}},

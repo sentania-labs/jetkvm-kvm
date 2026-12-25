@@ -11,7 +11,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var errSerialPortClosed = errors.New("serial port is not open")
+var (
+	errSerialPortClosed = errors.New("serial port is not open")
+	errATXNotActive     = errors.New("the ATX power extension is not active")
+)
 
 type consoleSettings struct {
 	mode *serial.Mode
@@ -78,6 +81,12 @@ func (e *extensionPort) activate(extension string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	// While the DC power extension installs a firmware, its port stays as it
+	// is: nothing may be written to it and it is not closed.
+	if e.dc != nil && e.dc.isApplying() {
+		return errDCFirmwareApplying
+	}
+
 	previous, wasOpen := e.extension, e.port != nil
 	e.deactivate()
 
@@ -117,8 +126,11 @@ func (e *extensionPort) start(extension string) error {
 	case "dc-power":
 		registerDCMetrics()
 		link := newDCPowerLink(port, stop)
+		link.gate = &e.mu
+		link.resumeInstall()
 		e.dc = link
-		e.readerDone = startPortReader(func() { runDCControl(port, stop, link) })
+		publish := publishDCReading
+		e.readerDone = startPortReader(func() { runDCControl(port, stop, link, publish) })
 	case "serial-console":
 		e.broker = NewConsoleBroker(e.sink, e.settings.norm)
 		e.broker.Start()
@@ -148,6 +160,12 @@ func (e *extensionPort) deactivate() {
 		return
 	}
 	close(e.stop)
+	if e.dc != nil {
+		// Wait for a line that is being written, so that the port is not
+		// closed under it; with the stop channel closed no other follows.
+		e.dc.shutdown()
+		dropDCFirmwareUpload(nil)
+	}
 	if e.mux != nil {
 		e.mux.Close()
 		e.broker.Close()
@@ -171,13 +189,19 @@ func startPortReader(run func()) <-chan struct{} {
 	return done
 }
 
-func (e *extensionPort) write(data []byte) error {
+// writeATX writes a command for the ATX power extension. It reaches the port
+// only while that extension is the active one, so a command that was started
+// before a switch cannot end up at another extension.
+func (e *extensionPort) writeATX(data []byte) error {
 	e.mu.Lock()
-	port := e.port
+	port, extension := e.port, e.extension
 	e.mu.Unlock()
 
 	if port == nil {
 		return errSerialPortClosed
+	}
+	if extension != "atx-power" {
+		return errATXNotActive
 	}
 	_, err := port.Write(data)
 	return err

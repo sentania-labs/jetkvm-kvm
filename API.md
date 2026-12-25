@@ -323,7 +323,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 | `setATXPowerAction` | `action`: string |  |
 | `setDCPowerState` | `enabled`: boolean |  |
 | `setJigglerState` | `enabled`: boolean |  |
-| `startDCFirmwareUpdate` |  |  |
+| `startDCFirmwareUpdate` | `size`: number, `crc32`: string |  |
 | `startStorageDownload` | `url`: string, `filename`: string | object |
 | `unmountImage` |  |  |
 | `uploadDCFirmwareChunk` | `offset`: number, `data`: string | number |
