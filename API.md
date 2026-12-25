@@ -87,7 +87,7 @@ the readings while that extension is the active one:
 
 | `resolution` | Rows | Kept |
 |---|---|---|
-| `1s` | Each reading | One hour, in memory. A restart of the JetKVM clears it. |
+| `1s` | Each reading. If the extension sends more than two in a second, not all of them. | One hour, in memory. A restart of the JetKVM clears it. |
 | `10s` | The readings of 10 seconds | 30 days, on the JetKVM. New rows are written every 3 minutes. |
 
 `GET /api/dc-power/history` and the method `getDCPowerHistory` return them. The
@@ -141,18 +141,24 @@ All parameters are optional:
 - A time without readings has no row.
 - To get all rows, repeat the call with the `cursor` of the last answer while
   `more` is true. To get the new rows later, keep the cursor and use it again.
-  No row comes twice.
-- `missed` is true when rows after the cursor are not available any more, for
-  example because the cursor is too old, or because the JetKVM restarted and the
-  cursor is for `1s`.
+  No row comes twice, except when the JetKVM lost the stored rows that the cursor
+  belongs to. Then `missed` is true.
+- `missed` is true when rows after the cursor are not available any more, or may
+  be missing. Examples are a cursor that is too old, and a cursor for `1s` after a
+  restart of the JetKVM. The call then goes on with the rows that it has.
 - When `active` is false, the extension is not the active one, and there are no
   rows. The answer has the cursor of the request, and its other values have no
   meaning.
 - When `clockSet` is false, the JetKVM does not know the time yet. It keeps the
   readings and returns them when it does. If it does not get the time from the
-  network, but its clock has a possible time, it uses that time after 5 minutes.
+  network, but its clock has a possible time, it uses that time after 3 minutes.
+- A power cut loses the `10s` rows of up to 200 seconds. This is the same without
+  a time server. It loses more, up to one hour, while `clockSet` is false, or
+  when the clock jumps and the network has not given the time.
 - Rows are in the order in which they were recorded. After a correction of the
-  clock, the time of a row can be before the time of the row in front of it.
+  clock, the time of a row can be before the time of the row in front of it, or
+  the same. A row that was stored while the clock was wrong keeps that time, which
+  can be in the future.
 
 With `format=csv`, the answer has a header line and one line for each row. The
 response headers `X-History-Cursor`, `X-History-More`, `X-History-Missed`,

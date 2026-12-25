@@ -5,9 +5,17 @@ import { callJsonRpc, withRpcPage } from "./helpers";
 // The KVM keeps the readings of the DC power extension. These tests need a
 // device whose active extension is the DC power extension and sends readings;
 // without one they skip. They only read, and change nothing.
+//
+// The suite's global setup and teardown do change the device, whichever tests
+// are selected and also when these skip: with a device shell the teardown
+// deletes the configuration, and BASELINE_BINARY_PATH installs that app. On a
+// device in use, run this spec with JETKVM_DEVICE_SSH=0 and without
+// BASELINE_BINARY_PATH. It needs neither a shell nor that file.
 
 const SECOND_ROWS_WAIT_MS = 5_000;
 const BUCKET_MS = 10_000;
+// The most rows in one answer, whatever limit is asked for.
+const MAX_ROWS = 300;
 
 interface Row {
   time: number;
@@ -152,13 +160,26 @@ test.describe("DC power history", () => {
     });
   });
 
-  test("the server caps an answer and refuses a wrong query @dc-history", async ({ browser }) => {
+  test("the server keeps to the limit and refuses a wrong query @dc-history", async ({
+    browser,
+  }) => {
     await withRpcPage(browser, async page => {
-      const capped = await history(page, { resolution: "1s", limit: 1_000_000 });
-      expect(capped.rows.length).toBeLessThanOrEqual(300);
+      const two = await history(page, { resolution: "1s", limit: 2 });
+      expect(two.rows.length, "rows with limit 2").toBe(2);
+      expect(two.more).toBe(true);
       await expect(callJsonRpc(page, "getDCPowerHistory", { cursor: "x" })).rejects.toThrow(
         /cursor/,
       );
+    });
+  });
+
+  test("the server has a cap of its own @dc-history", async ({ browser }) => {
+    await withRpcPage(browser, async page => {
+      const all = await follow(page, { resolution: "1s" }, MAX_ROWS + 1);
+      test.skip(all.rows.length <= MAX_ROWS, "the cap shows after 5 minutes of readings");
+      const capped = await history(page, { resolution: "1s", limit: 1_000_000 });
+      expect(capped.rows.length).toBe(MAX_ROWS);
+      expect(capped.more).toBe(true);
     });
   });
 });

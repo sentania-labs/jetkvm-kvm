@@ -410,8 +410,11 @@ deletes the configuration, whichever tests were selected.
 The history of the DC power extension's readings uses `@dc-history`. Those
 tests only read. They skip unless the DC power extension is the active
 extension and sends readings, and the test of the stored buckets also needs the
-app to have run for more than 3 minutes. The remarks above about the global
-teardown apply to them too.
+app to have run for more than 3 minutes. The one of the row cap needs 5 minutes
+of readings. On a device in use, run them with `JETKVM_DEVICE_SSH=0` and without
+`BASELINE_BINARY_PATH`; they need neither. Otherwise the suite's global setup
+installs that app, or its global teardown deletes the configuration, also when
+the tests skip.
 
 Host suites require no-password access. If the device is protected, disable
 protection before running them; host-suite setup no longer deletes configuration
