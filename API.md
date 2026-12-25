@@ -348,6 +348,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 | `getDevModeState` |  | object |
 | `getDisplayRotation` |  | object |
 | `getDisplaySchedule` |  | object |
+| `getDisplayScreen` |  | object |
 | `getEDID` |  | string |
 | `getEDIDPresets` |  | object[] |
 | `getExtraHostnames` |  | string[] |

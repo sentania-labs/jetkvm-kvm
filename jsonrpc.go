@@ -360,6 +360,17 @@ func rpcGetDisplayRotation() (*DisplayRotationSettings, error) {
 	}, nil
 }
 
+// DisplayScreen is the screen that the built-in display shows.
+type DisplayScreen struct {
+	// Screen is the name the display has for it, for example "home_screen".
+	// It is empty while the display has not started.
+	Screen string `json:"screen"`
+}
+
+func rpcGetDisplayScreen() (*DisplayScreen, error) {
+	return &DisplayScreen{Screen: nativeInstance.UIGetCurrentScreen()}, nil
+}
+
 func rpcSetBacklightSettings(params BacklightSettings) error {
 	blConfig := params
 
@@ -1726,6 +1737,7 @@ var rpcHandlers = map[string]RPCHandler{
 	"factoryReset":               {Func: rpcFactoryReset},
 	"setDisplayRotation":         {Func: rpcSetDisplayRotation, Params: []string{"params"}},
 	"getDisplayRotation":         {Func: rpcGetDisplayRotation},
+	"getDisplayScreen":           {Func: rpcGetDisplayScreen},
 	"setBacklightSettings":       {Func: rpcSetBacklightSettings, Params: []string{"params"}},
 	"getBacklightSettings":       {Func: rpcGetBacklightSettings},
 	"setDisplaySchedule":         {Func: rpcSetDisplaySchedule, Params: []string{"params"}},
