@@ -29,14 +29,18 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are nine: `0001` to `0007`, `0011` and `0012`. The numbers `0008`
-to `0010` were three USB reconnect patches, taken out again until there is
-more data on the fault they were written for; the numbers are not reused.
+Today there are fifteen: `0001` to `0007`, `0011` to `0014`, `0016` to
+`0018` and `0020`. The numbers `0008` to `0010` were three USB reconnect patches, taken out
+again until there is more data on the fault they were written for, and `0015`
+is kept for the screen RPC that is not in yet; the numbers are not reused.
 `0002` needs `0001`, `0003` needs PR 1944 from `overlay-prs.txt`, `0004`
 needs `0003`, `0005` needs `0003` and `0004`, `0006` needs `0002`, `0003` and
-`0004`, `0007` needs `0006`, `0011` needs `0003`, `0004` and `0005`, and
-`0012` needs `0003`, `0004` and `0005`; apart from that each is droppable on
-its own.
+`0004`, `0007` needs `0006`, `0011` needs `0003`, `0004` and `0005`,
+`0012` needs `0003`, `0004` and `0005`, `0013` needs `0002` and `0006`
+(only because they change the same UI lab files), `0014` needs `0012`
+and `0005`, `0016` needs `0013`, `0012` and `0005` (the display's screens are
+numbered in that order), `0017` needs `0013` and `0016`, and `0018` needs
+`0017` and `0020`; apart from that each is droppable on its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -213,6 +217,89 @@ return to the main screen on a dim display held, and the key press woke the
 computer's screen. The removal of the age text after that has not run on a
 device. It needs `0005` for the enrollment page it yields to, and `0003`
 and `0004`, whose code and tests it changes next to.
+
+`0013` updates the firmware of the DC power extension from the KVM, over the
+serial link between the two, without a USB cable. The extension's section in
+the web UI shows its firmware version and takes a firmware file (`.upd`);
+"Update firmware" asks once, then shows the progress and the result with the
+old and the new version. A running update can be cancelled until the install
+starts. From then until the new firmware reports its version, or for 30
+seconds, power commands and a change of extension are refused and nothing is
+written to the serial port; the file
+`/userdata/jetkvm/dc_firmware_install.json` keeps that across a restart of
+the app and is removed afterwards. The file is checked on the KVM (header,
+size, CRC-32) before anything is sent, and the update starts only for the
+session or API token that uploaded it. ATX commands are now written only
+while the ATX extension is active. The RPCs are `getDCFirmwareState` (view
+role) and `uploadDCFirmwareChunk`, `startDCFirmwareUpdate` and
+`cancelDCFirmwareUpdate` (control role, as power control). It needs an
+extension firmware that answers `VERSION` and the `UPD_` commands; with the
+stock firmware the section shows the version as unknown or "Needs one update
+by USB first." and power control works as before. It is covered by Go tests
+against a simulated extension, UI unit tests and the end-to-end spec
+`ui/e2e/dc-extension-update.spec.ts` (tag `@dc-extension`; it needs the
+extension and, for the cases that install, `JETKVM_DC_FIRMWARE` with the file
+of the running version). On hardware it ran on one unit: 14 installs of the
+running version by a hand script, with no ping to the powered host lost, and
+the spec with 6 of 6 passing. One change is newer than those runs and is
+covered by Go tests only: unloading the extension now waits for a reading
+that is being published.
+
+`0014` lets a person read the console page of `0012`. A double tap on the
+picture zooms in at that place: the picture then shows a quarter of the
+captured frame each way (4 times), sampled from the frame with an area average
+and not scaled up from the still. A drag moves the part and the new still is taken when the finger
+lifts. A second double tap goes back to the whole screen. While zoomed a swipe
+does not leave the page and the rotation waits; the zoom ends when the display
+dims, when the page is left or another screen takes the display, and when no
+zoomed still comes. One tap still sends Escape, now half a second later, so
+that a double tap sends nothing. A zoom, a move and the way back each take a
+still at once and start the video at most once a second; a zoomed page that
+nobody touches takes none. It changes the native display code and the call
+between the app and the native process, so it needs the native library
+rebuilt, which the release build does. There is no setting and no new text.
+It has no end-to-end spec: nothing in the test suite can touch the display.
+It was tested with Go tests against a fake native interface and a fake clock,
+tests of the sampler on the build machine, and the display code run on the
+build machine with a pipe as the touch panel. The check on a device is by
+hand or with a script that writes touch events to the panel's input device.
+It has not run on a device. It needs `0012` for the page, and `0005` for the
+enrollment page that its tests let take the display from a zoomed page.
+
+`0016` adds one item to the display's menu while the DC power extension is the
+active extension: "Power off" while the output is on, "Power on" while it is
+off, held for 5 seconds like the reboot item. Nothing is sent unless one press
+stayed on the button the whole time (sliding off, a second finger, a lift and
+new press, a rotation, a dimmed display each give it up), and the command goes
+only to the extension the person saw, in the state they saw. It patches LVGL's
+touch reader at configure time to count lifts and new contacts
+(`internal/native/cgo/lvgl-evdev-contacts.patch`); what the reader reports is
+unchanged. Its screen test needs LVGL's source from a native build and skips
+without it. It has not run on a device: whether the touch panel lets a steady
+5 second hold through is the first thing to check there. It needs `0013` for
+the link to the extension, and `0012` and `0005` because the display's screens
+are numbered after theirs.
+
+`0017` reads what an extension firmware that answers `STAT_INFO` measures by
+itself (voltage range, highest current, sags, energy, load after power-on, how
+the last firmware install ended, why it started), shows it in the extension's
+panel with Clear, and exports it (`getDCExtensionValues`,
+`clearDCExtensionValues`, MQTT, `/metrics`). Support follows the answers, never
+the version string; a stock extension shows no values. A question about the
+values never delays a power command by more than 600 ms. Times are the KVM's
+and are lost with a restart of the app. Its end-to-end tests use `@dc-values`.
+It needs `0013`, whose link and panel it extends, and `0016`.
+
+`0020` fixes a data race in the time sync: whether the clock was set is read
+from other goroutines while the sync loop writes it. `0018` reads it that way,
+and so does the enrollment patch `0021`, which brings the same file.
+
+`0018` keeps the readings of the DC power extension: each one for an hour in
+memory, and 10 second buckets for 30 days in one file under `/userdata` (at
+most 12.9 MiB, written every 3 minutes). `GET /api/dc-power/history` and
+`getDCPowerHistory` return them. A factory reset removes the file. Its
+end-to-end tests use `@dc-history`. It needs `0017` (same documents and RPC
+table).
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the

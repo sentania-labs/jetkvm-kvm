@@ -1,0 +1,3232 @@
+From ce895bdd48fc64c40f60810e29d8291163575899 Mon Sep 17 00:00:00 2001
+From: overlay-build <overlay-build@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:47:31 -0600
+Subject: [PATCH] feat(dc-power): keep a history of the DC power extension's
+ readings
+
+The KVM keeps the readings of the DC power extension while it is the
+active extension, so that a client can ask what happened since a time.
+
+- Each reading for one hour, in memory (resolution 1s). A restart of the
+  app clears it.
+- Buckets of 10 seconds for 30 days, on the KVM (resolution 10s): the
+  number of readings, the output state and whether it changed, and
+  minimum, mean and maximum of voltage, current and power. One file of
+  52-byte records, at most 12.9 MiB, written every 3 minutes; a power cut
+  loses at most 200 seconds.
+- A bucket is written only with a time the KVM can trust: confirmed by
+  time sync, or a clock that ran for 3 minutes without a jump. Until then
+  up to one hour of buckets waits in memory.
+- GET /api/dc-power/history and the method getDCPowerHistory, View role,
+  with since, resolution, limit and a cursor; see API.md. A factory reset
+  removes the file. One process writes it (flock).
+
+It reads the "time is set" flag of internal/timesync from its own goroutine
+and needs patch 0020, which makes that read safe.
+---
+ API.md                                |  91 ++++-
+ DEVELOPMENT.md                        |  10 +
+ api_access.go                         |  17 +-
+ dc_history.go                         | 190 +++++++++++
+ dc_history_test.go                    | 237 +++++++++++++
+ internal/dchistory/query.go           | 298 +++++++++++++++++
+ internal/dchistory/recorder.go        | 419 +++++++++++++++++++++++
+ internal/dchistory/recorder_test.go   | 461 ++++++++++++++++++++++++++
+ internal/dchistory/regression_test.go | 278 ++++++++++++++++
+ internal/dchistory/store.go           | 308 +++++++++++++++++
+ internal/dchistory/store_test.go      | 392 ++++++++++++++++++++++
+ internal/dchistory/system_linux.go    |  27 ++
+ internal/dchistory/system_notlinux.go |  19 ++
+ jsonrpc.go                            |  26 +-
+ main.go                               |   2 +
+ serial.go                             |   1 +
+ ui/e2e/dc-history.spec.ts             | 185 +++++++++++
+ web.go                                |   1 +
+ 18 files changed, 2947 insertions(+), 15 deletions(-)
+ create mode 100644 dc_history.go
+ create mode 100644 dc_history_test.go
+ create mode 100644 internal/dchistory/query.go
+ create mode 100644 internal/dchistory/recorder.go
+ create mode 100644 internal/dchistory/recorder_test.go
+ create mode 100644 internal/dchistory/regression_test.go
+ create mode 100644 internal/dchistory/store.go
+ create mode 100644 internal/dchistory/store_test.go
+ create mode 100644 internal/dchistory/system_linux.go
+ create mode 100644 internal/dchistory/system_notlinux.go
+ create mode 100644 ui/e2e/dc-history.spec.ts
+
+diff --git a/API.md b/API.md
+index 52d0bdd7..0445ebc3 100644
+--- a/API.md
++++ b/API.md
+@@ -8,6 +8,7 @@ switch the power, mount disk images, and change settings.
+ |---|---|
+ | `POST /api/rpc` | Call the methods of the web UI from your own code. |
+ | `GET /api/screenshot` | Get the screen of the connected computer as a JPEG image. |
++| `GET /api/dc-power/history` | Get the past readings of the DC Power Control extension as JSON or CSV. |
+ | `POST /api/mcp` | Connect an AI agent through the Model Context Protocol (MCP). |
+ 
+ All endpoints use the same tokens, roles, and rules.
+@@ -79,6 +80,91 @@ OS Services. A release of OS Services that cannot send screenshots also gives
+ status 503. To get screenshots in that case, turn off **Video** in the OS
+ Services settings.
+ 
++## Get the DC power history
++
++The DC Power Control extension sends one reading each second. The JetKVM keeps
++the readings while that extension is the active one:
++
++| `resolution` | Rows | Kept |
++|---|---|---|
++| `1s` | Each reading. If the extension sends more than two in a second, not all of them. | One hour, in memory. A restart of the JetKVM clears it. |
++| `10s` | The readings of 10 seconds | 30 days, on the JetKVM. New rows are written every 3 minutes. |
++
++`GET /api/dc-power/history` and the method `getDCPowerHistory` return them. The
++call needs the View role.
++
++```sh
++curl "http://jetkvm.local/api/dc-power/history?resolution=10s&limit=1" \
++  -H "Authorization: Bearer $JETKVM_TOKEN"
++```
++
++```json
++{
++  "active": true,
++  "clockSet": true,
++  "resolution": "10s",
++  "from": 1780315200000,
++  "to": 1780315210000,
++  "rows": [
++    {
++      "time": 1780315200000,
++      "readings": 10,
++      "isOn": true,
++      "changed": false,
++      "mV": [19480, 19502, 19530],
++      "mA": [1010, 1184, 1420],
++      "mW": [19675, 23090, 27733]
++    }
++  ],
++  "more": true,
++  "missed": false,
++  "cursor": "10s.0.1.1780315200000.8640.0"
++}
++```
++
++All parameters are optional:
++
++| Parameter | Use |
++|---|---|
++| `since` | Return the rows from this time on. Without it, the call returns all rows. |
++| `resolution` | `1s`, `10s`, or `auto`. `auto` is the default. It selects `1s` when `since` is in the last hour, and `10s` for all other calls. |
++| `limit` | The maximum number of rows. One answer has at most 5000 rows, and at most 300 rows with `getDCPowerHistory`. |
++| `cursor` | The `cursor` of the answer before this one. The call returns the rows after it, and does not use `since`. |
++| `format` | `json` or `csv`. Only for `GET`. |
++
++- All times are Unix times in milliseconds. `from` and `to` are the time that the
++  rows of the answer cover. They are 0 when there are no rows.
++- `mV`, `mA`, and `mW` have the minimum, the average, and the maximum. `isOn` is
++  the state of the output at the last reading of the row, and `changed` is true
++  when the output changed between the readings of the row. A `1s` row also has
++  `restoreState`.
++- A time without readings has no row.
++- To get all rows, repeat the call with the `cursor` of the last answer while
++  `more` is true. To get the new rows later, keep the cursor and use it again.
++  No row comes twice, except when the JetKVM lost the stored rows that the cursor
++  belongs to. Then `missed` is true.
++- `missed` is true when rows after the cursor are not available any more, or may
++  be missing. Examples are a cursor that is too old, and a cursor for `1s` after a
++  restart of the JetKVM. The call then goes on with the rows that it has.
++- When `active` is false, the extension is not the active one, and there are no
++  rows. The answer has the cursor of the request, and its other values have no
++  meaning.
++- When `clockSet` is false, the JetKVM does not know the time yet. It keeps the
++  readings and returns them when it does. If it does not get the time from the
++  network, but its clock has a possible time, it uses that time after 3 minutes.
++- A power cut loses the `10s` rows of up to 200 seconds. This is the same without
++  a time server. It loses more, up to one hour, while `clockSet` is false, or
++  when the clock jumps and the network has not given the time.
++- Rows are in the order in which they were recorded. After a correction of the
++  clock, the time of a row can be before the time of the row in front of it, or
++  the same. A row that was stored while the clock was wrong keeps that time, which
++  can be in the future.
++
++With `format=csv`, the answer has a header line and one line for each row. The
++response headers `X-History-Cursor`, `X-History-More`, `X-History-Missed`,
++`X-History-Active`, `X-History-Clock-Set`, `X-History-Resolution`,
++`X-History-From`, and `X-History-To` have the other values.
++
+ ## Connect an AI agent
+ 
+ `/api/mcp` is an MCP server with the Streamable HTTP transport. An agent can see
+@@ -196,14 +282,14 @@ says what to do.
+ | HTTP status | Code | Cause |
+ |---|---|---|
+ | 400 | -32700 | The body is not one JSON-RPC request object. |
+-| 400 | -32602 | A parameter of `/api/screenshot` is not valid. |
++| 400 | -32602 | A parameter of `/api/screenshot` or `/api/dc-power/history` is not valid. |
+ | 401 | -32001 | The token is missing, not valid, revoked, or expired. |
+ | 403 | -32002 | The role of the token does not include the method. |
+ | 403 | -32004 | API access is off. |
+ | 409 | -32005 | A person is using the keyboard or mouse, or has control of them. |
+ | 200 | -32601 | The method does not exist. |
+ | 200 | -32603 | The method failed. The cause is in `data`. |
+-| 503 | -32603 | No screenshot is available. The message gives the cause. |
++| 503 | -32603 | No screenshot is available, or the DC power history cannot be read. The message gives the cause. |
+ 
+ While the JetKVM has no password, it answers only to its IP addresses, its
+ hostname (also with `.local` and with its DNS domain), its Tailscale and
+@@ -292,6 +378,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
+ | `getActiveExtension` |  | string |
+ | `getDCExtensionValues` |  | object |
+ | `getDCFirmwareState` |  | object |
++| `getDCPowerHistory` | `since?`: number, `resolution?`: string, `limit?`: number, `cursor?`: string | object |
+ | `getDCPowerState` |  | object |
+ | `getDeviceCapabilities` |  | string[] |
+ | `getDeviceID` |  | string |
+diff --git a/DEVELOPMENT.md b/DEVELOPMENT.md
+index 8a25869a..00672362 100644
+--- a/DEVELOPMENT.md
++++ b/DEVELOPMENT.md
+@@ -105,6 +105,7 @@ tail -f /userdata/jetkvm/last.log
+ ├── cmd/                      # Command line main
+ ├── internal/                 # Internal Go packages
+ │   ├── confparser/           # Configuration file implementation
++│   ├── dchistory/            # Past readings of the DC power extension
+ │   ├── hidrpc/               # HIDRPC implementation for HID devices (keyboard, mouse, etc.)
+ │   ├── keyboard/             # Keyboard layouts (layouts/*.json) and macro key codes
+ │   ├── logging/              # Logging implementation
+@@ -414,6 +415,15 @@ cannot be undone. Run them with `JETKVM_DEVICE_SSH=0` and without
+ `BASELINE_BINARY_PATH` on a device in use: with a device shell the global
+ teardown deletes the configuration, also when every test skips.
+ 
++The history of the DC power extension's readings uses `@dc-history`. Those
++tests only read. They skip unless the DC power extension is the active
++extension and sends readings, and the test of the stored buckets also needs the
++app to have run for more than 3 minutes. The one of the row cap needs 5 minutes
++of readings. On a device in use, run them with `JETKVM_DEVICE_SSH=0` and without
++`BASELINE_BINARY_PATH`; they need neither. Otherwise the suite's global setup
++installs that app, or its global teardown deletes the configuration, also when
++the tests skip.
++
+ Host suites require no-password access. If the device is protected, disable
+ protection before running them; host-suite setup no longer deletes configuration
+ through SSH. Browser authentication helpers accept `JETKVM_PASSWORD` for an
+diff --git a/api_access.go b/api_access.go
+index e2b7a181..a4c49b1f 100644
+--- a/api_access.go
++++ b/api_access.go
+@@ -477,16 +477,23 @@ func executeTokenKeyboardMacro(token *APIToken, macro []hidrpc.KeyboardMacroStep
+ 	return run.execute(nil, macro)
+ }
+ 
++func apiRoleError(token *APIToken, method string, need APIRole) *apiError {
++	if token.Role.allows(need) {
++		return nil
++	}
++	if need == APIRoleWebUI {
++		return &apiError{Status: http.StatusForbidden, Code: apiErrForbidden, Message: fmt.Sprintf("The method %s works only in the JetKVM web UI.", method)}
++	}
++	return &apiError{Status: http.StatusForbidden, Code: apiErrForbidden, Message: fmt.Sprintf("The method %s needs the %s role. The token %q has the %s role.", method, need, token.Name, token.Role)}
++}
++
+ func callAPIMethod(token *APIToken, method string, params map[string]any) (any, *apiError) {
+ 	handler, ok := rpcHandlers[method]
+ 	if !ok {
+ 		return nil, &apiError{Status: http.StatusOK, Code: -32601, Message: "Method not found"}
+ 	}
+-	if need := handler.role(); !token.Role.allows(need) {
+-		if need == APIRoleWebUI {
+-			return nil, &apiError{Status: http.StatusForbidden, Code: apiErrForbidden, Message: fmt.Sprintf("The method %s works only in the JetKVM web UI.", method)}
+-		}
+-		return nil, &apiError{Status: http.StatusForbidden, Code: apiErrForbidden, Message: fmt.Sprintf("The method %s needs the %s role. The token %q has the %s role.", method, need, token.Name, token.Role)}
++	if apiErr := apiRoleError(token, method, handler.role()); apiErr != nil {
++		return nil, apiErr
+ 	}
+ 	if handler.Input {
+ 		if apiErr := apiInputError(token); apiErr != nil {
+diff --git a/dc_history.go b/dc_history.go
+new file mode 100644
+index 00000000..97c81d60
+--- /dev/null
++++ b/dc_history.go
+@@ -0,0 +1,190 @@
++package kvm
++
++import (
++	"encoding/csv"
++	"errors"
++	"net/http"
++	"strconv"
++	"sync/atomic"
++	"time"
++
++	"github.com/gin-gonic/gin"
++
++	"github.com/jetkvm/kvm/internal/dchistory"
++)
++
++const (
++	dcHistoryPath = "/userdata/jetkvm/dc_history.v1"
++
++	// An answer through the web UI's data channel must fit in one message of
++	// 64 KB, so it has fewer rows than one over HTTP.
++	dcHistoryRPCRows  = 300
++	dcHistoryHTTPRows = 5000
++)
++
++// dcHistory is nil until initDCHistory has run.
++var dcHistory atomic.Pointer[dchistory.Recorder]
++
++func initDCHistory() {
++	recorder := dchistory.New(dchistory.Options{
++		Path:     dcHistoryPath,
++		Clock:    dchistory.SystemClock(),
++		Earliest: earliestClock(builtTimestamp),
++		Synced:   func() bool { return timeSync != nil && timeSync.IsSyncSuccess() },
++		Logger:   serialLogger,
++	})
++	dcHistory.Store(recorder)
++	go recorder.Run(nil)
++}
++
++// earliestClock is the time before which the clock cannot be set: that of the
++// build.
++func earliestClock(built string) time.Time {
++	earliest := time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC)
++	if seconds, err := strconv.ParseInt(built, 10, 64); err == nil && seconds > earliest.Unix() {
++		return time.Unix(seconds, 0)
++	}
++	return earliest
++}
++
++func closeDCHistory() {
++	if recorder := dcHistory.Load(); recorder != nil {
++		recorder.Close()
++	}
++}
++
++// discardDCHistory deletes the history and ends the recording, so that nothing
++// from before a factory reset is written after it.
++func discardDCHistory() error {
++	if recorder := dcHistory.Swap(nil); recorder != nil {
++		return recorder.Discard()
++	}
++	return nil
++}
++
++// recordDCHistory runs on the serial reader, for each reading.
++func recordDCHistory(on bool, restoreState int, milliVolts, milliAmps, milliWatts float64) {
++	if recorder := dcHistory.Load(); recorder != nil {
++		recorder.Record(dchistory.Reading{
++			On: on, RestoreState: restoreState,
++			MilliVolts: milliVolts, MilliAmps: milliAmps, MilliWatts: milliWatts,
++		})
++	}
++}
++
++// DCPowerHistory is a page of the history of the DC power extension.
++type DCPowerHistory struct {
++	// Active tells if the DC power extension is the active one. If not, the
++	// page has no rows.
++	Active bool `json:"active"`
++	dchistory.Page
++}
++
++func queryDCHistory(query dchistory.Query) (*DCPowerHistory, error) {
++	recorder := dcHistory.Load()
++	if recorder == nil || !extPort.active("dc-power") {
++		return &DCPowerHistory{Page: dchistory.Page{
++			Resolution: query.Resolution, Rows: []dchistory.Row{}, Cursor: query.Cursor,
++		}}, nil
++	}
++	page, err := recorder.Query(query)
++	if err != nil {
++		return nil, err
++	}
++	return &DCPowerHistory{Active: true, Page: *page}, nil
++}
++
++func rpcGetDCPowerHistory(since int64, resolution string, limit int, cursor string) (*DCPowerHistory, error) {
++	return queryDCHistory(dchistory.Query{
++		Since: since, Resolution: resolution, Limit: limit, Cursor: cursor, MaxRows: dcHistoryRPCRows,
++	})
++}
++
++func handleAPIDCPowerHistory(c *gin.Context) {
++	token, apiErr := authenticateAPIToken(c.GetHeader("Authorization"))
++	if apiErr == nil {
++		apiErr = apiRoleError(token, "getDCPowerHistory", rpcHandlers["getDCPowerHistory"].role())
++	}
++	if apiErr != nil {
++		writeAPIError(c, nil, apiErr)
++		return
++	}
++	badRequest := func(message string) {
++		writeAPIError(c, nil, &apiError{Status: http.StatusBadRequest, Code: -32602, Message: message})
++	}
++
++	query := dchistory.Query{Resolution: c.Query("resolution"), Cursor: c.Query("cursor"), MaxRows: dcHistoryHTTPRows}
++	var err error
++	if raw := c.Query("since"); raw != "" {
++		if query.Since, err = strconv.ParseInt(raw, 10, 64); err != nil {
++			badRequest("since must be a Unix time in milliseconds")
++			return
++		}
++	}
++	if raw := c.Query("limit"); raw != "" {
++		if query.Limit, err = strconv.Atoi(raw); err != nil {
++			badRequest("limit must be a number")
++			return
++		}
++	}
++	format := c.DefaultQuery("format", "json")
++	if format != "json" && format != "csv" {
++		badRequest("format must be json or csv")
++		return
++	}
++
++	history, err := queryDCHistory(query)
++	if errors.Is(err, dchistory.ErrBadQuery) {
++		badRequest(err.Error())
++		return
++	}
++	if err != nil {
++		apiLogger.Warn().Err(err).Str("token", token.Name).Msg("DC power history failed")
++		writeAPIError(c, nil, &apiError{Status: http.StatusServiceUnavailable, Code: -32603, Message: err.Error()})
++		return
++	}
++	c.Header("Cache-Control", "no-store")
++	if format == "csv" {
++		writeDCHistoryCSV(c, history)
++		return
++	}
++	c.JSON(http.StatusOK, history)
++}
++
++func writeDCHistoryCSV(c *gin.Context, history *DCPowerHistory) {
++	c.Header("X-History-Active", strconv.FormatBool(history.Active))
++	c.Header("X-History-Clock-Set", strconv.FormatBool(history.ClockSet))
++	c.Header("X-History-Resolution", history.Resolution)
++	c.Header("X-History-From", strconv.FormatInt(history.From, 10))
++	c.Header("X-History-To", strconv.FormatInt(history.To, 10))
++	c.Header("X-History-More", strconv.FormatBool(history.More))
++	c.Header("X-History-Missed", strconv.FormatBool(history.Missed))
++	c.Header("X-History-Cursor", history.Cursor)
++	c.Header("Content-Type", "text/csv; charset=utf-8")
++	c.Status(http.StatusOK)
++
++	// A write only fails when the client has gone.
++	out := csv.NewWriter(c.Writer)
++	_ = out.Write([]string{
++		"time", "readings", "isOn", "changed",
++		"mV_min", "mV_avg", "mV_max", "mA_min", "mA_avg", "mA_max", "mW_min", "mW_avg", "mW_max",
++		"restoreState",
++	})
++	for _, row := range history.Rows {
++		line := []string{
++			strconv.FormatInt(row.Time, 10), strconv.Itoa(row.Readings),
++			strconv.FormatBool(row.On), strconv.FormatBool(row.Changed),
++		}
++		for _, values := range []dchistory.Values{row.MilliVolts, row.MilliAmps, row.MilliWatts} {
++			for _, v := range values {
++				line = append(line, strconv.Itoa(int(v)))
++			}
++		}
++		restore := ""
++		if row.RestoreState != nil {
++			restore = strconv.Itoa(int(*row.RestoreState))
++		}
++		_ = out.Write(append(line, restore))
++	}
++	out.Flush()
++}
+diff --git a/dc_history_test.go b/dc_history_test.go
+new file mode 100644
+index 00000000..f42cd9d1
+--- /dev/null
++++ b/dc_history_test.go
+@@ -0,0 +1,237 @@
++package kvm
++
++import (
++	"encoding/csv"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/jetkvm/kvm/internal/dchistory"
++)
++
++var dcHistoryTestStart = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC).UnixMilli()
++
++// dcHistoryTestPath is the file of the last history that a test made.
++var dcHistoryTestPath string
++
++// useDCHistory gives the KVM an empty history. Its clock stands still until
++// the test moves it, in milliseconds.
++func useDCHistory(t *testing.T) (*dchistory.Recorder, *atomic.Int64) {
++	t.Helper()
++	var elapsed atomic.Int64
++	dcHistoryTestPath = filepath.Join(t.TempDir(), "history")
++	recorder := dchistory.New(dchistory.Options{
++		Path:   dcHistoryTestPath,
++		Clock:  func() (int64, int64) { return dcHistoryTestStart + elapsed.Load(), elapsed.Load() },
++		Synced: func() bool { return true },
++		Logger: serialLogger,
++	})
++	previous := dcHistory.Swap(recorder)
++	t.Cleanup(func() {
++		dcHistory.Store(previous)
++		recorder.Close()
++	})
++	return recorder, &elapsed
++}
++
++func recentDCHistory(t *testing.T, cursor string) *DCPowerHistory {
++	t.Helper()
++	history, err := rpcGetDCPowerHistory(0, "", 0, cursor)
++	if cursor == "" {
++		history, err = rpcGetDCPowerHistory(0, dchistory.ResolutionSecond, 0, "")
++	}
++	if err != nil {
++		t.Fatal(err)
++	}
++	return history
++}
++
++func TestDCHistoryRecordsTheExtension(t *testing.T) {
++	_, elapsed := useDCHistory(t)
++
++	if history := recentDCHistory(t, ""); history.Active || len(history.Rows) != 0 {
++		t.Fatalf("without the extension: %+v", history)
++	}
++
++	ext := useFakeDCExtension(t, func(x *fakeDCExtension) { x.updatable, x.answersVersion = false, false })
++	ext.reading("1;19420.40;1094.73;21279.60;1")
++	eventually(t, "the first reading", func() bool { return len(recentDCHistory(t, "").Rows) == 1 })
++	elapsed.Add(1000)
++	ext.reading("0;19430;0;0")
++	eventually(t, "the second reading", func() bool { return len(recentDCHistory(t, "").Rows) == 2 })
++
++	history := recentDCHistory(t, "")
++	got, err := json.Marshal(history.Rows)
++	if err != nil {
++		t.Fatal(err)
++	}
++	want := fmt.Sprintf(`[{"time":%d,"readings":1,"isOn":true,"changed":false,"mV":[19420,19420,19420],"mA":[1095,1095,1095],"mW":[21280,21280,21280],"restoreState":1},`+
++		`{"time":%d,"readings":1,"isOn":false,"changed":false,"mV":[19430,19430,19430],"mA":[0,0,0],"mW":[0,0,0],"restoreState":-1}]`,
++		dcHistoryTestStart, dcHistoryTestStart+1000)
++	if string(got) != want || !history.Active {
++		t.Fatalf("got  %s\nwant %s", got, want)
++	}
++
++	// Another extension: no rows, but the client keeps its place.
++	if err := extPort.activate(""); err != nil {
++		t.Fatal(err)
++	}
++	inactive := recentDCHistory(t, history.Cursor)
++	if inactive.Active || len(inactive.Rows) != 0 || inactive.Cursor != history.Cursor {
++		t.Fatalf("with the extension inactive: %+v", inactive)
++	}
++}
++
++func (at *apiAccessTest) dcHistory(token, query string) *httptest.ResponseRecorder {
++	at.t.Helper()
++	req := httptest.NewRequest(http.MethodGet, "/api/dc-power/history?"+query, nil)
++	if token != "" {
++		req.Header.Set("Authorization", "Bearer "+token)
++	}
++	rec := httptest.NewRecorder()
++	at.router.ServeHTTP(rec, req)
++	return rec
++}
++
++func TestDCHistoryOverHTTP(t *testing.T) {
++	at := setupAPIAccessTest(t)
++	recorder, elapsed := useDCHistory(t)
++	useFakeDCExtension(t, func(x *fakeDCExtension) { x.updatable, x.answersVersion = false, false })
++	for i := range 1000 {
++		recorder.Record(dchistory.Reading{On: true, RestoreState: 1, MilliVolts: 20000, MilliAmps: 5000, MilliWatts: float64(100_000 + i)})
++		elapsed.Add(1000)
++	}
++	recorder.Flush()
++	view := at.token("view", 0)
++
++	var history DCPowerHistory
++	rec := at.dcHistory(view, "resolution=10s&limit=60")
++	if err := json.Unmarshal(rec.Body.Bytes(), &history); err != nil || rec.Code != http.StatusOK {
++		t.Fatalf("%d %v: %s", rec.Code, err, rec.Body)
++	}
++	if len(history.Rows) != 60 || !history.More || !history.Active || !history.ClockSet ||
++		history.From != dcHistoryTestStart || history.To != dcHistoryTestStart+600_000 {
++		t.Fatalf("wrong page: %d rows, %+v", len(history.Rows), history)
++	}
++
++	rec = at.dcHistory(view, "format=csv&cursor="+history.Cursor)
++	lines, err := csv.NewReader(rec.Body).ReadAll()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(lines) != 41 || rec.Header().Get("X-History-More") != "false" || rec.Header().Get("X-History-Cursor") == "" {
++		t.Fatalf("%d lines, headers %v", len(lines), rec.Header())
++	}
++	wantLine := fmt.Sprintf("%d,10,true,false,20000,20000,20000,5000,5000,5000,100600,100605,100609,", dcHistoryTestStart+600_000)
++	if got := strings.Join(lines[1], ","); got != wantLine {
++		t.Fatalf("got  %s\nwant %s", got, wantLine)
++	}
++
++	for _, query := range []string{"since=yesterday", "since=-1", "limit=x", "limit=-1", "resolution=1m", "cursor=x", "format=xml"} {
++		if rec := at.dcHistory(view, query); rec.Code != http.StatusBadRequest {
++			t.Errorf("%s: status %d", query, rec.Code)
++		}
++	}
++	if rec := at.dcHistory(view, "resolution=1s&limit=100000"); strings.Count(rec.Body.String(), `"time"`) != 1000 {
++		t.Error("the readings are not all in one answer")
++	}
++}
++
++// An answer to the web UI is one message, which may not be larger than 64 KB.
++func TestDCHistoryAnswerFitsTheDataChannel(t *testing.T) {
++	recorder, elapsed := useDCHistory(t)
++	useFakeDCExtension(t, func(x *fakeDCExtension) { x.updatable, x.answersVersion = false, false })
++	for range 1000 {
++		recorder.Record(dchistory.Reading{RestoreState: -1, MilliVolts: 20000, MilliAmps: -5000, MilliWatts: -100_000})
++		elapsed.Add(1000)
++	}
++	history := recentDCHistory(t, "")
++	raw, err := json.Marshal(JSONRPCResponse{JSONRPC: "2.0", Result: history, ID: "00000000-0000-0000-0000-000000000000"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(history.Rows) != dcHistoryRPCRows || !history.More || len(raw) > 65535 {
++		t.Fatalf("%d rows in %d bytes, more %v", len(history.Rows), len(raw), history.More)
++	}
++}
++
++func TestDCHistoryNeedsTheRoleOfTheReadings(t *testing.T) {
++	at := setupAPIAccessTest(t)
++	if history, state := rpcHandlers["getDCPowerHistory"].role(), rpcHandlers["getDCPowerState"].role(); history != state || history != APIRoleView {
++		t.Fatalf("the history needs %s, the readings %s", history, state)
++	}
++	if rec := at.dcHistory("", ""); rec.Code != http.StatusUnauthorized {
++		t.Errorf("without a token: status %d", rec.Code)
++	}
++	view := at.token("view", 0)
++	if rec := at.dcHistory(view, ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"active":false`) {
++		t.Errorf("view token: status %d, %s", rec.Code, rec.Body)
++	}
++	if response := at.call("Bearer "+view, "getDCPowerHistory"); response.status != http.StatusOK || response.Error.Code != 0 {
++		t.Errorf("view token over RPC: %+v", response)
++	}
++
++	// The route has no rule of its own: it follows the method.
++	handler := rpcHandlers["getDCPowerHistory"]
++	handler.Role = APIRoleControl
++	rpcHandlers["getDCPowerHistory"] = handler
++	if rec := at.dcHistory(view, ""); rec.Code != http.StatusForbidden {
++		t.Errorf("a role that is too low: status %d", rec.Code)
++	}
++	config.APIAccess.Enabled = false
++	if rec := at.dcHistory(view, ""); rec.Code != http.StatusForbidden {
++		t.Errorf("API access off: status %d", rec.Code)
++	}
++}
++
++func TestEarliestClock(t *testing.T) {
++	fallback := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
++	for built, want := range map[string]int64{"": fallback, "x": fallback, "5": fallback, "1780000000": 1780000000} {
++		if got := earliestClock(built).Unix(); got != want {
++			t.Errorf("built %q: %d, want %d", built, got, want)
++		}
++	}
++}
++
++// Nothing from before a factory reset may come back in the seconds until the
++// reboot, by a query or by the recorder.
++func TestFactoryResetEndsTheDCHistory(t *testing.T) {
++	previous := factoryResetPaths
++	t.Cleanup(func() { factoryResetPaths = previous })
++
++	for _, flushed := range []bool{false, true} {
++		recorder, elapsed := useDCHistory(t)
++		useFakeDCExtension(t, func(x *fakeDCExtension) { x.updatable, x.answersVersion = false, false })
++		path := dcHistoryTestPath
++		factoryResetPaths = []string{path}
++		for range 10 {
++			recordDCHistory(true, 1, 20000, 5000, 100_000)
++			elapsed.Add(1000)
++		}
++		if flushed {
++			recorder.Flush()
++		}
++		if errs := removeUserData(); len(errs) > 0 {
++			t.Fatal(errs)
++		}
++		recordDCHistory(true, 1, 20000, 5000, 100_000)
++		history, err := rpcGetDCPowerHistory(0, dchistory.ResolutionBucket, 0, "")
++		if err != nil || len(history.Rows) != 0 {
++			t.Fatalf("after the reset: %v, %+v", err, history)
++		}
++		// A query and a tick that began before the reset.
++		_, _ = recorder.Query(dchistory.Query{Resolution: dchistory.ResolutionBucket, MaxRows: 1})
++		recorder.Close()
++		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
++			t.Fatalf("the file is there after the reset (flushed before: %v): %v", flushed, err)
++		}
++	}
++}
+diff --git a/internal/dchistory/query.go b/internal/dchistory/query.go
+new file mode 100644
+index 00000000..1d49d24c
+--- /dev/null
++++ b/internal/dchistory/query.go
+@@ -0,0 +1,298 @@
++package dchistory
++
++import (
++	"errors"
++	"fmt"
++	"strconv"
++	"strings"
++)
++
++// Resolutions of a query.
++const (
++	ResolutionAuto   = "auto"
++	ResolutionSecond = "1s"
++	ResolutionBucket = "10s"
++)
++
++// ErrBadQuery is the cause of each error that a wrong query gives.
++var ErrBadQuery = errors.New("invalid query")
++
++// Query asks for rows. With a Cursor the answer goes on where the one that
++// gave the cursor ended, and Since is not used.
++type Query struct {
++	Since      int64 // Unix time in milliseconds, 0 for everything
++	Resolution string
++	Limit      int // 0 for MaxRows
++	Cursor     string
++	MaxRows    int
++}
++
++// Row is one reading, or one bucket of readings. A reading has Readings 1 and
++// the same minimum, average and maximum.
++type Row struct {
++	Time       int64  `json:"time"` // Unix time in milliseconds
++	Readings   int    `json:"readings"`
++	On         bool   `json:"isOn"`
++	Changed    bool   `json:"changed"`
++	MilliVolts Values `json:"mV"`
++	MilliAmps  Values `json:"mA"`
++	MilliWatts Values `json:"mW"`
++	// RestoreState is only known for a reading.
++	RestoreState *int8 `json:"restoreState,omitempty"`
++}
++
++// Page is the answer to a Query. From and To are the time that its rows cover,
++// 0 without rows.
++type Page struct {
++	Resolution string `json:"resolution"`
++	From       int64  `json:"from"`
++	To         int64  `json:"to"`
++	Rows       []Row  `json:"rows"`
++	More       bool   `json:"more"`
++	// Missed tells that rows after the cursor are gone, or may be.
++	Missed bool   `json:"missed"`
++	Cursor string `json:"cursor"`
++	// ClockSet is false while the KVM does not know the time.
++	ClockSet bool `json:"clockSet"`
++}
++
++// cursor is a position in the rows of one resolution.
++type cursor struct {
++	resolution string
++	// next is the sequence number to go on from. run and last are the run and
++	// the time of the row before it, or 0. They show whether next still
++	// counts the same rows.
++	next uint64
++	run  uint64
++	last int64
++	// Rows before the sequence number filterEnd, which are those that the
++	// first query found, are left out when they are older than since. Later
++	// ones are not, so a client that follows gets them also when the clock
++	// was set back.
++	filterEnd uint64
++	since     int64
++}
++
++func (c cursor) String() string {
++	return fmt.Sprintf("%s.%d.%d.%d.%d.%d", c.resolution, c.run, c.next, c.last, c.filterEnd, c.since)
++}
++
++func parseCursor(text string) (c cursor, err error) {
++	bad := fmt.Errorf("%w: the cursor is not one that this method returned", ErrBadQuery)
++	parts := strings.Split(text, ".")
++	if len(parts) != 6 || (parts[0] != ResolutionSecond && parts[0] != ResolutionBucket) {
++		return c, bad
++	}
++	c.resolution = parts[0]
++	for i, to := range map[int]*uint64{1: &c.run, 2: &c.next, 4: &c.filterEnd} {
++		if *to, err = strconv.ParseUint(parts[i], 10, 63); err != nil {
++			return c, bad
++		}
++	}
++	for i, to := range map[int]*int64{3: &c.last, 5: &c.since} {
++		if *to, err = strconv.ParseInt(parts[i], 10, 64); err != nil || *to < 0 {
++			return c, bad
++		}
++	}
++	return c, nil
++}
++
++// Query returns the rows in the order they were recorded.
++func (r *Recorder) Query(q Query) (*Page, error) {
++	limit := q.MaxRows
++	if q.Limit < 0 || q.Since < 0 {
++		return nil, fmt.Errorf("%w: since and limit must not be negative", ErrBadQuery)
++	}
++	if q.Limit > 0 {
++		limit = min(q.Limit, q.MaxRows)
++	}
++	switch q.Resolution {
++	case "":
++		q.Resolution = ResolutionAuto
++	case ResolutionAuto, ResolutionSecond, ResolutionBucket:
++	default:
++		return nil, fmt.Errorf("%w: resolution must be %s, %s or %s", ErrBadQuery, ResolutionAuto, ResolutionSecond, ResolutionBucket)
++	}
++
++	r.mu.Lock()
++	now, _ := r.nowLocked()
++	clockSet := r.clockSet
++	r.mu.Unlock()
++
++	var at *cursor
++	if q.Cursor != "" {
++		c, err := parseCursor(q.Cursor)
++		if err != nil {
++			return nil, err
++		}
++		if q.Resolution != ResolutionAuto && q.Resolution != c.resolution {
++			return nil, fmt.Errorf("%w: the cursor is for the resolution %s", ErrBadQuery, c.resolution)
++		}
++		at, q.Resolution = &c, c.resolution
++	}
++	if q.Resolution == ResolutionAuto {
++		q.Resolution = ResolutionBucket
++		if clockSet && q.Since > 0 && now-q.Since <= RecentAge.Milliseconds() {
++			q.Resolution = ResolutionSecond
++		}
++	}
++
++	page := &Page{Resolution: q.Resolution, Rows: []Row{}, ClockSet: clockSet}
++	if q.Resolution == ResolutionSecond {
++		r.queryRecent(page, at, q.Since, limit, now)
++		return page, nil
++	}
++	return page, r.store.query(page, at, q.Since, limit, now, clockSet)
++}
++
++func (p *Page) add(row Row, length int64) {
++	if len(p.Rows) == 0 || row.Time < p.From {
++		p.From = row.Time
++	}
++	p.To = max(p.To, row.Time+length)
++	p.Rows = append(p.Rows, row)
++}
++
++// take is the step of a query for one row. It returns false when the page is
++// full, and then the cursor stays before that row. A row from before tooOld is
++// left out; a client that has a cursor missed it.
++func (p *Page) take(c *cursor, seq uint64, run uint32, limit int, tooOld, length int64, follows bool, row Row) bool {
++	if wanted := seq >= c.filterEnd || row.Time >= c.since; wanted && row.Time < tooOld {
++		p.Missed = p.Missed || follows
++	} else if wanted {
++		if len(p.Rows) == limit {
++			p.More = true
++			return false
++		}
++		p.add(row, length)
++	}
++	c.next, c.run, c.last = seq+1, uint64(run), row.Time
++	return true
++}
++
++func (r *Recorder) queryRecent(page *Page, at *cursor, since int64, limit int, now int64) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	oldest, next := r.recent.oldest(), r.recent.next
++	if !r.clockSet {
++		// Readings without a time are not returned, and no cursor may pass
++		// them.
++		c := cursor{resolution: ResolutionSecond, run: uint64(r.run), next: oldest, filterEnd: oldest}
++		if at != nil {
++			c = *at
++		} else if since > 0 {
++			c.since, c.filterEnd = since, next
++		}
++		page.Cursor = c.String()
++		return
++	}
++
++	c := cursor{resolution: ResolutionSecond, next: oldest, filterEnd: next, since: since}
++	switch {
++	case at == nil:
++	case at.run != uint64(r.run) || at.next > next:
++		// All that this process has is newer than what the client got.
++		c.since, page.Missed = 0, true
++	default:
++		c = *at
++		if c.next < oldest {
++			c.next, page.Missed = oldest, true
++		}
++	}
++	c.run = uint64(r.run)
++	for seq := c.next; seq < next; seq++ {
++		row := r.recent.at(seq)
++		// Rows that are left out cost nothing but this test.
++		if seq < c.filterEnd && row.time < c.since {
++			c.next, c.last = seq+1, row.time
++			continue
++		}
++		restore := row.restoreState
++		if !page.take(&c, seq, r.run, limit, now-RecentAge.Milliseconds(), 0, at != nil, Row{
++			Time: row.time, Readings: 1, On: row.on,
++			MilliVolts:   Values{row.mV, row.mV, row.mV},
++			MilliAmps:    Values{row.mA, row.mA, row.mA},
++			MilliWatts:   Values{row.mW, row.mW, row.mW},
++			RestoreState: &restore,
++		}) {
++			break
++		}
++	}
++	page.Cursor = c.String()
++}
++
++func (s *store) query(page *Page, at *cursor, since int64, limit int, now int64, clockSet bool) error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if err := s.openLocked(); err != nil {
++		return fmt.Errorf("the history file cannot be read: %w", err)
++	}
++	var tooOld int64
++	if clockSet {
++		tooOld = now - Retention.Milliseconds()
++	}
++
++	c := cursor{resolution: ResolutionBucket, next: s.oldestLocked(), filterEnd: s.next, since: since}
++	// Both limits let a first query skip blocks. A client that has a cursor is
++	// told of rows that it missed for their age, so those are looked at.
++	notBefore := max(since, tooOld)
++	if at != nil {
++		var err error
++		if c, page.Missed, err = s.resumeLocked(*at); err != nil {
++			return err
++		}
++		notBefore = c.since
++	}
++	full := false
++	err := s.scanLocked(c.next, c.filterEnd, notBefore/1000, func(seq uint64, b storedBucket) bool {
++		full = !page.take(&c, seq, b.run, limit, tooOld, bucketMs, at != nil, Row{
++			Time: b.Start * 1000, Readings: b.Readings, On: b.On, Changed: b.Changed,
++			MilliVolts: b.MilliVolts, MilliAmps: b.MilliAmps, MilliWatts: b.MilliWatts,
++		})
++		return !full
++	})
++	if err != nil {
++		return err
++	}
++	if !full && c.next < s.next {
++		// The scan skipped the end, or the last record is damaged.
++		b, _, err := s.atLocked(s.next - 1)
++		if err != nil {
++			return err
++		}
++		c.next, c.run, c.last = s.next, uint64(b.run), b.Start*1000
++	}
++	page.Cursor = c.String()
++	return nil
++}
++
++// resumeLocked returns where a client with a cursor goes on, and if it may have
++// missed rows.
++func (s *store) resumeLocked(c cursor) (cursor, bool, error) {
++	oldest := s.oldestLocked()
++	if c.next <= oldest {
++		missed := c.next < oldest
++		c.next = oldest
++		return c, missed, nil
++	}
++	if c.next <= s.next {
++		b, ok, err := s.atLocked(c.next - 1)
++		if err != nil || c.run == 0 || (ok && uint64(b.run) == c.run && b.Start*1000 == c.last) {
++			return c, false, err
++		}
++	}
++	// Records were lost, and new ones may have their numbers. What was written
++	// after the run of the cursor is new to the client. If nothing of that run
++	// is left, all may be new.
++	next := oldest
++	err := s.scanLocked(oldest, 0, 0, func(seq uint64, b storedBucket) bool {
++		if seq >= c.next {
++			return false
++		}
++		if uint64(b.run) == c.run {
++			next = seq + 1
++		}
++		return true
++	})
++	return cursor{resolution: c.resolution, next: next}, true, err
++}
+diff --git a/internal/dchistory/recorder.go b/internal/dchistory/recorder.go
+new file mode 100644
+index 00000000..4af48852
+--- /dev/null
++++ b/internal/dchistory/recorder.go
+@@ -0,0 +1,419 @@
++// Package dchistory keeps the readings of the DC power extension: each one of
++// the last hour in memory, and 10-second buckets of the last 30 days in a file
++// of a fixed size.
++//
++// # Time
++//
++// The clock of a KVM can be wrong after a start, until the network gives the
++// time. Between two readings time is therefore taken from the monotonic clock,
++// and the wall clock only says where that stretch lies:
++//
++//   - A clock before Options.Earliest, or after the year 2099, is not set. Readings are kept, but not
++//     returned and not written. A clock that was set and falls back to such a
++//     time is ignored.
++//   - When the clock is set or jumps by 10 seconds or more, everything that is
++//     still in memory moves with it, because it was measured that long ago.
++//   - Buckets reach the disk only when the time is confirmed: by time sync, or
++//     because the clock was set and did not jump for ConfirmAfter, which is
++//     for a KVM without a time server.
++//   - What is on the disk stays as it is. Records have a sequence number, and
++//     neither their place in the file nor the paging depends on their time.
++//     No record is deleted for its age: one older than 30 days is left out of
++//     the answers and overwritten when its place is needed. A clock that is
++//     wrong for a while thus cannot empty the file. A record that such a clock
++//     dated in the future is returned with that time, to every client.
++//
++// The monotonic clock also runs while the system is suspended, so a suspend is
++// not taken for a jump.
++package dchistory
++
++import (
++	"math"
++	"math/rand/v2"
++	"sync"
++	"time"
++
++	"github.com/rs/zerolog"
++)
++
++const (
++	// BucketSeconds is the length of a bucket on the disk.
++	BucketSeconds = 10
++	// RecentAge is the age up to which readings are returned.
++	RecentAge = time.Hour
++	// recentGap is the least time between two readings in memory. The
++	// extension sends one a second. If more arrive, the ones in between are
++	// only in the buckets, so that the memory always reaches back RecentAge.
++	recentGap = 500 * time.Millisecond
++	// recentRows is what fits in memory.
++	recentRows = int(RecentAge / recentGap)
++	// Retention is the age up to which buckets are returned.
++	Retention = 30 * 24 * time.Hour
++
++	// FlushAfter is how long a finished bucket waits to be written with
++	// others. A power cut loses that, plus the bucket that was being filled
++	// and one tick: at most 200 seconds of readings. It loses more only when
++	// the clock is not set, jumps without time sync, or the disk fails.
++	FlushAfter = 3 * time.Minute
++	// TickInterval is how often the recorder looks if there is work.
++	TickInterval = 10 * time.Second
++	// ConfirmAfter is how long a clock that time sync has not confirmed must
++	// run without a jump before buckets are written with its time. It is not
++	// longer than FlushAfter, so that a KVM without a time server loses no
++	// more in a power cut than another one.
++	ConfirmAfter = FlushAfter
++
++	// pendingRows is how many finished buckets wait in memory while the time
++	// is not known or the disk cannot be written: one hour. Then the oldest
++	// one is dropped.
++	pendingRows = 60 * 60 / BucketSeconds
++
++	bucketMs = BucketSeconds * 1000
++	// jumpMs is the change of the clock that counts as a jump. A smaller one
++	// is a correction: later readings follow it, earlier ones stay.
++	jumpMs = bucketMs
++)
++
++// latest is the end of the times that the clock can show when it is set. The
++// file keeps 32 bits of the time, which last until 2106.
++var latest = time.Date(2100, time.January, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
++
++// Values are the minimum, the average and the maximum.
++type Values [3]int32
++
++// Bucket sums up the readings of 10 seconds.
++type Bucket struct {
++	// Start is the Unix time in seconds.
++	Start    int64
++	Readings int
++	// On is the state of the output at the last reading, and Changed tells
++	// that not all readings of the bucket had that state.
++	On         bool
++	Changed    bool
++	MilliVolts Values
++	MilliAmps  Values
++	MilliWatts Values
++}
++
++// Reading is what the extension sends once a second.
++type Reading struct {
++	On                                bool
++	RestoreState                      int
++	MilliVolts, MilliAmps, MilliWatts float64
++}
++
++type recentRow struct {
++	time         int64 // Unix time in milliseconds
++	mV, mA, mW   int32
++	restoreState int8
++	on           bool
++}
++
++// ring keeps the newest rows. Each row has a sequence number.
++type ring[T any] struct {
++	rows []T
++	next uint64
++	size uint64
++}
++
++func newRing[T any](rows int) ring[T] { return ring[T]{rows: make([]T, rows)} }
++
++func (r *ring[T]) oldest() uint64   { return r.next - r.size }
++func (r *ring[T]) at(seq uint64) *T { return &r.rows[seq%uint64(len(r.rows))] }
++
++func (r *ring[T]) push(row T) (dropped bool) {
++	*r.at(r.next) = row
++	r.next++
++	if r.size == uint64(len(r.rows)) {
++		return true
++	}
++	r.size++
++	return false
++}
++
++// dropBefore forgets the rows before a sequence number.
++func (r *ring[T]) dropBefore(seq uint64) {
++	if seq > r.oldest() {
++		r.size = r.next - min(seq, r.next)
++	}
++}
++
++type sums struct {
++	min, max int32
++	sum      int64
++}
++
++func (s *sums) add(v int32, first bool) {
++	if first {
++		*s = sums{min: v, max: v}
++	}
++	s.min, s.max = min(s.min, v), max(s.max, v)
++	s.sum += int64(v)
++}
++
++func (s *sums) values(count int) Values {
++	return Values{s.min, int32(math.Round(float64(s.sum) / float64(count))), s.max}
++}
++
++// openBucket is the bucket that readings are added to.
++type openBucket struct {
++	start      int64 // Unix time in milliseconds
++	count      int
++	on         bool
++	changed    bool
++	mV, mA, mW sums
++}
++
++func (o *openBucket) bucket() Bucket {
++	return Bucket{
++		Start:      o.start / 1000,
++		Readings:   o.count,
++		On:         o.on,
++		Changed:    o.changed,
++		MilliVolts: o.mV.values(o.count),
++		MilliAmps:  o.mA.values(o.count),
++		MilliWatts: o.mW.values(o.count),
++	}
++}
++
++func (o *openBucket) add(on bool, mV, mA, mW int32) {
++	first := o.count == 0
++	o.changed = !first && (o.changed || o.on != on)
++	o.on = on
++	o.mV.add(mV, first)
++	o.mA.add(mA, first)
++	o.mW.add(mW, first)
++	o.count++
++}
++
++// waitingBucket is a finished bucket that is not on the disk yet.
++type waitingBucket struct {
++	openBucket
++	closedAt int64 // on the monotonic clock, in milliseconds
++}
++
++// Clock returns the Unix time and the time on a clock that never jumps, both
++// in milliseconds.
++type Clock func() (wall, mono int64)
++
++// Options configure a Recorder.
++type Options struct {
++	// Path is the history file. Its directory must exist.
++	Path  string
++	Clock Clock
++	// Earliest is the earliest time that the clock can show when it is set.
++	Earliest time.Time
++	// Synced tells if time sync has set the clock.
++	Synced func() bool
++	Logger *zerolog.Logger
++}
++
++// Recorder keeps the readings. Record is called for each reading and never
++// waits for the disk; Tick writes to it.
++type Recorder struct {
++	opts  Options
++	store store
++	// run is a random number that tells the rows of this process from those
++	// of others. It is not 0.
++	run uint32
++
++	// flushMu is held by the one flush that runs, across disk access.
++	flushMu     sync.Mutex
++	batch       []Bucket
++	writeFailed bool
++
++	// mu guards what is below. It is never held across disk access.
++	mu      sync.Mutex
++	recent  ring[recentRow]
++	waiting ring[waitingBucket]
++	open    openBucket
++	// offset is wall clock minus monotonic clock, as last accepted.
++	offset int64
++	// clockSet tells that offset comes from a clock that is set, and
++	// steadySince is the monotonic time since when it has not jumped.
++	clockSet    bool
++	steadySince int64
++	started     bool
++	dropped     int
++	// recentAt is the monotonic time of the newest reading in memory.
++	recentAt int64
++	// copied is the sequence number up to which a flush has a copy of the
++	// waiting buckets. Those cannot take more readings.
++	copied uint64
++}
++
++// New returns a Recorder. It does not touch the disk.
++func New(opts Options) *Recorder {
++	run := 1 + rand.Uint32N(math.MaxUint32)
++	return &Recorder{opts: opts, run: run, store: store{path: opts.Path, run: run}}
++}
++
++func roundInt32(v float64) int32 {
++	return int32(math.Round(min(max(v, math.MinInt32), math.MaxInt32)))
++}
++
++// Record adds a reading.
++func (r *Recorder) Record(reading Reading) {
++	if math.IsNaN(reading.MilliVolts) || math.IsNaN(reading.MilliAmps) || math.IsNaN(reading.MilliWatts) {
++		return
++	}
++	mV, mA, mW := roundInt32(reading.MilliVolts), roundInt32(reading.MilliAmps), roundInt32(reading.MilliWatts)
++
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	if r.recent.rows == nil {
++		// Only a KVM with the extension needs this memory.
++		r.recent = newRing[recentRow](recentRows)
++		r.waiting = newRing[waitingBucket](pendingRows)
++	}
++	now, mono := r.nowLocked()
++
++	if r.recent.size == 0 || mono-r.recentAt >= recentGap.Milliseconds() {
++		r.recentAt = mono
++		r.recent.push(recentRow{
++			time: now, mV: mV, mA: mA, mW: mW,
++			restoreState: int8(min(max(reading.RestoreState, math.MinInt8), math.MaxInt8)),
++			on:           reading.On,
++		})
++	}
++	r.bucketLocked(now-now%bucketMs, mono).add(reading.On, mV, mA, mW)
++}
++
++// bucketLocked returns the bucket for a reading.
++func (r *Recorder) bucketLocked(start, mono int64) *openBucket {
++	if r.open.count > 0 && r.open.start == start {
++		return &r.open
++	}
++	// After a small step back of the clock the reading can belong to the
++	// bucket before.
++	if last := r.waiting.next - 1; r.waiting.size > 0 && last >= r.copied {
++		if b := r.waiting.at(last); b.start == start {
++			return &b.openBucket
++		}
++	}
++	if r.open.count > 0 {
++		r.closeBucketLocked(mono)
++	}
++	r.open = openBucket{start: start}
++	return &r.open
++}
++
++// nowLocked reads the clocks and follows a change of the wall clock.
++func (r *Recorder) nowLocked() (now, mono int64) {
++	wall, mono := r.opts.Clock()
++	offset := wall - mono
++	set := wall >= r.opts.Earliest.UnixMilli() && wall < latest
++
++	switch jump := offset - r.offset; {
++	case !r.started:
++		r.started = true
++		r.offset, r.clockSet, r.steadySince = offset, set, mono
++	case !set:
++		// Not set yet, or it was set and fell back: the time goes on from
++		// what is known.
++	case !r.clockSet || jump >= jumpMs || jump <= -jumpMs:
++		r.offset, r.clockSet, r.steadySince = offset, true, mono
++		r.moveLocked(jump)
++	default:
++		r.offset = offset
++	}
++	return mono + r.offset, mono
++}
++
++// moveLocked corrects the time of all that is in memory. Buckets stay on the
++// 10-second grid, so their start is off by up to 5 seconds.
++func (r *Recorder) moveLocked(by int64) {
++	for seq := r.recent.oldest(); seq < r.recent.next; seq++ {
++		r.recent.at(seq).time += by
++	}
++	grid := int64(math.Round(float64(by)/bucketMs)) * bucketMs
++	for seq := r.waiting.oldest(); seq < r.waiting.next; seq++ {
++		r.waiting.at(seq).start += grid
++	}
++	r.open.start += grid
++}
++
++func (r *Recorder) closeBucketLocked(mono int64) {
++	if r.waiting.push(waitingBucket{openBucket: r.open, closedAt: mono}) {
++		r.dropped++
++	}
++	r.open = openBucket{}
++}
++
++// Tick finishes a bucket whose time is over and writes the finished ones when
++// the oldest has waited long enough. Call it every TickInterval.
++func (r *Recorder) Tick() { r.flush(false) }
++
++// Flush writes everything, also the bucket that is being filled.
++func (r *Recorder) Flush() { r.flush(true) }
++
++func (r *Recorder) flush(all bool) {
++	synced := r.opts.Synced()
++
++	r.flushMu.Lock()
++	defer r.flushMu.Unlock()
++
++	r.mu.Lock()
++	now, mono := r.nowLocked()
++	if r.open.count > 0 && (all || now >= r.open.start+bucketMs) {
++		r.closeBucketLocked(mono)
++	}
++	confirmed := r.clockSet && (synced || mono-r.steadySince >= ConfirmAfter.Milliseconds())
++	due := r.waiting.size > 0 &&
++		(all || mono-r.waiting.at(r.waiting.oldest()).closedAt >= FlushAfter.Milliseconds())
++	if !confirmed || !due {
++		r.mu.Unlock()
++		return
++	}
++	r.batch = r.batch[:0]
++	for seq := r.waiting.oldest(); seq < r.waiting.next; seq++ {
++		r.batch = append(r.batch, r.waiting.at(seq).bucket())
++	}
++	end := r.waiting.next
++	r.copied = end
++	r.mu.Unlock()
++
++	if err := r.store.append(r.batch); err != nil {
++		if !r.writeFailed {
++			r.opts.Logger.Warn().Err(err).Msg("DC power history cannot be written, will try again")
++		}
++		r.writeFailed = true
++		r.mu.Lock()
++		r.copied = 0
++		r.mu.Unlock()
++		return
++	}
++	r.writeFailed = false
++
++	r.mu.Lock()
++	r.waiting.dropBefore(end)
++	dropped := r.dropped
++	r.dropped = 0
++	r.mu.Unlock()
++	if dropped > 0 {
++		r.opts.Logger.Warn().Int("buckets", dropped).Msg("DC power history: buckets were dropped before they could be written")
++	}
++}
++
++// Run calls Tick until stop is closed.
++func (r *Recorder) Run(stop <-chan struct{}) {
++	ticker := time.NewTicker(TickInterval)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-ticker.C:
++			r.Tick()
++		case <-stop:
++			return
++		}
++	}
++}
++
++// Discard deletes the file. The Recorder writes nothing after it.
++func (r *Recorder) Discard() error { return r.store.discard() }
++
++// Close writes everything and closes the file.
++func (r *Recorder) Close() {
++	r.Flush()
++	r.store.close()
++}
+diff --git a/internal/dchistory/recorder_test.go b/internal/dchistory/recorder_test.go
+new file mode 100644
+index 00000000..dd84bbc6
+--- /dev/null
++++ b/internal/dchistory/recorder_test.go
+@@ -0,0 +1,461 @@
++package dchistory
++
++import (
++	"errors"
++	"os"
++	"path/filepath"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/rs/zerolog"
++)
++
++var testStart = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
++
++const (
++	testMaxRows    = 1000
++	hourOfReadings = 3600
++)
++
++// rig is a recorder with a clock that only moves when the test says so.
++type rig struct {
++	*Recorder
++	t      testing.TB
++	path   string
++	mu     sync.Mutex
++	wall   int64
++	mono   int64
++	synced bool
++}
++
++func newRig(t testing.TB, start time.Time, synced bool) *rig {
++	g := &rig{t: t, path: filepath.Join(t.TempDir(), "history"), wall: start.UnixMilli(), synced: synced}
++	g.restart()
++	t.Cleanup(func() { g.store.close() })
++	return g
++}
++
++// restart is a new process on the same file. What was in memory is gone.
++func (g *rig) restart() {
++	if g.Recorder != nil {
++		g.store.close()
++	}
++	logger := zerolog.Nop()
++	g.Recorder = New(Options{
++		Path: g.path,
++		Clock: func() (int64, int64) {
++			g.mu.Lock()
++			defer g.mu.Unlock()
++			return g.wall, g.mono
++		},
++		Earliest: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
++		Synced: func() bool {
++			g.mu.Lock()
++			defer g.mu.Unlock()
++			return g.synced
++		},
++		Logger: &logger,
++	})
++}
++
++func (g *rig) advance(d time.Duration) {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	g.wall += d.Milliseconds()
++	g.mono += d.Milliseconds()
++}
++
++// jump moves the wall clock only.
++func (g *rig) jump(d time.Duration) {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	g.wall += d.Milliseconds()
++}
++
++func (g *rig) setSynced() {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	g.synced = true
++}
++
++func (g *rig) now() int64 {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	return g.wall
++}
++
++// run records one reading a second, with a tick every 10 seconds. The
++// milliwatts count the readings.
++func (g *rig) run(seconds int) {
++	for i := range seconds {
++		g.Record(Reading{On: true, RestoreState: 2, MilliVolts: 19500, MilliAmps: 1000, MilliWatts: float64(i)})
++		g.advance(time.Second)
++		if i%10 == 9 {
++			g.Tick()
++		}
++	}
++}
++
++func (g *rig) query(q Query) *Page {
++	g.t.Helper()
++	if q.MaxRows == 0 {
++		q.MaxRows = testMaxRows
++	}
++	page, err := g.Query(q)
++	if err != nil {
++		g.t.Fatal(err)
++	}
++	return page
++}
++
++// all follows the cursor until nothing is left.
++func (g *rig) all(q Query) []Row {
++	g.t.Helper()
++	rows, _ := g.follow(q)
++	return rows
++}
++
++func (g *rig) follow(q Query) (rows []Row, cursor string) {
++	g.t.Helper()
++	for {
++		page := g.query(q)
++		rows = append(rows, page.Rows...)
++		q.Cursor = page.Cursor
++		if !page.More {
++			return rows, page.Cursor
++		}
++	}
++}
++
++func checkSteps(t *testing.T, rows []Row, first, step int64) {
++	t.Helper()
++	for i, row := range rows {
++		if want := first + int64(i)*step; row.Time != want {
++			t.Fatalf("row %d has the time %d, want %d", i, row.Time, want)
++		}
++	}
++}
++
++func TestMemoryKeepsTheLastHour(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	g.run(hourOfReadings + 100)
++	rows := g.all(Query{Resolution: ResolutionSecond})
++	if len(rows) != hourOfReadings {
++		t.Fatalf("got %d readings, want %d", len(rows), hourOfReadings)
++	}
++	checkSteps(t, rows, testStart.UnixMilli()+100_000, 1000)
++	if rows[0].MilliWatts != (Values{100, 100, 100}) || *rows[0].RestoreState != 2 || rows[0].Readings != 1 {
++		t.Fatalf("wrong oldest reading: %+v", rows[0])
++	}
++}
++
++func TestBucketMaths(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	record := func(on bool, mV, mA, mW float64) {
++		g.Record(Reading{On: on, MilliVolts: mV, MilliAmps: mA, MilliWatts: mW})
++		g.advance(time.Second)
++	}
++	// Three readings, the output goes on; then 7 s and a whole bucket without
++	// readings; then two readings that do not differ.
++	record(false, 0, -5, 0)
++	record(true, 19000, 100, 1900)
++	record(true, 20000, 105, 2101)
++	g.advance(17 * time.Second)
++	record(true, 100, 1, 1)
++	record(true, 101, 2, 2)
++	g.Flush()
++
++	rows := g.all(Query{Resolution: ResolutionBucket})
++	want := []Row{
++		{
++			Time: testStart.UnixMilli(), Readings: 3, On: true, Changed: true,
++			MilliVolts: Values{0, 13000, 20000}, MilliAmps: Values{-5, 67, 105}, MilliWatts: Values{0, 1334, 2101},
++		},
++		{
++			Time: testStart.UnixMilli() + 20_000, Readings: 2, On: true,
++			MilliVolts: Values{100, 101, 101}, MilliAmps: Values{1, 2, 2}, MilliWatts: Values{1, 2, 2},
++		},
++	}
++	if len(rows) != 2 || rows[0] != want[0] || rows[1] != want[1] {
++		t.Fatalf("got  %+v\nwant %+v", rows, want)
++	}
++	page := g.query(Query{Resolution: ResolutionBucket})
++	if page.From != testStart.UnixMilli() || page.To != testStart.UnixMilli()+30_000 {
++		t.Fatalf("covers %d to %d", page.From, page.To)
++	}
++}
++
++func TestBatchAndWhatACutLoses(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	most := 0
++	for range 1000 {
++		g.run(1)
++		if g.now()/1000%10 == 0 {
++			g.Tick()
++		}
++		// What another process finds in the file now.
++		other := store{path: copyFile(t, g.path)}
++		page := &Page{}
++		if err := other.query(page, nil, 0, StoreRows, 0, false); err != nil {
++			t.Fatal(err)
++		}
++		other.close()
++		saved := testStart.UnixMilli()
++		if len(page.Rows) > 0 {
++			saved = page.To
++		}
++		most = max(most, int(g.now()-saved)/1000)
++	}
++	if most <= 60 || most > 200 {
++		t.Fatalf("a power cut loses up to %d s, want at most 200, in batches of some minutes", most)
++	}
++}
++
++func TestSilentExtensionIsFlushed(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	g.run(5)
++	for range 20 {
++		g.advance(TickInterval)
++		g.Tick()
++	}
++	if rows := g.all(Query{Resolution: ResolutionBucket}); len(rows) != 1 || rows[0].Readings != 5 {
++		t.Fatalf("got %+v", rows)
++	}
++}
++
++func TestClockThatWasNotSet(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, time.Unix(100, 0), false)
++	g.run(600)
++	if page := g.query(Query{Resolution: ResolutionSecond}); len(page.Rows) != 0 || page.ClockSet {
++		t.Fatalf("readings without a time were returned: %+v", page)
++	}
++	cursor := g.query(Query{Resolution: ResolutionSecond}).Cursor
++	if _, err := os.Stat(g.path); !errors.Is(err, os.ErrNotExist) {
++		t.Fatalf("the file was made without the time: %v", err)
++	}
++
++	g.jump(testStart.Sub(time.UnixMilli(g.now())) + 3*time.Second)
++	g.setSynced()
++	set := g.now()
++	g.run(10)
++	g.Flush()
++
++	recent := g.all(Query{Cursor: cursor})
++	if len(recent) != 610 {
++		t.Fatalf("got %d readings", len(recent))
++	}
++	checkSteps(t, recent, set-600_000, 1000)
++
++	count := 0
++	for _, row := range g.all(Query{Resolution: ResolutionBucket}) {
++		// Moved buckets are on the grid, so they are off by up to 5 s.
++		if row.Time < set-600_000-5000 || row.Time > g.now() || row.Time%10_000 != 0 {
++			t.Fatalf("bucket at %d, the clock was set at %d", row.Time, set)
++		}
++		count += row.Readings
++	}
++	if count != 610 {
++		t.Fatalf("the buckets hold %d readings, want 610", count)
++	}
++}
++
++func TestClockThatIsNeverSet(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, time.Unix(100, 0), false)
++	g.run(2 * 3600)
++	g.Close()
++	if _, err := os.Stat(g.path); !errors.Is(err, os.ErrNotExist) {
++		t.Fatalf("the file was made without the time: %v", err)
++	}
++	if g.waiting.size != pendingRows {
++		t.Fatalf("%d buckets wait, want %d", g.waiting.size, pendingRows)
++	}
++}
++
++func TestClockWithoutTimeSync(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, false)
++	g.run(int(ConfirmAfter/time.Second) - 10)
++	if rows := g.all(Query{Resolution: ResolutionBucket}); len(rows) != 0 {
++		t.Fatalf("%d buckets were written before the time was confirmed", len(rows))
++	}
++	g.run(20)
++	if rows := g.all(Query{Resolution: ResolutionBucket}); len(rows) < 18 {
++		t.Fatalf("only %d buckets were written after it", len(rows))
++	}
++}
++
++func TestClockJumps(t *testing.T) {
++	t.Parallel()
++	for name, test := range map[string]struct {
++		by time.Duration
++		// left is how many buckets a new query finds at the end. The 30 from
++		// the time of the jump are left out if they seem to be older than 30
++		// days.
++		left int
++	}{
++		"forward an hour":  {time.Hour, 131},
++		"forward 10 years": {10 * 365 * 24 * time.Hour, 131},
++		"back an hour":     {-time.Hour, 131},
++		"back a year":      {-365 * 24 * time.Hour, 101},
++	} {
++		t.Run(name, func(t *testing.T) {
++			by := test.by
++			g := newRig(t, testStart, true)
++			g.run(1000)
++			g.Flush()
++			_, cursor := g.follow(Query{Resolution: ResolutionBucket})
++			_, recentCursor := g.follow(Query{Resolution: ResolutionSecond})
++
++			g.jump(by)
++			jumped := g.now()
++			g.run(300)
++			g.Flush()
++
++			// A client that follows gets what is new, and only that.
++			rows := g.all(Query{Cursor: cursor})
++			if len(rows) != 30 {
++				t.Fatalf("got %d new buckets, want 30", len(rows))
++			}
++			checkSteps(t, rows, jumped, 10_000)
++			recent := g.all(Query{Cursor: recentCursor})
++			if len(recent) != 300 {
++				t.Fatalf("got %d new readings, want 300", len(recent))
++			}
++			// The readings in memory moved with the clock.
++			checkSteps(t, g.all(Query{Resolution: ResolutionSecond}), jumped-1_000_000, 1000)
++
++			// Back to the right time, all that was recorded with it is there.
++			g.jump(-by)
++			g.run(10)
++			g.Flush()
++			g.restart()
++			if rows := g.all(Query{Resolution: ResolutionBucket}); len(rows) != test.left {
++				t.Fatalf("%d buckets are left, want %d", len(rows), test.left)
++			}
++		})
++	}
++}
++
++func TestClockThatFallsBackTo1970IsIgnored(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	g.run(100)
++	g.jump(-time.Duration(testStart.UnixNano()))
++	g.run(100)
++	g.Flush()
++	rows := g.all(Query{Resolution: ResolutionBucket})
++	if len(rows) != 20 {
++		t.Fatalf("got %d buckets, want 20", len(rows))
++	}
++	checkSteps(t, rows, testStart.UnixMilli(), 10_000)
++}
++
++func copyFile(t testing.TB, path string) string {
++	t.Helper()
++	data, err := os.ReadFile(path)
++	if err != nil && !errors.Is(err, os.ErrNotExist) {
++		t.Fatal(err)
++	}
++	to := path + ".copy"
++	if err := os.WriteFile(to, data, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	return to
++}
++
++func TestSmallClockSteps(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	for i := range 100 {
++		g.run(7)
++		if i%2 == 0 {
++			g.jump(-2 * time.Second)
++		} else {
++			g.jump(2 * time.Second)
++		}
++	}
++	g.Flush()
++	count := 0
++	for _, row := range g.all(Query{Resolution: ResolutionBucket}) {
++		if row.Readings > 20 {
++			t.Fatalf("bucket %d has %d readings", row.Time, row.Readings)
++		}
++		count += row.Readings
++	}
++	if count != 700 {
++		t.Fatalf("the buckets hold %d readings, want 700", count)
++	}
++}
++
++func TestDiskThatFails(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	good := g.path
++	g.store.path = filepath.Join(good, "missing", "history")
++	g.run(400)
++	if _, err := g.Query(Query{Resolution: ResolutionBucket, MaxRows: 1}); err == nil {
++		t.Fatal("no error without a file")
++	}
++	g.store.path = good
++	g.run(10)
++	if rows := g.all(Query{Resolution: ResolutionBucket}); len(rows) < 40 {
++		t.Fatalf("only %d buckets were written once the disk worked", len(rows))
++	}
++}
++
++// The serial reader must not wait for the disk: with the lock of the store
++// taken, as it is during a slow write, readings are still recorded.
++func TestRecordDoesNotWaitForTheDisk(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	g.run(400)
++	g.store.mu.Lock()
++	flushed := make(chan struct{})
++	go func() {
++		defer close(flushed)
++		g.Flush()
++	}()
++	recorded := make(chan struct{})
++	go func() {
++		defer close(recorded)
++		for range 100 {
++			g.Record(Reading{})
++			g.advance(time.Second)
++		}
++	}()
++	select {
++	case <-recorded:
++	case <-time.After(10 * time.Second):
++		t.Error("Record waits for the disk")
++	}
++	g.store.mu.Unlock()
++	<-flushed
++	<-recorded
++}
++
++func TestRecordDoesNotAllocate(t *testing.T) {
++	g := newRig(t, testStart, true)
++	g.run(20)
++	if n := testing.AllocsPerRun(5000, func() {
++		g.Record(Reading{On: true, MilliVolts: 19500, MilliAmps: 1000, MilliWatts: 19500})
++		g.advance(time.Second)
++	}); n != 0 {
++		t.Fatalf("%v allocations per reading", n)
++	}
++}
++
++func BenchmarkRecord(b *testing.B) {
++	logger := zerolog.Nop()
++	r := New(Options{Clock: SystemClock(), Synced: func() bool { return true }, Logger: &logger})
++	b.ReportAllocs()
++	for b.Loop() {
++		r.Record(Reading{On: true, MilliVolts: 19500, MilliAmps: 1000, MilliWatts: 19500})
++	}
++}
+diff --git a/internal/dchistory/regression_test.go b/internal/dchistory/regression_test.go
+new file mode 100644
+index 00000000..377b5a0d
+--- /dev/null
++++ b/internal/dchistory/regression_test.go
+@@ -0,0 +1,278 @@
++package dchistory
++
++import (
++	"os"
++	"testing"
++	"time"
++)
++
++// After the ring has wrapped, the newest records are at the beginning of the
++// file. They are found also when its end is lost.
++func TestTruncatedRingKeepsItsBeginning(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	fullStore(t, g.path, StoreRows+3).close()
++	if err := os.Truncate(g.path, 3*recordSize+1); err != nil {
++		t.Fatal(err)
++	}
++	g.advance((StoreRows + 3) * BucketSeconds * time.Second)
++	rows := g.all(Query{Resolution: ResolutionBucket})
++	if len(rows) != 3 {
++		t.Fatalf("got %d rows, want the 3 that are left", len(rows))
++	}
++	checkSteps(t, rows, testStart.UnixMilli()+StoreRows*10_000, 10_000)
++}
++
++// Records at the end were lost, and the clock was behind after the restart:
++// the new rows have the numbers and the times of old ones.
++func TestCursorAfterLostRecordsAndAClockThatIsBehind(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	g.run(30)
++	g.Flush()
++	_, cursor := g.follow(Query{Resolution: ResolutionBucket})
++	g.store.close()
++	if err := os.Truncate(g.path, 2*recordSize); err != nil {
++		t.Fatal(err)
++	}
++	g.restart()
++	g.jump(-time.Hour)
++	started := g.now()
++	g.run(40)
++	g.Flush()
++
++	page := g.query(Query{Cursor: cursor})
++	if !page.Missed || len(page.Rows) != 4 {
++		t.Fatalf("missed %v, got %d rows, want the 4 new ones", page.Missed, len(page.Rows))
++	}
++	checkSteps(t, page.Rows, started, 10_000)
++	if page = g.query(Query{Cursor: page.Cursor}); page.Missed || len(page.Rows) != 0 {
++		t.Fatalf("after them: missed %v, %d rows", page.Missed, len(page.Rows))
++	}
++}
++
++func TestReadingWithTheTimeOfTheLastOneBeforeARestart(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	g.run(5)
++	_, cursor := g.follow(Query{Resolution: ResolutionSecond})
++	g.restart()
++	g.jump(-time.Second)
++	g.run(3)
++	if page := g.query(Query{Cursor: cursor}); !page.Missed || len(page.Rows) != 3 {
++		t.Fatalf("missed %v, got %d rows, want 3", page.Missed, len(page.Rows))
++	}
++}
++
++// A row that a wrong clock dated in the future is returned once to each
++// client, whenever it started.
++func TestFutureRowsAreTheSameForAllClients(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	early := g.query(Query{Resolution: ResolutionBucket}).Cursor
++	g.jump(time.Hour)
++	g.run(10)
++	g.Flush()
++	g.jump(-time.Hour)
++
++	fresh := g.query(Query{Resolution: ResolutionBucket})
++	follower := g.query(Query{Cursor: early})
++	if len(fresh.Rows) != 1 || len(follower.Rows) != 1 || fresh.Rows[0] != follower.Rows[0] {
++		t.Fatalf("a new client gets %+v, one that follows %+v", fresh.Rows, follower.Rows)
++	}
++	g.advance(2 * time.Hour)
++	if again := g.query(Query{Cursor: fresh.Cursor}); len(again.Rows) != 0 {
++		t.Fatalf("the row came again: %+v", again.Rows)
++	}
++}
++
++func TestMemoryIsAnHourAndNotANumberOfRows(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	g.run(10)
++	cursor := g.query(Query{Resolution: ResolutionSecond, Limit: 4}).Cursor
++	g.advance(2 * time.Hour)
++	if rows := g.all(Query{Resolution: ResolutionSecond}); len(rows) != 0 {
++		t.Fatalf("%d readings are left after two hours", len(rows))
++	}
++	if page := g.query(Query{Cursor: cursor}); !page.Missed || len(page.Rows) != 0 {
++		t.Fatalf("a client that was away: missed %v, %d rows", page.Missed, len(page.Rows))
++	}
++
++	// Two readings a second: all of the last 2000 seconds are there.
++	for range 4000 {
++		g.Record(Reading{})
++		g.advance(500 * time.Millisecond)
++	}
++	if rows := g.all(Query{Resolution: ResolutionSecond}); len(rows) != 4000 {
++		t.Fatalf("got %d readings, want 4000", len(rows))
++	}
++	// Ten a second for more than an hour: the memory still reaches back an
++	// hour, and the buckets have them all.
++	for range 40_000 {
++		g.Record(Reading{})
++		g.advance(100 * time.Millisecond)
++	}
++	rows := g.all(Query{Resolution: ResolutionSecond})
++	if age := g.now() - rows[0].Time; age < 3_599_000 || age > 3_600_000 {
++		t.Fatalf("the memory reaches back %d ms", age)
++	}
++	g.Flush()
++	buckets := g.all(Query{Resolution: ResolutionBucket})
++	if last := buckets[len(buckets)-2]; last.Readings != 100 {
++		t.Fatalf("a bucket has %d readings, want 100", last.Readings)
++	}
++}
++
++// The clock of the system must not stop while it is suspended, or the time
++// that passed looks like a jump of the wall clock. A test cannot suspend, so
++// this only checks that the time is the one since the boot.
++func TestSystemClockIsTheTimeSinceTheBoot(t *testing.T) {
++	t.Parallel()
++	before, ok := uptime(t)
++	if !ok {
++		t.Skip("no /proc/uptime")
++	}
++	wall, mono := SystemClock()()
++	after, _ := uptime(t)
++	if mono < before-20 || mono > after+20 {
++		t.Fatalf("the clock shows %d ms, the system runs since %d to %d ms", mono, before, after)
++	}
++	if off := time.Now().UnixMilli() - wall; off < 0 || off > 60_000 {
++		t.Fatalf("the wall clock is off by %d ms", off)
++	}
++}
++
++// uptime includes the time in suspend.
++func uptime(t *testing.T) (ms int64, ok bool) {
++	t.Helper()
++	data, err := os.ReadFile("/proc/uptime")
++	if err != nil {
++		return 0, false
++	}
++	var end int
++	for end < len(data) && data[end] != ' ' {
++		end++
++	}
++	d, err := time.ParseDuration(string(data[:end]) + "s")
++	if err != nil {
++		t.Fatal(err)
++	}
++	return d.Milliseconds(), true
++}
++
++// The bound of 200 seconds also holds without a time server.
++func TestPowerCutWithoutTimeSync(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, false)
++	for range 40 {
++		g.run(10)
++		saved := testStart.UnixMilli()
++		// What another process finds in the file now.
++		other := newRig(t, time.UnixMilli(g.now()), true)
++		data, err := os.ReadFile(g.path)
++		if err != nil {
++			data = nil
++		}
++		if err := os.WriteFile(other.path, data, 0o600); err != nil {
++			t.Fatal(err)
++		}
++		if page := other.query(Query{Resolution: ResolutionBucket}); len(page.Rows) > 0 {
++			saved = page.To
++		}
++		if lost := (g.now() - saved) / 1000; lost > 200 {
++			t.Fatalf("a power cut loses %d s", lost)
++		}
++	}
++}
++
++func TestSecondWriterCannotOverwrite(t *testing.T) {
++	t.Parallel()
++	path := t.TempDir() + "/history"
++	first, second := &store{path: path}, &store{path: path}
++	mustAppend(t, first, testBuckets(0, 1))
++	if err := second.append(testBuckets(1, 1)); err == nil {
++		t.Error("a second writer was let in")
++	}
++	mustAppend(t, first, testBuckets(2, 1))
++	first.close()
++	// The first one has gone, as after a restart.
++	mustAppend(t, second, testBuckets(3, 1))
++	if rows := storedRows(t, second); len(rows) != 3 {
++		t.Fatalf("got %d rows, want 3", len(rows))
++	}
++	second.close()
++}
++
++func TestSmallStepBackPutsAReadingIntoItsOwnBucket(t *testing.T) {
++	t.Parallel()
++	for name, flushed := range map[string]bool{"bucket before in memory": false, "bucket before on the disk": true} {
++		t.Run(name, func(t *testing.T) {
++			g := newRig(t, testStart, true)
++			g.Record(Reading{MilliVolts: 1})
++			if flushed {
++				g.Flush()
++			}
++			g.advance(11 * time.Second)
++			g.Record(Reading{MilliVolts: 11})
++			g.jump(-3 * time.Second)
++			g.Record(Reading{MilliVolts: 8})
++			g.advance(3 * time.Second)
++			g.Record(Reading{MilliVolts: 12})
++			g.Flush()
++			count := 0
++			for _, row := range g.all(Query{Resolution: ResolutionBucket}) {
++				count += row.Readings
++				second := (row.Time - testStart.UnixMilli()) / 1000
++				if int64(row.MilliVolts[0]) < second || int64(row.MilliVolts[2]) >= second+10 {
++					t.Errorf("the bucket of second %d has the readings of second %d to %d", second, row.MilliVolts[0], row.MilliVolts[2])
++				}
++			}
++			if count != 4 {
++				t.Errorf("%d readings, want 4", count)
++			}
++		})
++	}
++}
++
++func TestClockAfterTheRangeOfTheFileIsNotSet(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	g.run(100)
++	g.jump(time.Date(2107, 1, 1, 0, 0, 0, 0, time.UTC).Sub(testStart))
++	g.run(100)
++	g.Flush()
++	rows := g.all(Query{Resolution: ResolutionBucket})
++	if len(rows) != 20 {
++		t.Fatalf("got %d buckets, want 20", len(rows))
++	}
++	checkSteps(t, rows, testStart.UnixMilli(), 10_000)
++}
++
++func TestBucketCountsManyReadings(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	for range 300 {
++		g.Record(Reading{})
++		g.advance(30 * time.Millisecond)
++	}
++	g.Flush()
++	if rows := g.all(Query{Resolution: ResolutionBucket}); len(rows) != 1 || rows[0].Readings != 300 {
++		t.Fatalf("got %+v, want 300 readings", rows)
++	}
++}
++
++func TestOversizedFileIsCut(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	if err := os.WriteFile(g.path, nil, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Truncate(g.path, 10*StoreBytes); err != nil {
++		t.Fatal(err)
++	}
++	g.query(Query{Resolution: ResolutionBucket})
++	if info, err := os.Stat(g.path); err != nil || info.Size() > StoreBytes {
++		t.Fatalf("the file has %d bytes: %v", info.Size(), err)
++	}
++}
+diff --git a/internal/dchistory/store.go b/internal/dchistory/store.go
+new file mode 100644
+index 00000000..7f8ee449
+--- /dev/null
++++ b/internal/dchistory/store.go
+@@ -0,0 +1,308 @@
++package dchistory
++
++import (
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"hash/crc32"
++	"io"
++	"os"
++	"path/filepath"
++	"sync"
++)
++
++// The history file is a ring of fixed-size records without a header. The
++// record with the sequence number s is at offset (s % StoreRows) * recordSize,
++// so the file never grows past StoreBytes: once it is full, a new record
++// takes the place of the oldest one.
++//
++// A record, little endian:
++//
++//	 0  uint32     CRC-32 (IEEE) of the bytes 4 to 51
++//	 4  uint32     run: a random number of the process that wrote it, not 0
++//	 8  uint32     start of the bucket, Unix time in seconds
++//	12  uint16     lap: s / StoreRows
++//	14  uint16     bits 0 to 13: number of readings, bit 14: output on at the
++//	               end, bit 15: output changed inside
++//	16  9 * int32  min, avg, max of mV, then of mA, then of mW
++//
++// The checksum finds a record that a power cut left half written, and the lap
++// tells a record from the one that had its place 30 days before. The run tells
++// whether a cursor belongs to these records: when some were lost, others get
++// their sequence numbers.
++const (
++	recordSize = 52
++
++	// StoreRows is 30 days of 10-second buckets.
++	StoreRows = 30 * 24 * 60 * 60 / BucketSeconds
++	// StoreBytes is the largest size of the history file, 13,478,400 bytes.
++	StoreBytes = StoreRows * recordSize
++
++	maxReadings = 1<<14 - 1
++	flagOn      = 1 << 14
++	flagChanged = 1 << 15
++
++	// blockRows is how many places of the ring share one entry in the index
++	// that lets a search by time skip what is too old.
++	blockRows = 1024
++)
++
++func encodeRecord(dst []byte, seq uint64, run uint32, b *Bucket) {
++	binary.LittleEndian.PutUint32(dst[4:], run)
++	binary.LittleEndian.PutUint32(dst[8:], uint32(b.Start))
++	binary.LittleEndian.PutUint16(dst[12:], uint16(seq/StoreRows))
++	readings := uint16(min(b.Readings, maxReadings))
++	if b.On {
++		readings |= flagOn
++	}
++	if b.Changed {
++		readings |= flagChanged
++	}
++	binary.LittleEndian.PutUint16(dst[14:], readings)
++	at := 16
++	for _, v := range [...]*Values{&b.MilliVolts, &b.MilliAmps, &b.MilliWatts} {
++		for _, n := range v {
++			binary.LittleEndian.PutUint32(dst[at:], uint32(n))
++			at += 4
++		}
++	}
++	binary.LittleEndian.PutUint32(dst, crc32.ChecksumIEEE(dst[4:recordSize]))
++}
++
++// decodeRecord returns the record at a place of the ring, or false when it was
++// never written or is damaged.
++func decodeRecord(src []byte, place uint64) (seq uint64, b storedBucket, ok bool) {
++	if binary.LittleEndian.Uint32(src) != crc32.ChecksumIEEE(src[4:recordSize]) {
++		return 0, storedBucket{}, false
++	}
++	b.run = binary.LittleEndian.Uint32(src[4:])
++	b.Start = int64(binary.LittleEndian.Uint32(src[8:]))
++	readings := binary.LittleEndian.Uint16(src[14:])
++	b.Readings = int(readings & maxReadings)
++	b.On = readings&flagOn != 0
++	b.Changed = readings&flagChanged != 0
++	at := 16
++	for _, v := range [...]*Values{&b.MilliVolts, &b.MilliAmps, &b.MilliWatts} {
++		for i := range v {
++			v[i] = int32(binary.LittleEndian.Uint32(src[at:]))
++			at += 4
++		}
++	}
++	return uint64(binary.LittleEndian.Uint16(src[12:]))*StoreRows + place, b, true
++}
++
++type storedBucket struct {
++	Bucket
++	run uint32
++}
++
++var errDiscarded = errors.New("the history was deleted")
++
++// store is the history file. Its lock is held across disk access, so nothing
++// that the serial reader waits for may take it.
++type store struct {
++	path string
++	// run is written into each record.
++	run uint32
++
++	mu        sync.Mutex
++	file      *os.File
++	discarded bool
++	// next is the sequence number that the next record gets. Everything
++	// before it is on the disk: it moves only after a sync.
++	next uint64
++	// newest is the latest start in each block, over all the block ever held.
++	newest [StoreRows/blockRows + 1]int64
++	// buf is for reads, out for writes.
++	buf []byte
++	out []byte
++}
++
++func (s *store) openLocked() error {
++	if s.discarded {
++		return errDiscarded
++	}
++	if s.file != nil {
++		return nil
++	}
++	file, err := os.OpenFile(s.path, os.O_RDWR|os.O_CREATE, 0o600)
++	if err != nil {
++		return err
++	}
++	// Two writers would overwrite each other's records.
++	if err := lockFile(file); err != nil {
++		_ = file.Close()
++		return fmt.Errorf("lock %s: %w", s.path, err)
++	}
++	if info, err := file.Stat(); err == nil && info.Size() > StoreBytes {
++		if err := file.Truncate(StoreBytes); err != nil {
++			_ = file.Close()
++			return err
++		}
++	}
++	// The name of a new file must survive a power cut too.
++	if dir, err := os.Open(filepath.Dir(s.path)); err == nil {
++		_ = dir.Sync()
++		_ = dir.Close()
++	}
++	s.file = file
++	if err := s.loadLocked(); err != nil {
++		s.closeLocked()
++		return fmt.Errorf("read %s: %w", s.path, err)
++	}
++	return nil
++}
++
++// loadLocked finds the end of the ring: it is after the valid record with the
++// highest sequence number. A record that a power cut damaged is not valid, so
++// a torn end is dropped, and the next record overwrites it.
++func (s *store) loadLocked() error {
++	s.next = 0
++	clear(s.newest[:])
++	for place := uint64(0); place < StoreRows; {
++		data, err := s.readLocked(place, StoreRows-place)
++		if err != nil {
++			return err
++		}
++		if len(data) == 0 {
++			return nil
++		}
++		for ; len(data) > 0; data, place = data[recordSize:], place+1 {
++			if seq, b, ok := decodeRecord(data, place); ok {
++				s.next = max(s.next, seq+1)
++				s.noteLocked(place, b.Start)
++			}
++		}
++	}
++	return nil
++}
++
++func (s *store) noteLocked(place uint64, start int64) {
++	block := &s.newest[place/blockRows]
++	*block = max(*block, start)
++}
++
++// readLocked returns the records from a place on: at most count, at most one
++// block, and less at the end of the file.
++func (s *store) readLocked(place, count uint64) ([]byte, error) {
++	if s.buf == nil {
++		s.buf = make([]byte, blockRows*recordSize)
++	}
++	count = min(count, blockRows-place%blockRows, StoreRows-place)
++	n, err := s.file.ReadAt(s.buf[:count*recordSize], int64(place)*recordSize)
++	if err != nil && !errors.Is(err, io.EOF) {
++		return nil, err
++	}
++	return s.buf[:n-n%recordSize], nil
++}
++
++func (s *store) oldestLocked() uint64 {
++	if s.next <= StoreRows {
++		return 0
++	}
++	return s.next - StoreRows
++}
++
++// append writes the buckets and returns when they are on the disk. After an
++// error none of them counts as written, and the next call writes over them.
++func (s *store) append(buckets []Bucket) error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if err := s.openLocked(); err != nil {
++		return err
++	}
++	for done := 0; done < len(buckets); {
++		seq := s.next + uint64(done)
++		place := seq % StoreRows
++		run := min(len(buckets)-done, int(StoreRows-place))
++		if size := run * recordSize; cap(s.out) < size {
++			s.out = make([]byte, size)
++		}
++		out := s.out[:run*recordSize]
++		for i := range run {
++			encodeRecord(out[i*recordSize:], seq+uint64(i), s.run, &buckets[done+i])
++		}
++		if _, err := s.file.WriteAt(out, int64(place)*recordSize); err != nil {
++			return err
++		}
++		done += run
++	}
++	if err := s.file.Sync(); err != nil {
++		return err
++	}
++	for i := range buckets {
++		s.noteLocked((s.next+uint64(i))%StoreRows, buckets[i].Start)
++	}
++	s.next += uint64(len(buckets))
++	return nil
++}
++
++// atLocked returns one record, or false when it is gone or damaged.
++func (s *store) atLocked(seq uint64) (storedBucket, bool, error) {
++	if seq < s.oldestLocked() || seq >= s.next {
++		return storedBucket{}, false, nil
++	}
++	place := seq % StoreRows
++	data, err := s.readLocked(place, 1)
++	if err != nil || len(data) == 0 {
++		return storedBucket{}, false, err
++	}
++	found, b, ok := decodeRecord(data, place)
++	return b, ok && found == seq, nil
++}
++
++// scanLocked calls visit for each record from seq on, in the order they were
++// written, until visit returns false. Blocks that hold nothing from the time
++// notBefore on are skipped while seq is before filterEnd.
++func (s *store) scanLocked(seq, filterEnd uint64, notBefore int64, visit func(seq uint64, b storedBucket) bool) error {
++	for seq < s.next {
++		place := seq % StoreRows
++		blockEnd := seq + min(blockRows-place%blockRows, StoreRows-place)
++		if blockEnd <= filterEnd && s.newest[place/blockRows] < notBefore {
++			seq = blockEnd
++			continue
++		}
++		data, err := s.readLocked(place, s.next-seq)
++		if err != nil {
++			return err
++		}
++		if len(data) == 0 {
++			// The file is shorter than it was. The ring goes on at its
++			// beginning.
++			seq += StoreRows - place
++			continue
++		}
++		for ; len(data) > 0; data, seq, place = data[recordSize:], seq+1, place+1 {
++			found, b, ok := decodeRecord(data, place)
++			if ok && found == seq && !visit(seq, b) {
++				return nil
++			}
++		}
++	}
++	return nil
++}
++
++func (s *store) close() {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.closeLocked()
++}
++
++// discard deletes the file, for good: nothing is written after it.
++func (s *store) discard() error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.discarded = true
++	s.closeLocked()
++	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
++		return err
++	}
++	return nil
++}
++
++func (s *store) closeLocked() {
++	if s.file != nil {
++		_ = s.file.Close()
++		s.file = nil
++	}
++}
+diff --git a/internal/dchistory/store_test.go b/internal/dchistory/store_test.go
+new file mode 100644
+index 00000000..53be577f
+--- /dev/null
++++ b/internal/dchistory/store_test.go
+@@ -0,0 +1,392 @@
++package dchistory
++
++import (
++	"os"
++	"path/filepath"
++	"slices"
++	"sync"
++	"testing"
++	"time"
++)
++
++func testBuckets(first, count int) []Bucket {
++	buckets := make([]Bucket, count)
++	for i := range buckets {
++		n := int32(first + i)
++		buckets[i] = Bucket{
++			Start: testStart.Unix() + int64(n)*BucketSeconds, Readings: 10, On: n%2 == 0, Changed: n%3 == 0,
++			MilliVolts: Values{n, n + 1, n + 2}, MilliAmps: Values{-n, 0, n}, MilliWatts: Values{n, n, n},
++		}
++	}
++	return buckets
++}
++
++func mustAppend(t testing.TB, s *store, buckets []Bucket) {
++	t.Helper()
++	if err := s.append(buckets); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func storedRows(t testing.TB, s *store) []Bucket {
++	t.Helper()
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if err := s.openLocked(); err != nil {
++		t.Fatal(err)
++	}
++	var rows []Bucket
++	if err := s.scanLocked(s.oldestLocked(), 0, 0, func(_ uint64, b storedBucket) bool {
++		rows = append(rows, b.Bucket)
++		return true
++	}); err != nil {
++		t.Fatal(err)
++	}
++	return rows
++}
++
++// fullStore holds more than fits, so its ring has wrapped.
++func fullStore(t testing.TB, path string, total int) *store {
++	s := &store{path: path}
++	for at := 0; at < total; at += 5000 {
++		mustAppend(t, s, testBuckets(at, min(5000, total-at)))
++	}
++	return s
++}
++
++func TestStoreHasAFixedSize(t *testing.T) {
++	t.Parallel()
++	path := filepath.Join(t.TempDir(), "history")
++	const total = StoreRows + 12_345
++	s := fullStore(t, path, total)
++	for _, reopened := range []bool{false, true} {
++		if reopened {
++			s.close()
++		}
++		if rows := storedRows(t, s); !slices.Equal(rows, testBuckets(total-StoreRows, StoreRows)) {
++			t.Fatalf("got %d rows, or wrong ones (reopened: %v)", len(rows), reopened)
++		}
++	}
++	s.close()
++	info, err := os.Stat(path)
++	if err != nil || info.Size() != StoreBytes || StoreBytes != 13_478_400 {
++		t.Fatalf("the file has %d bytes, want %d: %v", info.Size(), StoreBytes, err)
++	}
++}
++
++// A power cut can leave any part of the last batch. Everything before it is
++// kept, whole records of it too, and the next batch goes on after them.
++func TestTornTail(t *testing.T) {
++	t.Parallel()
++	const kept, batch = 40, 18
++	dir := t.TempDir()
++	whole := &store{path: filepath.Join(dir, "whole")}
++	mustAppend(t, whole, testBuckets(0, kept))
++	mustAppend(t, whole, testBuckets(kept, batch))
++	whole.close()
++	data, err := os.ReadFile(whole.path)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	check := func(what string, cut int, content []byte, survive int) {
++		t.Helper()
++		s := &store{path: filepath.Join(dir, "cut")}
++		if err := os.WriteFile(s.path, content, 0o600); err != nil {
++			t.Fatal(err)
++		}
++		defer s.close()
++		if rows := storedRows(t, s); !slices.Equal(rows, testBuckets(0, survive)) {
++			t.Fatalf("%s at byte %d: %d rows are left, want %d", what, cut, len(rows), survive)
++		}
++		mustAppend(t, s, testBuckets(survive, 3))
++		s.close()
++		if rows := storedRows(t, s); !slices.Equal(rows, testBuckets(0, survive+3)) {
++			t.Fatalf("%s at byte %d: wrong rows after the next batch", what, cut)
++		}
++	}
++	for cut := kept * recordSize; cut <= len(data); cut++ {
++		check("file cut", cut, data[:cut], cut/recordSize)
++		// The file system may have grown the file before the data arrived.
++		zeroed := make([]byte, len(data))
++		copy(zeroed, data[:cut])
++		survive := cut / recordSize
++		// The last bytes of a record can be zero anyway.
++		if survive < kept+batch && slices.Equal(zeroed[:(survive+1)*recordSize], data[:(survive+1)*recordSize]) {
++			survive++
++		}
++		check("zeros from", cut, zeroed, survive)
++	}
++}
++
++// Once the ring is full, a batch overwrites the oldest rows. A cut then
++// leaves a mix of new and old bytes.
++func TestTornOverwrite(t *testing.T) {
++	t.Parallel()
++	path := filepath.Join(t.TempDir(), "history")
++	s := fullStore(t, path, StoreRows+100)
++	s.close()
++	file, err := os.OpenFile(path, os.O_RDWR, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer file.Close()
++
++	old := make([]byte, 2*recordSize)
++	if _, err := file.ReadAt(old, 100*recordSize); err != nil {
++		t.Fatal(err)
++	}
++	next := make([]byte, 2*recordSize)
++	for i, b := range testBuckets(StoreRows+100, 2) {
++		encodeRecord(next[i*recordSize:], StoreRows+100+uint64(i), 0, &b)
++	}
++	const offset = 100 * recordSize
++	// Each cut needs a scan of the whole file, so not every byte is tried.
++	for _, cut := range []int{1, 4, 10, 20, 51, 52, 53, 60, 103} {
++		if _, err := file.WriteAt(next[:cut], offset); err != nil {
++			t.Fatal(err)
++		}
++		s := &store{path: path}
++		rows := storedRows(t, s)
++		s.close()
++		// A cut in front of bytes that do not change leaves a whole record.
++		mixed := append(slices.Clone(next[:cut]), old[cut:]...)
++		whole := cut / recordSize
++		if whole < 2 && slices.Equal(mixed[:(whole+1)*recordSize], next[:(whole+1)*recordSize]) {
++			whole++
++		}
++		last := testBuckets(StoreRows+100+whole-1, 1)[0]
++		if rows[len(rows)-1] != last {
++			t.Fatalf("cut at %d: the last row is %+v, want %+v", cut, rows[len(rows)-1], last)
++		}
++		// Only the row that was being overwritten may be missing.
++		if len(rows) < StoreRows-1 {
++			t.Fatalf("cut at %d: %d rows are left", cut, len(rows))
++		}
++	}
++}
++
++func TestDamagedRowIsLeftOut(t *testing.T) {
++	t.Parallel()
++	path := filepath.Join(t.TempDir(), "history")
++	s := &store{path: path}
++	mustAppend(t, s, testBuckets(0, 30))
++	s.close()
++	data, _ := os.ReadFile(path)
++	data[10*recordSize+20] ^= 1
++	if err := os.WriteFile(path, data, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	want := append(testBuckets(0, 10), testBuckets(11, 19)...)
++	if rows := storedRows(t, s); !slices.Equal(rows, want) {
++		t.Fatalf("got %d rows", len(rows))
++	}
++	s.close()
++}
++
++func TestRetention(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	// One bucket an hour for 40 days: the file is far from full.
++	for range 40 * 24 {
++		g.Record(Reading{MilliVolts: 1})
++		g.advance(time.Hour)
++		g.Tick()
++	}
++	g.Flush()
++	rows := g.all(Query{Resolution: ResolutionBucket})
++	oldest := g.now() - Retention.Milliseconds()
++	if len(rows) != 30*24 || rows[0].Time < oldest {
++		t.Fatalf("got %d buckets from %d on, want %d from %d on", len(rows), rows[0].Time, 30*24, oldest)
++	}
++	if rows := g.all(Query{Resolution: ResolutionBucket, Since: testStart.UnixMilli()}); len(rows) != 30*24 {
++		t.Fatalf("since the start: got %d buckets", len(rows))
++	}
++}
++
++func TestPagingWhileReadingsArrive(t *testing.T) {
++	t.Parallel()
++	for _, resolution := range []string{ResolutionSecond, ResolutionBucket} {
++		t.Run(resolution, func(t *testing.T) {
++			g := newRig(t, testStart, true)
++			g.run(3000)
++			g.Flush()
++
++			// Readings arrive from another goroutine, as from the extension.
++			const more = 500
++			done := make(chan struct{})
++			go func() {
++				defer close(done)
++				for range more / 10 {
++					g.run(10)
++					g.Flush()
++				}
++			}()
++			var rows []Row
++			cursor, finished := "", false
++			for {
++				select {
++				case <-done:
++					finished = true
++				default:
++				}
++				page := g.query(Query{Resolution: resolution, Limit: 7, Cursor: cursor})
++				if len(page.Rows) > 7 || page.Missed {
++					t.Fatalf("bad page: %d rows, missed %v", len(page.Rows), page.Missed)
++				}
++				rows = append(rows, page.Rows...)
++				cursor = page.Cursor
++				if finished && !page.More {
++					break
++				}
++			}
++			step, want := int64(1000), 3000+more
++			if resolution == ResolutionBucket {
++				step, want = 10_000, want/10
++			}
++			if len(rows) != want {
++				t.Fatalf("got %d rows, want %d", len(rows), want)
++			}
++			checkSteps(t, rows, testStart.UnixMilli(), step)
++		})
++	}
++}
++
++func TestWalkOfAFullStore(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	fullStore(t, g.path, StoreRows+777).close()
++	g.advance((StoreRows + 777) * BucketSeconds * time.Second)
++	rows := g.all(Query{Resolution: ResolutionBucket, MaxRows: 5000})
++	if len(rows) != StoreRows {
++		t.Fatalf("got %d rows, want %d", len(rows), StoreRows)
++	}
++	checkSteps(t, rows, testStart.UnixMilli()+777*10_000, 10_000)
++
++	for _, back := range []int{1, 1000, 1024, 1025, 100_000, StoreRows - 1} {
++		since := g.now() - int64(back)*10_000
++		page := g.query(Query{Resolution: ResolutionBucket, Since: since, Limit: 1})
++		if page.Rows[0].Time != since {
++			t.Fatalf("since %d starts at %d", since, page.Rows[0].Time)
++		}
++	}
++}
++
++func TestSinceAndCap(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	g.run(3000)
++	g.Flush()
++	for _, q := range []Query{{}, {Limit: 1_000_000}, {Resolution: ResolutionSecond}} {
++		q.MaxRows = 50
++		if page := g.query(q); len(page.Rows) != 50 || !page.More {
++			t.Fatalf("%+v: got %d rows, more %v", q, len(page.Rows), page.More)
++		}
++	}
++	since := testStart.UnixMilli() + 1_000_500
++	page := g.query(Query{Since: since})
++	if page.Resolution != ResolutionSecond || page.Rows[0].Time != since+500 {
++		t.Fatalf("since: %s from %d", page.Resolution, page.From)
++	}
++	page = g.query(Query{Since: g.now() - 2*3_600_000})
++	if page.Resolution != ResolutionBucket || len(page.Rows) != 300 || page.More {
++		t.Fatalf("two hours: %s, %d rows", page.Resolution, len(page.Rows))
++	}
++	page = g.query(Query{Since: g.now() + 1000})
++	if len(page.Rows) != 0 || page.More || page.From != 0 {
++		t.Fatalf("the future: %+v", page)
++	}
++}
++
++func TestCursorAfterARestart(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	g.run(1000)
++	g.Flush()
++	_, buckets := g.follow(Query{Resolution: ResolutionBucket})
++	_, readings := g.follow(Query{Resolution: ResolutionSecond})
++	last := g.now() - 1000
++
++	g.restart()
++	g.run(1200)
++	g.Flush()
++	page := g.query(Query{Cursor: buckets})
++	if page.Missed || len(page.Rows) != 120 {
++		t.Fatalf("buckets: missed %v, %d rows", page.Missed, len(page.Rows))
++	}
++	page = g.query(Query{Cursor: readings, MaxRows: 5000})
++	if !page.Missed || len(page.Rows) != 1200 || page.Rows[0].Time != last+1000 {
++		t.Fatalf("readings: missed %v, %d rows from %d", page.Missed, len(page.Rows), page.From)
++	}
++
++	// The file was deleted: the numbers start again.
++	g.store.close()
++	if err := os.Remove(g.path); err != nil {
++		t.Fatal(err)
++	}
++	g.restart()
++	g.run(2000)
++	g.Flush()
++	page = g.query(Query{Cursor: buckets})
++	if !page.Missed || len(page.Rows) != 200 {
++		t.Fatalf("new file: missed %v, %d rows", page.Missed, len(page.Rows))
++	}
++	if page = g.query(Query{Cursor: page.Cursor}); page.Missed || len(page.Rows) != 0 {
++		t.Fatalf("after it: missed %v, %d rows", page.Missed, len(page.Rows))
++	}
++}
++
++func TestCursorThatIsTooOld(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	g.run(10)
++	cursor := g.query(Query{Resolution: ResolutionSecond}).Cursor
++	g.run(hourOfReadings + 50)
++	page := g.query(Query{Cursor: cursor})
++	if !page.Missed || page.Rows[0].Time != g.now()-3_600_000 {
++		t.Fatalf("missed %v, from %d", page.Missed, page.From)
++	}
++}
++
++func TestBadQueries(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	g.run(10)
++	for _, q := range []Query{
++		{Resolution: "5m"},
++		{Since: -1},
++		{Limit: -1},
++		{Cursor: "x"},
++		{Cursor: "1s.1.2.3.4"},
++		{Cursor: "auto.0.0.0.0.0"},
++		{Cursor: "1s.0.-1.0.0.0"},
++		{Cursor: "10s.0.0.0.0.0", Resolution: ResolutionSecond},
++	} {
++		if _, err := g.Query(q); err == nil {
++			t.Errorf("%+v was accepted", q)
++		}
++	}
++	// A made-up cursor gives an answer, not a crash.
++	for _, c := range []string{"10s.0.9223372036854775807.1.0.0", "1s.0.9223372036854775807.1.0.0", "10s.0.0.0.9223372036854775807.9223372036854775807"} {
++		g.query(Query{Cursor: c})
++	}
++}
++
++func TestQueriesAndFlushesAtTheSameTime(t *testing.T) {
++	t.Parallel()
++	g := newRig(t, testStart, true)
++	var wg sync.WaitGroup
++	for _, work := range []func(){
++		func() { g.run(5) },
++		g.Flush,
++		func() { _, _ = g.Query(Query{Resolution: ResolutionBucket, MaxRows: 5}) },
++		func() { _, _ = g.Query(Query{Resolution: ResolutionSecond, MaxRows: 5}) },
++	} {
++		wg.Go(func() {
++			for range 50 {
++				work()
++			}
++		})
++	}
++	wg.Wait()
++}
+diff --git a/internal/dchistory/system_linux.go b/internal/dchistory/system_linux.go
+new file mode 100644
+index 00000000..d70cc8a3
+--- /dev/null
++++ b/internal/dchistory/system_linux.go
+@@ -0,0 +1,27 @@
++//go:build linux
++
++package dchistory
++
++import (
++	"os"
++	"time"
++
++	"golang.org/x/sys/unix"
++)
++
++// SystemClock is the Clock of the system. Its monotonic time is that since the
++// boot, and includes the time that the system was suspended.
++func SystemClock() Clock {
++	return func() (wall, mono int64) {
++		// This call cannot fail: the clock exists since Linux 2.6.39.
++		var boot unix.Timespec
++		_ = unix.ClockGettime(unix.CLOCK_BOOTTIME, &boot)
++		return time.Now().UnixMilli(), boot.Nano() / int64(time.Millisecond)
++	}
++}
++
++// lockFile fails when another process, or another handle of this one, has the
++// file. The lock ends with the handle.
++func lockFile(file *os.File) error {
++	return unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB)
++}
+diff --git a/internal/dchistory/system_notlinux.go b/internal/dchistory/system_notlinux.go
+new file mode 100644
+index 00000000..6d6f0dfa
+--- /dev/null
++++ b/internal/dchistory/system_notlinux.go
+@@ -0,0 +1,19 @@
++//go:build !linux
++
++package dchistory
++
++import (
++	"os"
++	"time"
++)
++
++// SystemClock is the Clock of the system.
++func SystemClock() Clock {
++	start := time.Now()
++	return func() (wall, mono int64) {
++		now := time.Now()
++		return now.UnixMilli(), now.Sub(start).Milliseconds()
++	}
++}
++
++func lockFile(*os.File) error { return nil }
+diff --git a/jsonrpc.go b/jsonrpc.go
+index d4e7cb65..addae031 100644
+--- a/jsonrpc.go
++++ b/jsonrpc.go
+@@ -838,6 +838,7 @@ var factoryResetPaths = []string{
+ 	sshKeyDir,
+ 	tailscaleStatePath,
+ 	netbirdStatePath,
++	dcHistoryPath,
+ 	serialSettingsPath,
+ 	SerialCommandHistoryPath,
+ 	failsafeDefaultLastCrashPath,
+@@ -853,6 +854,21 @@ func beginConfigDiscard() func() {
+ 	return localAccessMu.Unlock
+ }
+ 
++func removeUserData() []error {
++	var errs []error
++	if err := discardDCHistory(); err != nil {
++		logger.Warn().Err(err).Msg("failed to remove the DC power history during factory reset")
++		errs = append(errs, err)
++	}
++	for _, path := range factoryResetPaths {
++		if err := os.RemoveAll(path); err != nil {
++			logger.Warn().Err(err).Str("path", path).Msg("failed to remove path during factory reset")
++			errs = append(errs, err)
++		}
++	}
++	return errs
++}
++
+ func rpcFactoryReset() error {
+ 	logger.Info().Msg("Factory reset initiated, removing all user data")
+ 
+@@ -878,14 +894,7 @@ func rpcFactoryReset() error {
+ 		logger.Warn().Err(err).Msg("failed to log out of netbird during factory reset")
+ 	}
+ 
+-	var errs []error
+-	for _, path := range factoryResetPaths {
+-		if err := os.RemoveAll(path); err != nil {
+-			logger.Warn().Err(err).Str("path", path).Msg("failed to remove path during factory reset")
+-			errs = append(errs, err)
+-		}
+-	}
+-
++	errs := removeUserData()
+ 	if len(errs) > 0 {
+ 		logger.Warn().Int("errors", len(errs)).Msg("factory reset completed with errors, rebooting anyway")
+ 	} else {
+@@ -1765,6 +1774,7 @@ var rpcHandlers = map[string]RPCHandler{
+ 	"setAudioConfig":             {Func: rpcSetAudioConfig, Params: []string{"params"}},
+ 	"getAudioConfig":             {Func: rpcGetAudioConfig},
+ 	"getDCPowerState":            {Func: rpcGetDCPowerState, Role: APIRoleView},
++	"getDCPowerHistory":          {Func: rpcGetDCPowerHistory, OptionalParams: []string{"since", "resolution", "limit", "cursor"}, Role: APIRoleView},
+ 	"setDCPowerState":            {Func: rpcSetDCPowerState, Params: []string{"enabled"}, Role: APIRoleControl},
+ 	"setDCRestoreState":          {Func: rpcSetDCRestoreState, Params: []string{"state"}},
+ 	"getDCFirmwareState":         {Func: rpcGetDCFirmwareState, Role: APIRoleView},
+diff --git a/main.go b/main.go
+index bbec6f48..ec4df2b3 100644
+--- a/main.go
++++ b/main.go
+@@ -184,6 +184,7 @@ func Main() {
+ 	go RunWebsocketClient()
+ 	initPublicIPState()
+ 
++	initDCHistory()
+ 	initSerialPort()
+ 
+ 	setProcTitle("ready")
+@@ -193,6 +194,7 @@ func Main() {
+ 	<-sigs
+ 
+ 	logger.Log().Msg("JetKVM Shutting Down")
++	closeDCHistory()
+ 
+ 	if mDNS != nil {
+ 		// Close the multicast sockets so we stop responding to
+diff --git a/serial.go b/serial.go
+index 3fa01379..bfc3901f 100644
+--- a/serial.go
++++ b/serial.go
+@@ -354,6 +354,7 @@ func runDCControl(port io.Reader, stop <-chan struct{}, link *dcPowerLink, publi
+ 
+ 		// Update Prometheus metrics
+ 		updateDCMetrics(snapshot)
++		recordDCHistory(snapshot.IsOn, restoreState, milliVolts, milliAmps, milliWatts)
+ 
+ 		select {
+ 		case readings <- snapshot:
+diff --git a/ui/e2e/dc-history.spec.ts b/ui/e2e/dc-history.spec.ts
+new file mode 100644
+index 00000000..c9249a03
+--- /dev/null
++++ b/ui/e2e/dc-history.spec.ts
+@@ -0,0 +1,185 @@
++import { test, expect, type Page } from "@playwright/test";
++
++import { callJsonRpc, withRpcPage } from "./helpers";
++
++// The KVM keeps the readings of the DC power extension. These tests need a
++// device whose active extension is the DC power extension and sends readings;
++// without one they skip. They only read, and change nothing.
++//
++// The suite's global setup and teardown do change the device, whichever tests
++// are selected and also when these skip: with a device shell the teardown
++// deletes the configuration, and BASELINE_BINARY_PATH installs that app. On a
++// device in use, run this spec with JETKVM_DEVICE_SSH=0 and without
++// BASELINE_BINARY_PATH. It needs neither a shell nor that file.
++
++const SECOND_ROWS_WAIT_MS = 5_000;
++const BUCKET_MS = 10_000;
++// The most rows in one answer, whatever limit is asked for.
++const MAX_ROWS = 300;
++
++interface Row {
++  time: number;
++  readings: number;
++  isOn: boolean;
++  changed: boolean;
++  mV: [number, number, number];
++  mA: [number, number, number];
++  mW: [number, number, number];
++  restoreState?: number;
++}
++
++interface History {
++  active: boolean;
++  clockSet: boolean;
++  resolution: "1s" | "10s";
++  from: number;
++  to: number;
++  rows: Row[];
++  more: boolean;
++  missed: boolean;
++  cursor: string;
++}
++
++interface Query {
++  since?: number;
++  resolution?: "auto" | "1s" | "10s";
++  limit?: number;
++  cursor?: string;
++}
++
++const history = async (page: Page, query: Query = {}) =>
++  (await callJsonRpc(page, "getDCPowerHistory", { ...query })) as History;
++
++function checkPage(page: History): void {
++  expect(page.active).toBe(true);
++  for (const row of page.rows) {
++    expect(row.readings).toBeGreaterThan(0);
++    for (const [min, avg, max] of [row.mV, row.mA, row.mW]) {
++      expect(min).toBeLessThanOrEqual(avg);
++      expect(avg).toBeLessThanOrEqual(max);
++    }
++    expect(row.time).toBeGreaterThanOrEqual(page.from);
++    expect(row.time).toBeLessThanOrEqual(page.to);
++  }
++}
++
++/** Follow the cursor until nothing is left, or until `enough` rows. */
++async function follow(page: Page, query: Query, enough = Infinity) {
++  const rows: Row[] = [];
++  let answer = await history(page, query);
++  for (;;) {
++    checkPage(answer);
++    expect(answer.missed, "rows were lost between two pages").toBe(false);
++    if (query.limit) expect(answer.rows.length).toBeLessThanOrEqual(query.limit);
++    rows.push(...answer.rows);
++    if (!answer.more || rows.length >= enough) return { rows, cursor: answer.cursor };
++    expect(answer.rows.length, "a page before the last one has rows").toBeGreaterThan(0);
++    answer = await history(page, { limit: query.limit, cursor: answer.cursor });
++  }
++}
++
++test.describe("DC power history", () => {
++  // Reads only, and says why the device cannot be used. The shared helpers
++  // would set up a device that is not set up.
++  test.beforeAll(async ({ browser }) => {
++    const origin = new URL(process.env.JETKVM_URL!).origin;
++    const status = await fetch(`${origin}/device/status`);
++    if (!status.ok) throw new Error(`device status failed: ${status.status}`);
++    const { isSetup } = (await status.json()) as { isSetup: boolean };
++    test.skip(!isSetup, "the device is not set up");
++    const probe = await fetch(`${origin}/device`);
++    test.skip(probe.status === 401, "the device is password protected");
++
++    await withRpcPage(browser, async page => {
++      const extension = (await callJsonRpc(page, "getActiveExtension")) as string;
++      test.skip(
++        extension !== "dc-power",
++        `the active extension is "${extension}", not the DC power extension`,
++      );
++      const before = await history(page, { resolution: "1s" }).catch((error: unknown) => {
++        test.skip(/method not found/i.test(String(error)), "the device has no DC power history");
++        throw error;
++      });
++      test.skip(!before.clockSet, "the device does not know the time");
++      const { cursor } = await follow(page, { resolution: "1s" });
++      await page.waitForTimeout(SECOND_ROWS_WAIT_MS);
++      const after = await history(page, { cursor });
++      test.skip(after.rows.length === 0, "the DC power extension sends no readings");
++    });
++  });
++
++  test("new readings arrive after the cursor, each one once @dc-history", async ({ browser }) => {
++    await withRpcPage(browser, async page => {
++      const since = Date.now() - 60 * 60 * 1000;
++      const first = await follow(page, { resolution: "1s", since });
++      await page.waitForTimeout(SECOND_ROWS_WAIT_MS);
++      const second = await follow(page, { cursor: first.cursor });
++
++      // One reading a second, give or take the time of the calls.
++      expect(second.rows.length).toBeGreaterThanOrEqual(3);
++      expect(second.rows.length).toBeLessThanOrEqual(30);
++      const times = [...first.rows, ...second.rows].map(row => row.time);
++      expect(new Set(times).size, "a reading came twice").toBe(times.length);
++      for (const row of second.rows) {
++        expect(row.readings).toBe(1);
++        expect(Math.abs(row.time - Date.now()), "the time of a new reading").toBeLessThan(120_000);
++      }
++
++      // The newest one is what the KVM shows as the present state, unless the
++      // load has changed in between; the voltage hardly does.
++      const state = (await callJsonRpc(page, "getDCPowerState")) as { voltage: number };
++      const latest = second.rows[second.rows.length - 1];
++      expect(Math.abs(latest.mV[1] / 1000 - state.voltage)).toBeLessThan(2);
++    });
++  });
++
++  test("small pages give the same readings as large ones @dc-history", async ({ browser }) => {
++    await withRpcPage(browser, async page => {
++      const newest = await history(page, { resolution: "1s", since: Date.now() - 30_000 });
++      test.skip(newest.rows.length < 5, "there are not enough readings yet");
++      const since = newest.rows[0].time;
++
++      const small = await follow(page, { resolution: "1s", since, limit: 3 });
++      const large = await follow(page, { resolution: "1s", since });
++      expect(large.rows.slice(0, small.rows.length)).toEqual(small.rows);
++      expect(small.rows.length).toBeGreaterThanOrEqual(newest.rows.length);
++    });
++  });
++
++  test("the stored buckets page without a gap in the answer @dc-history", async ({ browser }) => {
++    await withRpcPage(browser, async page => {
++      const large = await follow(page, { resolution: "10s", limit: 60 }, 60);
++      test.skip(large.rows.length === 0, "no bucket is stored yet; the first takes 3 minutes");
++      const small = await follow(
++        page,
++        { resolution: "10s", since: large.rows[0].time, limit: 7 },
++        large.rows.length,
++      );
++      expect(small.rows.slice(0, large.rows.length)).toEqual(large.rows);
++      for (const row of large.rows) expect(row.time % BUCKET_MS).toBe(0);
++    });
++  });
++
++  test("the server keeps to the limit and refuses a wrong query @dc-history", async ({
++    browser,
++  }) => {
++    await withRpcPage(browser, async page => {
++      const two = await history(page, { resolution: "1s", limit: 2 });
++      expect(two.rows.length, "rows with limit 2").toBe(2);
++      expect(two.more).toBe(true);
++      await expect(callJsonRpc(page, "getDCPowerHistory", { cursor: "x" })).rejects.toThrow(
++        /cursor/,
++      );
++    });
++  });
++
++  test("the server has a cap of its own @dc-history", async ({ browser }) => {
++    await withRpcPage(browser, async page => {
++      const all = await follow(page, { resolution: "1s" }, MAX_ROWS + 1);
++      test.skip(all.rows.length <= MAX_ROWS, "the cap shows after 5 minutes of readings");
++      const capped = await history(page, { resolution: "1s", limit: 1_000_000 });
++      expect(capped.rows.length).toBe(MAX_ROWS);
++      expect(capped.more).toBe(true);
++    });
++  });
++});
+diff --git a/web.go b/web.go
+index 886a8a69..654a3620 100644
+--- a/web.go
++++ b/web.go
+@@ -196,6 +196,7 @@ func setupRouter() *gin.Engine {
+ 
+ 	r.POST("/api/rpc", handleAPIRPC)
+ 	r.GET("/api/screenshot", handleAPIScreenshot)
++	r.GET("/api/dc-power/history", handleAPIDCPowerHistory)
+ 	r.POST("/api/mcp", handleAPIMCP)
+ 
+ 	// Developer mode protected routes
+-- 
+2.53.0
+
