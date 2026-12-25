@@ -31,6 +31,43 @@ type RateLimiter struct {
 	mu      sync.RWMutex
 	entries map[string]*rateLimitEntry
 	stopCh  chan struct{}
+
+	checksMu sync.Mutex
+	checks   map[string]*passwordCheckTurn
+}
+
+// passwordCheckTurn lets the password checks of one IP run one after the other.
+type passwordCheckTurn struct {
+	mu sync.Mutex
+	// users counts who has the turn or waits for it. checksMu guards it.
+	users int
+}
+
+// takeTurn waits until no other password check runs for the IP. The limit is looked at, the
+// password compared and the result counted in one turn: guesses that come together, on
+// whatever route, all count.
+func (rl *RateLimiter) takeTurn(ip string) (done func()) {
+	rl.checksMu.Lock()
+	turn := rl.checks[ip]
+	if turn == nil {
+		if rl.checks == nil {
+			rl.checks = make(map[string]*passwordCheckTurn)
+		}
+		turn = &passwordCheckTurn{}
+		rl.checks[ip] = turn
+	}
+	turn.users++
+	rl.checksMu.Unlock()
+
+	turn.mu.Lock()
+	return func() {
+		turn.mu.Unlock()
+		rl.checksMu.Lock()
+		defer rl.checksMu.Unlock()
+		if turn.users--; turn.users == 0 {
+			delete(rl.checks, ip)
+		}
+	}
 }
 
 // NewRateLimiter creates a new rate limiter with automatic cleanup
@@ -183,17 +220,22 @@ const (
 	passwordLockedOut
 )
 
+// checkPassword is the one way in for a guess at the local password without a session: the
+// login, basic auth and the cloud pairing all come through here.
 func checkPassword(c *gin.Context, password string) (passwordCheckResult, int) {
-	if config.HashedPassword == "" {
+	ip := c.ClientIP()
+	defer passwordRateLimiter.takeTurn(ip)()
+
+	hash := localPasswordHash()
+	if hash == "" {
 		return passwordWrong, 0
 	}
 
-	ip := c.ClientIP()
 	if allowed, retryAfter := passwordRateLimiter.IsAllowed(ip); !allowed {
 		return passwordLockedOut, retryAfter
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(config.HashedPassword), []byte(password)); err != nil {
+	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)); err != nil {
 		passwordRateLimiter.RecordFailure(ip)
 		return passwordWrong, 0
 	}

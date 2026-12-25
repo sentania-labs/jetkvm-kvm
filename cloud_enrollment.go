@@ -208,7 +208,7 @@ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudE
 		}
 		return started, nil
 	}
-	cloudURL, transport := config.CloudURL, cloudTransport()
+	cloudURL, transport := cloudAPIURL(), cloudTransport()
 	var refused error
 	switch {
 	case paired == nil && cloudPairing.pending():
@@ -568,7 +568,7 @@ func (m *cloudEnrollmentManager) approve(session *cloudEnrollmentSession, secret
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.current != session || config.CloudURL != session.cloudURL || config.CloudToken != "" {
+	if m.current != session || cloudAPIURL() != session.cloudURL || config.CloudToken != "" {
 		return errors.New("enrollment was cancelled before the cloud approved it")
 	}
 	if !time.Now().Before(session.expiresAt) {

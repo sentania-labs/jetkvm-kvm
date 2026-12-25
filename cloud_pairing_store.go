@@ -173,7 +173,10 @@ func (change *cloudPairingChange) save() error {
 		}
 		logExtraCA("added extra CA certificates of a cloud pairing", buildExtraCA(string(change.ca)).check.Certificates)
 	}
+	accessConfigMu.Lock()
 	change.applyTo(config)
+	accessConfigMu.Unlock()
+	cloudPairingsStored++
 	logger.Info().Str("path", configPath).Msg("config saved")
 	return nil
 }

@@ -228,7 +228,7 @@ var wireguardUp = func() bool {
 }
 
 func cloudConnected() bool {
-	return config.CloudToken != "" && config.CloudURL != "" && getCloudConnectionState() == CloudConnectionStateConnected
+	return config.CloudToken != "" && cloudAPIURL() != "" && getCloudConnectionState() == CloudConnectionStateConnected
 }
 
 func remoteWaysIn() []remoteWay {

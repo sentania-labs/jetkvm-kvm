@@ -170,10 +170,6 @@ type cloudPairingOperation struct {
 }
 
 type cloudPairingManager struct {
-	// proofMu lets one password at a time be checked, so requests that come together
-	// cannot get past the limit.
-	proofMu sync.Mutex
-
 	mu        sync.Mutex
 	session   *cloudPairingSession
 	operation *cloudPairingOperation
@@ -183,14 +179,17 @@ type cloudPairingManager struct {
 
 var cloudPairing cloudPairingManager
 
+// cloudPairingsStored counts the pairings that replaced the cloud. localAccessMu guards it.
+var cloudPairingsStored uint64
+
 // cloudPairingAuthMode is the local access as the pairing sees it: "" is a device that was
 // never set up. Whatever is neither that nor open needs the password. The caller holds
 // localAccessMu.
 func cloudPairingAuthMode() string {
 	switch {
-	case config.LocalAuthMode == "noPassword":
+	case localAuthMode() == "noPassword":
 		return "noPassword"
-	case config.LocalAuthMode == "" && config.HashedPassword == "":
+	case localAuthMode() == "" && localPasswordHash() == "":
 		return ""
 	}
 	return "password"
@@ -406,11 +405,8 @@ func (p *cloudPairingManager) proveCode(ctx context.Context, id, code string) (*
 // provePassword takes the local password. check is the check of the local login, with its
 // rate limit.
 func (p *cloudPairingManager) provePassword(ctx context.Context, check func() (passwordCheckResult, int)) (*cloudPairingOperation, *cloudPairingRefusal) {
-	p.proofMu.Lock()
-	defer p.proofMu.Unlock()
-
 	localAccessMu.Lock()
-	hashedPassword := config.HashedPassword
+	hashedPassword := localPasswordHash()
 	refused := p.refusalLocked()
 	localAccessMu.Unlock()
 	if refused != nil {
@@ -429,7 +425,7 @@ func (p *cloudPairingManager) provePassword(ctx context.Context, check func() (p
 
 	localAccessMu.Lock()
 	defer localAccessMu.Unlock()
-	if cloudPairingAuthMode() != "password" || config.HashedPassword != hashedPassword {
+	if cloudPairingAuthMode() != "password" || localPasswordHash() != hashedPassword {
 		return nil, refusedWrongProof
 	}
 	if refused := p.refusalLocked(); refused != nil {
@@ -444,7 +440,7 @@ func (p *cloudPairingManager) provePassword(ctx context.Context, check func() (p
 }
 
 func (p *cloudPairingManager) beginLocked(ctx context.Context, authMode string) *cloudPairingOperation {
-	operation := &cloudPairingOperation{authMode: authMode, hashedPassword: config.HashedPassword}
+	operation := &cloudPairingOperation{authMode: authMode, hashedPassword: localPasswordHash()}
 	operation.ctx, operation.cancel = context.WithCancel(ctx)
 	p.operation = operation
 	return operation
@@ -675,7 +671,7 @@ func (change *cloudPairingChange) commit() error {
 	if config.CloudToken != "" {
 		return errCloudEnrollmentAdopted
 	}
-	if cloudPairingAuthMode() != change.operation.authMode || config.HashedPassword != change.operation.hashedPassword {
+	if cloudPairingAuthMode() != change.operation.authMode || localPasswordHash() != change.operation.hashedPassword {
 		// The device was set up, or its password changed, since the proof.
 		return errCloudEnrollmentCancelled
 	}

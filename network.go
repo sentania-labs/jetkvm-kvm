@@ -158,7 +158,7 @@ func initPublicIPState() {
 	// but it will be initialized anyway to avoid nil pointer dereferences
 	ps := myip.NewPublicIPState(&myip.PublicIPStateConfig{
 		Logger:             networkLogger,
-		CloudflareEndpoint: config.CloudURL,
+		CloudflareEndpoint: cloudAPIURL(),
 		APIEndpoint:        "",
 		IPv4:               false,
 		IPv6:               false,
@@ -345,7 +345,7 @@ func rpcGetPublicIPAddresses(refresh bool) ([]myip.PublicIP, error) {
 
 	// Only allow refresh when cloud is adopted, to avoid sending requests
 	// to api.jetkvm.com when the user has not opted into cloud features.
-	if refresh && config.CloudToken != "" && config.CloudURL != "" {
+	if refresh && config.CloudToken != "" && cloudAPIURL() != "" {
 		if err := publicIPState.ForceUpdate(); err != nil {
 			return nil, err
 		}

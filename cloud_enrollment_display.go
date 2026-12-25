@@ -54,7 +54,7 @@ var (
 // cloudEnrollmentDisplayHost is where the user enters the code: the host of the cloud app,
 // or of the cloud API when no app URL is set.
 func cloudEnrollmentDisplayHost() string {
-	for _, raw := range []string{config.CloudAppURL, config.CloudURL} {
+	for _, raw := range []string{cloudAppURL(), cloudAPIURL()} {
 		if parsed, err := url.Parse(raw); err == nil && parsed.Host != "" {
 			return parsed.Host
 		}

@@ -859,7 +859,7 @@ func rpcFactoryReset() error {
 
 	defer beginConfigDiscard()()
 
-	if config.CloudToken != "" && config.CloudURL != "" {
+	if config.CloudToken != "" && cloudAPIURL() != "" {
 		if err := deregisterDevice(); err != nil {
 			logger.Warn().Err(err).Msg("failed to deregister device from cloud during factory reset")
 		}
@@ -1171,7 +1171,7 @@ func rpcSetUsbPointerType(pointerType string) error {
 func rpcSetCloudUrl(apiUrl string, appUrl string) error {
 	localAccessMu.Lock()
 	defer localAccessMu.Unlock()
-	currentCloudURL := config.CloudURL
+	currentCloudURL := cloudAPIURL()
 	if currentCloudURL != apiUrl {
 		if err := keepRemoteWayIn(remoteWayCloud); err != nil {
 			return err
@@ -1180,8 +1180,7 @@ func rpcSetCloudUrl(apiUrl string, appUrl string) error {
 	if currentCloudURL != apiUrl {
 		cloudEnrollment.cancel()
 	}
-	config.CloudURL = apiUrl
-	config.CloudAppURL = appUrl
+	setCloudURLs(apiUrl, appUrl)
 
 	if currentCloudURL != apiUrl {
 		disconnectCloud(fmt.Errorf("cloud url changed from %s to %s", currentCloudURL, apiUrl))

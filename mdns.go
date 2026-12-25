@@ -51,7 +51,7 @@ func getMdnsOptions() *mdns.MDNSOptions {
 		Mode:         config.NetworkConfig.MDNSMode.String,
 		TLSEnabled:   config.TLSMode != "",
 		LoopbackOnly: webServerLoopbackOnly,
-		SetupDone:    config.LocalAuthMode != "",
+		SetupDone:    localAuthMode() != "",
 		DeviceID:     GetDeviceID(),
 		Version:      GetBuiltAppVersion(),
 	})

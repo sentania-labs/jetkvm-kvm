@@ -236,7 +236,7 @@ func setCloudConnectionState(state CloudConnectionState) {
 	defer cloudConnectionStateLock.Unlock()
 
 	if cloudConnectionState == CloudConnectionStateDisconnected &&
-		(config.CloudToken == "" || config.CloudURL == "") {
+		(config.CloudToken == "" || cloudAPIURL() == "") {
 		state = CloudConnectionStateNotConfigured
 	}
 
@@ -296,9 +296,15 @@ func handleCloudRegister(c *gin.Context) {
 		return
 	}
 
-	client := &http.Client{Transport: cloudTransport(), Timeout: CloudAPIRequestTimeout}
+	// The credential is good for this cloud only. It is not stored when a pairing replaces the
+	// cloud meanwhile.
+	localAccessMu.Lock()
+	cloudURL, transport, pairings := cloudAPIURL(), cloudTransport(), cloudPairingsStored
+	localAccessMu.Unlock()
 
-	apiReq, err := http.NewRequest(http.MethodPost, config.CloudURL+"/devices/token", bytes.NewBuffer(jsonPayload))
+	client := &http.Client{Transport: transport, Timeout: CloudAPIRequestTimeout}
+
+	apiReq, err := http.NewRequest(http.MethodPost, cloudURL+"/devices/token", bytes.NewBuffer(jsonPayload))
 	if err != nil {
 		c.JSON(500, gin.H{"error": "Failed to create register request: " + err.Error()})
 		return
@@ -363,7 +369,14 @@ func handleCloudRegister(c *gin.Context) {
 		return
 	}
 
-	if err := adoptCloudRegistration(tokenResp.SecretToken, tokenResp.GoogleClientID+":"+idToken.Subject, tokenResp.OIDCIssuer); err != nil {
+	localAccessMu.Lock()
+	defer localAccessMu.Unlock()
+	if cloudPairingsStored != pairings {
+		cloudLogger.Warn().Msg("adoption not stored: a pairing replaced the cloud meanwhile")
+		c.JSON(http.StatusConflict, gin.H{"error": "The cloud of this device was changed during the adoption"})
+		return
+	}
+	if err := adoptCloudRegistrationLocked(tokenResp.SecretToken, tokenResp.GoogleClientID+":"+idToken.Subject, tokenResp.OIDCIssuer); err != nil {
 		c.JSON(500, gin.H{"error": "Failed to save configuration"})
 		return
 	}
@@ -376,6 +389,11 @@ func handleCloudRegister(c *gin.Context) {
 func adoptCloudRegistration(secretToken string, googleIdentity string, oidcIssuer string) error {
 	localAccessMu.Lock()
 	defer localAccessMu.Unlock()
+	return adoptCloudRegistrationLocked(secretToken, googleIdentity, oidcIssuer)
+}
+
+// adoptCloudRegistrationLocked is adoptCloudRegistration for a caller that holds localAccessMu.
+func adoptCloudRegistrationLocked(secretToken string, googleIdentity string, oidcIssuer string) error {
 	cloudEnrollment.cancel()
 	cloudPairing.cancel()
 	return storeCloudCredential(secretToken, googleIdentity, oidcIssuer)
@@ -422,7 +440,7 @@ func runWebsocketClient() error {
 		return fmt.Errorf("cloud token is not set")
 	}
 
-	wsURL, err := url.Parse(config.CloudURL)
+	wsURL, err := url.Parse(cloudAPIURL())
 	if err != nil {
 		return fmt.Errorf("failed to parse config.CloudURL: %w", err)
 	}
@@ -642,9 +660,9 @@ type CloudState struct {
 func rpcGetCloudState() CloudState {
 	return CloudState{
 		Online:    cloudConnected(),
-		Connected: config.CloudToken != "" && config.CloudURL != "",
-		URL:       config.CloudURL,
-		AppURL:    config.CloudAppURL,
+		Connected: config.CloudToken != "" && cloudAPIURL() != "",
+		URL:       cloudAPIURL(),
+		AppURL:    cloudAppURL(),
 	}
 }
 
@@ -685,11 +703,11 @@ func rpcDeregisterDevice() error {
 }
 
 func deregisterDevice() error {
-	if config.CloudToken == "" || config.CloudURL == "" {
+	if config.CloudToken == "" || cloudAPIURL() == "" {
 		return fmt.Errorf("cloud token or URL is not set")
 	}
 
-	if err := removeDeviceFromCloud(config.CloudURL, config.CloudToken); err != nil {
+	if err := removeDeviceFromCloud(cloudAPIURL(), config.CloudToken); err != nil {
 		cloudLogger.Warn().Err(err).Msg("could not remove the device from the cloud, deregistering on the device only")
 	}
 

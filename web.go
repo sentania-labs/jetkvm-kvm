@@ -550,7 +550,7 @@ func handleWebRTCSignalWsMessages(
 }
 
 func handleLogin(c *gin.Context) {
-	if config.LocalAuthMode == "noPassword" {
+	if localAuthMode() == "noPassword" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Login is disabled in noPassword mode"})
 		return
 	}
@@ -604,7 +604,7 @@ func handleLogout(c *gin.Context) {
 
 func protectedMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if config.LocalAuthMode == "noPassword" {
+		if localAuthMode() == "noPassword" {
 			c.Next()
 			return
 		}
@@ -686,7 +686,7 @@ func sendErrorJsonThenAbort(c *gin.Context, status int, message string) {
 // with every other endpoint on the device.
 func metricsAuthMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if config.LocalAuthMode == "noPassword" {
+		if localAuthMode() == "noPassword" {
 			c.Next()
 			return
 		}
@@ -730,7 +730,7 @@ func basicAuthProtectedMiddleware(requireDeveloperMode bool) gin.HandlerFunc {
 			}
 		}
 
-		if config.LocalAuthMode == "noPassword" {
+		if localAuthMode() == "noPassword" {
 			sendErrorJsonThenAbort(c, http.StatusForbidden, "The resource is not available in noPassword mode")
 			return
 		}
@@ -818,8 +818,9 @@ func handleWebRTCStats(c *gin.Context) {
 }
 
 func handleDevice(c *gin.Context) {
+	authMode := localAuthMode()
 	response := LocalDevice{
-		AuthMode:     &config.LocalAuthMode,
+		AuthMode:     &authMode,
 		DeviceID:     GetDeviceID(),
 		LoopbackOnly: config.LocalLoopbackOnly,
 	}
@@ -828,7 +829,7 @@ func handleDevice(c *gin.Context) {
 }
 
 func handleCreatePassword(c *gin.Context) {
-	if config.HashedPassword != "" {
+	if localPasswordHash() != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Password already set"})
 		return
 	}
@@ -836,7 +837,7 @@ func handleCreatePassword(c *gin.Context) {
 	// We only allow users with noPassword mode to set a new password
 	// Users with password mode are not allowed to set a new password without providing the old password
 	// We have a PUT endpoint for changing the password, use that instead
-	if config.LocalAuthMode != "noPassword" {
+	if localAuthMode() != "noPassword" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Password mode is not enabled"})
 		return
 	}
@@ -865,15 +866,14 @@ func handleCreatePassword(c *gin.Context) {
 
 	localAccessMu.Lock()
 	defer localAccessMu.Unlock()
-	if config.LocalAuthMode != "noPassword" {
+	if localAuthMode() != "noPassword" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Password mode is not enabled"})
 		return
 	}
 
-	config.HashedPassword = string(hashedPassword)
+	setLocalAuth("password", string(hashedPassword))
 	token := uuid.New().String()
 	setLocalAuthToken(token)
-	config.LocalAuthMode = "password"
 	// From here on a pairing needs the password. A code that is up is worth nothing.
 	cloudPairing.cancel()
 	if err := SaveConfig(); err != nil {
@@ -888,14 +888,14 @@ func handleCreatePassword(c *gin.Context) {
 }
 
 func handleUpdatePassword(c *gin.Context) {
-	if config.HashedPassword == "" {
+	if localPasswordHash() == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Password is not set"})
 		return
 	}
 
 	// We only allow users with password mode to change their password
 	// Users with noPassword mode are not allowed to change their password
-	if config.LocalAuthMode != "password" {
+	if localAuthMode() != "password" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Password mode is not enabled"})
 		return
 	}
@@ -917,7 +917,7 @@ func handleUpdatePassword(c *gin.Context) {
 		return
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(config.HashedPassword), []byte(req.OldPassword)); err != nil {
+	if err := bcrypt.CompareHashAndPassword([]byte(localPasswordHash()), []byte(req.OldPassword)); err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Incorrect old password"})
 		return
 	}
@@ -928,7 +928,7 @@ func handleUpdatePassword(c *gin.Context) {
 		return
 	}
 
-	config.HashedPassword = string(hashedPassword)
+	setLocalAuth("password", string(hashedPassword))
 	token := uuid.New().String()
 	setLocalAuthToken(token)
 	if err := SaveConfig(); err != nil {
@@ -943,12 +943,12 @@ func handleUpdatePassword(c *gin.Context) {
 }
 
 func handleDeletePassword(c *gin.Context) {
-	if config.HashedPassword == "" {
+	if localPasswordHash() == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Password is not set"})
 		return
 	}
 
-	if config.LocalAuthMode != "password" {
+	if localAuthMode() != "password" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Password mode is not enabled"})
 		return
 	}
@@ -959,15 +959,14 @@ func handleDeletePassword(c *gin.Context) {
 		return
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(config.HashedPassword), []byte(req.Password)); err != nil {
+	if err := bcrypt.CompareHashAndPassword([]byte(localPasswordHash()), []byte(req.Password)); err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Incorrect password"})
 		return
 	}
 
 	// Disable password
-	config.HashedPassword = ""
+	setLocalAuth("noPassword", "")
 	setLocalAuthToken("")
-	config.LocalAuthMode = "noPassword"
 	if err := SaveConfig(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save configuration"})
 		return
@@ -992,7 +991,7 @@ func handleDeviceStatus(c *gin.Context) {
 	}
 
 	response := DeviceStatus{
-		IsSetup: config.LocalAuthMode != "",
+		IsSetup: localAuthMode() != "",
 		SKU:     GetDeviceSKU(),
 	}
 
@@ -1003,8 +1002,8 @@ func handleCloudState(c *gin.Context) {
 	response := CloudState{
 		Online:    cloudConnected(),
 		Connected: config.CloudToken != "",
-		URL:       config.CloudURL,
-		AppURL:    config.CloudAppURL,
+		URL:       cloudAPIURL(),
+		AppURL:    cloudAppURL(),
 	}
 
 	c.JSON(http.StatusOK, response)
@@ -1012,7 +1011,7 @@ func handleCloudState(c *gin.Context) {
 
 func handleSetup(c *gin.Context) {
 	// Check if the device is already set up
-	if config.LocalAuthMode != "" || config.HashedPassword != "" {
+	if localAuthMode() != "" || localPasswordHash() != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Device is already set up"})
 		return
 	}
@@ -1072,13 +1071,12 @@ func handleSetup(c *gin.Context) {
 	// A pairing can set the device up too. The first one that gets here does it.
 	localAccessMu.Lock()
 	defer localAccessMu.Unlock()
-	if config.LocalAuthMode != "" || config.HashedPassword != "" {
+	if localAuthMode() != "" || localPasswordHash() != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Device is already set up"})
 		return
 	}
 
-	config.LocalAuthMode = req.LocalAuthMode
-	config.HashedPassword = hashedPassword
+	setLocalAuth(req.LocalAuthMode, hashedPassword)
 	if req.LocalAuthMode == "password" {
 		token := uuid.New().String()
 		setLocalAuthToken(token)

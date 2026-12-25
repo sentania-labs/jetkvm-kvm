@@ -49,7 +49,7 @@ func recordLocalAuthActivity() {
 }
 
 func localAuthIdleTimeout() time.Duration {
-	if config.LocalAuthMode != "password" {
+	if localAuthMode() != "password" {
 		return 0
 	}
 	return time.Duration(config.LocalAuthIdleMinutes) * time.Minute
@@ -140,7 +140,7 @@ func checkLocalAuthCookie(c *gin.Context) localAuthCookieState {
 
 func localSignalingRejection(token, host string) websocket.StatusCode {
 	localAuthMu.Lock()
-	if config.LocalAuthMode == "password" {
+	if localAuthMode() == "password" {
 		defer localAuthMu.Unlock()
 		if token == "" || token != config.LocalAuthToken || localAuthIdleLocked() {
 			return signalingStatusSessionExpired

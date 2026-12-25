@@ -56,7 +56,7 @@ var (
 
 func hostNamesMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if config.LocalAuthMode == "password" || hostAllowed(c.Request.Host, ownHostNames()) {
+		if localAuthMode() == "password" || hostAllowed(c.Request.Host, ownHostNames()) {
 			c.Next()
 			return
 		}
