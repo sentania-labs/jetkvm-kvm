@@ -1,4 +1,4 @@
-From cb8ac1d4a1b0062207173bfb72605207b55433c4 Mon Sep 17 00:00:00 2001
+From c03b79f01595a21ada31a2b3cf4235807d659b88 Mon Sep 17 00:00:00 2001
 From: overlay-build <overlay-build@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 16:06:00 -0600
 Subject: [PATCH] feat(display): console page with a still of the connected
@@ -55,11 +55,11 @@ tests. Not tested on a device.
  API.md                                        |    2 +
  cloud_enrollment_display.go                   |    4 +
  config.go                                     |    2 +
- console_page.go                               |  815 +++++++++
+ console_page.go                               |  730 ++++++++
  console_page_enrollment_test.go               |  192 +++
- console_page_test.go                          | 1521 +++++++++++++++++
+ console_page_test.go                          | 1475 +++++++++++++++++
  console_page_wake.go                          |  146 ++
- console_page_wake_test.go                     |  503 ++++++
+ console_page_wake_test.go                     |  501 ++++++
  display.go                                    |    3 +
  internal/native/cgo.go                        |    1 +
  internal/native/cgo/console_still.c           |  221 +++
@@ -74,11 +74,11 @@ tests. Not tested on a device.
  internal/native/cgo_other.go                  |   13 +
  internal/native/display.go                    |   37 +
  internal/native/display_memory_test.go        |   46 +
- internal/native/eez/jetkvm.eez-project        |  492 +++++-
+ internal/native/eez/jetkvm.eez-project        |  446 ++++-
  internal/native/eez/src/ui/actions.c          |   18 +-
  internal/native/eez/src/ui/actions.h          |    1 +
- internal/native/eez/src/ui/screens.c          |  132 ++
- internal/native/eez/src/ui/screens.h          |   13 +
+ internal/native/eez/src/ui/screens.c          |  122 ++
+ internal/native/eez/src/ui/screens.h          |   12 +
  internal/native/empty.go                      |   15 +-
  internal/native/grpc_clientmethods.go         |   35 +
  internal/native/grpc_servermethods.go         |   27 +
@@ -123,7 +123,7 @@ tests. Not tested on a device.
  ui/src/utils/consolePage.ts                   |   41 +
  ui/tests/console-page.mjs                     |  138 ++
  video.go                                      |   36 +
- 71 files changed, 6121 insertions(+), 214 deletions(-)
+ 71 files changed, 5931 insertions(+), 214 deletions(-)
  create mode 100644 console_page.go
  create mode 100644 console_page_enrollment_test.go
  create mode 100644 console_page_test.go
@@ -196,10 +196,10 @@ index 78c82325..e07ae31f 100644
  		JigglerConfig: func() *JigglerConfig { c := defaultJigglerConfig; return &c }(),
 diff --git a/console_page.go b/console_page.go
 new file mode 100644
-index 00000000..fd774824
+index 00000000..cf0f70d8
 --- /dev/null
 +++ b/console_page.go
-@@ -0,0 +1,815 @@
+@@ -0,0 +1,730 @@
 +package kvm
 +
 +import (
@@ -235,12 +235,6 @@ index 00000000..fd774824
 +	// where the page comes up once in two consoleRotateInterval, each
 +	// showing has its own still.
 +	consoleWakeInterval = 30 * time.Second
-+	// consoleStillFresh: a still that was made for the showing gets its age
-+	// in the header only when the page has stayed up for this long.
-+	consoleStillFresh = time.Minute
-+	// consoleAgeInterval is how often the age in the header is brought up
-+	// to date while the page is up.
-+	consoleAgeInterval = 5 * time.Second
 +)
 +
 +type consoleView int
@@ -267,14 +261,8 @@ index 00000000..fd774824
 +
 +	view        consoleView
 +	haveStill   bool
-+	stillAt     time.Time
 +	stillWidth  int
 +	stillHeight int
-+	// stillForShowing: the still was made for the showing that is up.
-+	stillForShowing bool
-+	// agePending: the page came up and it is not known yet if it gets a
-+	// new still. The header shows no age meanwhile.
-+	agePending bool
 +	// lastWake is the showing that last started a stopped capture.
 +	lastWake time.Time
 +
@@ -314,10 +302,8 @@ index 00000000..fd774824
 +	// page is up for a whole interval first. Without it a home page that
 +	// came up late, as it does after a start and when the native process
 +	// starts again, is replaced the moment it appears.
-+	homeSeen      bool
-+	ageTimer      consoleTimer
-+	ageGeneration uint64
-+	ownerTimer    consoleTimer
++	homeSeen   bool
++	ownerTimer consoleTimer
 +
 +	// Tests replace these.
 +	mainScreen func() string
@@ -491,7 +477,7 @@ index 00000000..fd774824
 +	now := c.now()
 +	c.armRotationLocked()
 +	if nativeInstance.UIGetCurrentScreen() == consoleScreen {
-+		c.beginShowingLocked(now)
++		c.beginShowingLocked()
 +		c.requestStillLocked(now, false)
 +	}
 +}
@@ -508,16 +494,14 @@ index 00000000..fd774824
 +	if c.mode == ConsolePageOff || nativeInstance.UIGetCurrentScreen() != consoleScreen {
 +		return
 +	}
-+	now := c.now()
-+	c.beginShowingLocked(now)
++	c.beginShowingLocked()
 +	if osServicesOwnsVideo() {
 +		return
 +	}
 +	// The computer needs time to set its output for the hardware capture
 +	// again; the capture of a viewer waits as long. The last still is up
-+	// with its age meanwhile.
-+	c.agePending = false
-+	c.renderLocked(now)
++	// meanwhile.
++	c.renderLocked()
 +	showing := c.showing
 +	c.ownerTimer = c.afterFunc(hardwareCaptureRestartDelay, func() { c.ownerSettled(showing) })
 +}
@@ -529,7 +513,7 @@ index 00000000..fd774824
 +		return
 +	}
 +	now := c.now()
-+	c.beginShowingLocked(now)
++	c.beginShowingLocked()
 +	c.requestStillLocked(now, false)
 +}
 +
@@ -542,8 +526,6 @@ index 00000000..fd774824
 +	c.wanted = 0
 +	c.view = consoleViewEmpty
 +	c.haveStill = false
-+	c.stillForShowing = false
-+	c.agePending = false
 +	c.lastWake = time.Time{}
 +	// The new process starts on its boot screen. The interval starts again,
 +	// and the home page that comes up gets a whole one.
@@ -576,20 +558,6 @@ index 00000000..fd774824
 +	c.rotateTimer = c.afterFunc(consoleRotateInterval, func() { c.rotate(generation) })
 +}
 +
-+func (c *consolePageState) stopAgeLocked() {
-+	c.ageGeneration++
-+	if c.ageTimer != nil {
-+		c.ageTimer.Stop()
-+		c.ageTimer = nil
-+	}
-+}
-+
-+func (c *consolePageState) armAgeLocked() {
-+	c.stopAgeLocked()
-+	generation := c.ageGeneration
-+	c.ageTimer = c.afterFunc(consoleAgeInterval, func() { c.ageTick(generation) })
-+}
-+
 +// rotate moves from the home page to the console page or back. On any
 +// other screen it waits for the next interval, and so it does on a home
 +// page that was not up when the interval started.
@@ -618,24 +586,11 @@ index 00000000..fd774824
 +	c.armRotationLocked()
 +}
 +
-+func (c *consolePageState) ageTick(generation uint64) {
-+	c.mu.Lock()
-+	defer c.mu.Unlock()
-+	if generation != c.ageGeneration || c.mode == ConsolePageOff || !consoleDisplayLit.Load() {
-+		return
-+	}
-+	if nativeInstance.UIGetCurrentScreen() != consoleScreen {
-+		return
-+	}
-+	nativeInstance.UpdateLabelIfChanged("console_age", c.ageTextLocked(c.now()))
-+	c.armAgeLocked()
-+}
-+
 +// showLocked brings the page up from the home page and says if it is up.
 +// The page has its texts before the switch; it asks for a still only when
 +// the switch has happened, and not with stillLater: the caller asks then.
 +func (c *consolePageState) showLocked(now time.Time, stillLater bool) bool {
-+	c.beginShowingLocked(now)
++	c.beginShowingLocked()
 +	nativeInstance.SwitchToScreenIf(consoleScreen, []string{consoleHomeScreen})
 +	if screen := nativeInstance.UIGetCurrentScreen(); screen != consoleScreen {
 +		// Another screen came up meanwhile and the switch did not happen.
@@ -688,9 +643,7 @@ index 00000000..fd774824
 +		c.view = consoleViewWaking
 +	}
 +	c.wanted = 0
-+	c.agePending = false
-+	c.renderLocked(now)
-+	c.armAgeLocked()
++	c.renderLocked()
 +
 +	c.stopWakeLocked()
 +	generation, showing := c.wakeGeneration, c.showing
@@ -744,22 +697,20 @@ index 00000000..fd774824
 +	}
 +}
 +
-+// beginShowingLocked: the page comes up at now, or the backlight has lit it
++// beginShowingLocked: the page comes up, or the backlight has lit it
 +// again, or the owner of the video changed. This is a new showing. The page
 +// shows what it showed last until a new still is there.
-+func (c *consolePageState) beginShowingLocked(now time.Time) {
++func (c *consolePageState) beginShowingLocked() {
 +	c.showing++
 +	c.wanted = 0
-+	c.stillForShowing = false
 +	if osServicesOwnsVideo() {
 +		c.view = consoleViewUnavailable
 +	} else if c.view == consoleViewUnavailable || c.view == consoleViewWaking {
 +		c.restoreStillLocked()
 +	}
-+	c.agePending = consoleDisplayLit.Load() && c.view != consoleViewUnavailable
 +	consoleLogger.Debug().Uint64("showing", c.showing).Bool("lit", consoleDisplayLit.Load()).
 +		Bool("os_services", c.view == consoleViewUnavailable).Msg("showing begins")
-+	c.renderLocked(now)
++	c.renderLocked()
 +}
 +
 +// endShowingLocked: the page is no longer shown lit. A request that waits
@@ -767,8 +718,6 @@ index 00000000..fd774824
 +func (c *consolePageState) endShowingLocked() {
 +	c.showing++
 +	c.wanted = 0
-+	c.agePending = false
-+	c.stopAgeLocked()
 +	c.stopWakeLocked()
 +	if c.view == consoleViewWaking {
 +		c.restoreStillLocked()
@@ -781,7 +730,6 @@ index 00000000..fd774824
 +	if !consoleDisplayLit.Load() || osServicesOwnsVideo() {
 +		return
 +	}
-+	c.armAgeLocked()
 +	c.wanted = c.showing
 +	c.wantedAt = now
 +	c.wantedForced = forced
@@ -860,7 +808,6 @@ index 00000000..fd774824
 +		consoleLogger.Debug().Uint64("showing", request.showing).Msg("the page is not shown any more: the result is dropped")
 +		return
 +	}
-+	now := c.now()
 +	current := request.showing == c.showing
 +	owned := osServicesOwnsVideo()
 +	switch {
@@ -878,12 +825,8 @@ index 00000000..fd774824
 +			Int("width", result.still.SourceWidth).Int("height", result.still.SourceHeight).Msg("still shown")
 +		c.view = consoleViewStill
 +		c.haveStill = true
-+		c.stillAt = now
 +		c.stillWidth = result.still.SourceWidth
 +		c.stillHeight = result.still.SourceHeight
-+		// A still of an earlier showing is the last still, with its age:
-+		// it was not made for the showing that is up.
-+		c.stillForShowing = current
 +	case result.keep:
 +		if c.view == consoleViewWaking {
 +			// Nothing came of the wait, and nothing is known about the
@@ -896,10 +839,7 @@ index 00000000..fd774824
 +		consoleLogger.Debug().Uint64("showing", request.showing).Msg("no signal")
 +		c.view = result.view
 +	}
-+	if current {
-+		c.agePending = false
-+	}
-+	c.renderLocked(now)
++	c.renderLocked()
 +}
 +
 +func (c *consolePageState) takeStill(request consoleRequest) consoleCapture {
@@ -949,9 +889,6 @@ index 00000000..fd774824
 +	}
 +	log.Debug().Msg("video started for a still")
 +	c.lastWake = request.shownAt
-+	// The last still stays up with its age while the capture starts.
-+	c.agePending = false
-+	c.renderLocked(c.now())
 +	c.mu.Unlock()
 +
 +	still, err = nativeInstance.VideoConsoleStill(screenshotStartTimeout)
@@ -968,28 +905,7 @@ index 00000000..fd774824
 +	return consoleCapture{keep: true}
 +}
 +
-+func consoleAgeText(age time.Duration) string {
-+	switch {
-+	case age < time.Minute:
-+		return fmt.Sprintf("%d s ago", max(1, int(age/time.Second)))
-+	case age < time.Hour:
-+		return fmt.Sprintf("%d min ago", int(age/time.Minute))
-+	}
-+	return fmt.Sprintf("%d h ago", int(age/time.Hour))
-+}
-+
-+func (c *consolePageState) ageTextLocked(now time.Time) string {
-+	if c.view != consoleViewStill || c.agePending {
-+		return ""
-+	}
-+	age := now.Sub(c.stillAt)
-+	if c.stillForShowing && age < consoleStillFresh {
-+		return ""
-+	}
-+	return consoleAgeText(age)
-+}
-+
-+func (c *consolePageState) renderLocked(now time.Time) {
++func (c *consolePageState) renderLocked() {
 +	n := nativeInstance
 +	message := func(title string) {
 +		n.UpdateLabelIfChanged("console_message_title", title)
@@ -1013,7 +929,6 @@ index 00000000..fd774824
 +		_, _ = n.UIObjHide("console_image")
 +		n.UpdateLabelIfChanged("console_resolution", "")
 +	}
-+	n.UpdateLabelIfChanged("console_age", c.ageTextLocked(now))
 +}
 diff --git a/console_page_enrollment_test.go b/console_page_enrollment_test.go
 new file mode 100644
@@ -1215,10 +1130,10 @@ index 00000000..b602ad3d
 +}
 diff --git a/console_page_test.go b/console_page_test.go
 new file mode 100644
-index 00000000..c4854601
+index 00000000..53d7eec6
 --- /dev/null
 +++ b/console_page_test.go
-@@ -0,0 +1,1521 @@
+@@ -0,0 +1,1475 @@
 +package kvm
 +
 +import (
@@ -1598,7 +1513,6 @@ index 00000000..c4854601
 +	h.t.Helper()
 +	h.expectLabel("console_message_title", title)
 +	h.expectLabel("console_resolution", "")
-+	h.expectLabel("console_age", "")
 +	h.native.mu.Lock()
 +	defer h.native.mu.Unlock()
 +	if !h.native.hidden["console_image"] || h.native.hidden["console_message"] {
@@ -1632,7 +1546,6 @@ index 00000000..c4854601
 +	h.expectCounts(1, 0, 0)
 +	h.expectPicture()
 +	h.expectLabel("console_resolution", "1920 x 1080")
-+	h.expectLabel("console_age", "")
 +
 +	// It is a still: the page takes no other frame while it stays up.
 +	h.advance(5 * time.Minute)
@@ -1659,7 +1572,6 @@ index 00000000..c4854601
 +	// A viewer is connected: each showing has a fresh frame, and the video
 +	// is neither started nor stopped for it.
 +	h.expectCounts(2, 0, 0)
-+	h.expectLabel("console_age", "")
 +
 +	// Rotation is no activity: it does not keep the backlight awake.
 +	backlightLock.Lock()
@@ -1707,7 +1619,6 @@ index 00000000..c4854601
 +			h.advance(time.Second)
 +			h.expectScreen(consoleScreen)
 +			h.expectCounts(2, 0, 0)
-+			h.expectLabel("console_age", "")
 +		})
 +	}
 +}
@@ -1736,7 +1647,6 @@ index 00000000..c4854601
 +			h.swipeRight()
 +			h.expectScreen(consoleScreen)
 +			h.expectCounts(2, 0, 0)
-+			h.expectLabel("console_age", "")
 +		})
 +	}
 +}
@@ -1845,33 +1755,25 @@ index 00000000..c4854601
 +		t.Fatalf("the page waited %v for a frame, want %v", h.native.asks, want)
 +	}
 +	h.expectPicture()
-+	h.expectLabel("console_age", "")
 +
-+	// Within the interval the last still comes up again, with its age.
++	// Within the interval the last still comes up again.
 +	h.swipeLeft()
 +	h.advance(20 * time.Second)
 +	h.swipeRight()
 +	h.expectCounts(1, 1, 1)
 +	h.expectPicture()
-+	h.expectLabel("console_age", "20 s ago")
 +	h.expectLabel("console_resolution", "1920 x 1080")
 +
-+	// The age follows the clock while the page is up.
-+	h.advance(consoleAgeInterval)
-+	h.expectLabel("console_age", "25 s ago")
-+
 +	h.swipeLeft()
-+	h.advance(consoleWakeInterval - 25*time.Second - time.Nanosecond)
++	h.advance(consoleWakeInterval - 20*time.Second - time.Nanosecond)
 +	h.swipeRight()
 +	h.expectCounts(1, 1, 1)
-+	h.expectLabel("console_age", "29 s ago")
 +
 +	// Exactly one interval after the showing that woke the capture.
 +	h.swipeLeft()
 +	h.advance(time.Nanosecond)
 +	h.swipeRight()
 +	h.expectCounts(2, 2, 2)
-+	h.expectLabel("console_age", "")
 +}
 +
 +func TestConsolePageRotationGetsAFreshStillEachTimeWithNobodyConnected(t *testing.T) {
@@ -1881,7 +1783,6 @@ index 00000000..c4854601
 +		h.advance(consoleRotateInterval)
 +		h.expectScreen(consoleScreen)
 +		h.expectCounts(showing, showing, showing)
-+		h.expectLabel("console_age", "")
 +		h.advance(consoleRotateInterval)
 +		h.expectScreen(consoleHomeScreen)
 +	}
@@ -1894,7 +1795,6 @@ index 00000000..c4854601
 +	for showing := 1; showing <= 3; showing++ {
 +		h.swipeRight()
 +		h.expectCounts(showing, 0, 0)
-+		h.expectLabel("console_age", "")
 +		h.swipeLeft()
 +		h.advance(2 * time.Second)
 +	}
@@ -1952,7 +1852,6 @@ index 00000000..c4854601
 +	h.swipeRight()
 +	h.expectCounts(2, 0, 0)
 +	h.expectPicture()
-+	h.expectLabel("console_age", "")
 +}
 +
 +func TestConsolePageKeepsItsStillWhileAPersonPausedTheVideo(t *testing.T) {
@@ -1975,45 +1874,22 @@ index 00000000..c4854601
 +	// The video is not started against the pause.
 +	h.expectCounts(1, 1, 1)
 +	h.expectPicture()
-+	h.expectLabel("console_age", "1 min ago")
 +}
 +
-+func TestConsolePageShowsTheAgeOfAStillThatStaysUp(t *testing.T) {
++func TestConsolePageRunsNoTimerWhenItIsGone(t *testing.T) {
 +	h := useConsolePage(t, ConsolePageSwipe)
 +	h.native.running = true
 +
++	// The page does not follow the screen while it stays up.
 +	h.swipeRight()
-+	h.advance(consoleStillFresh - time.Second)
-+	h.expectLabel("console_age", "")
-+	h.advance(consoleAgeInterval)
-+	h.expectLabel("console_age", "1 min ago")
 +	h.advance(2 * time.Hour)
-+	h.expectLabel("console_age", "2 h ago")
 +	h.expectCounts(1, 0, 0)
 +
-+	// Nothing follows the clock when the page is gone.
 +	h.swipeLeft()
 +	h.advance(time.Hour)
-+	h.expectLabel("console_age", "2 h ago")
 +	for _, timer := range h.timers {
 +		if !timer.stopped && !timer.fired {
 +			t.Fatal("a timer runs while the page is not up")
-+		}
-+	}
-+}
-+
-+func TestConsolePageAgeText(t *testing.T) {
-+	for age, want := range map[time.Duration]string{
-+		0:                       "1 s ago",
-+		20 * time.Second:        "20 s ago",
-+		59*time.Second + 999999: "59 s ago",
-+		time.Minute:             "1 min ago",
-+		59 * time.Minute:        "59 min ago",
-+		time.Hour:               "1 h ago",
-+		49 * time.Hour:          "49 h ago",
-+	} {
-+		if got := consoleAgeText(age); got != want {
-+			t.Errorf("a still of %v is %q, want %q", age, got, want)
 +		}
 +	}
 +}
@@ -2225,7 +2101,6 @@ index 00000000..c4854601
 +			h.expectCounts(1, 0, 0)
 +			h.expectShown(0)
 +			h.expectLabel("console_resolution", "")
-+			h.expectLabel("console_age", "")
 +		})
 +		t.Run(name+" while the video starts", func(t *testing.T) {
 +			h := useConsolePage(t, ConsolePageSwipe)
@@ -2281,7 +2156,6 @@ index 00000000..c4854601
 +	h.expectCounts(1, 0, 0)
 +	h.expectShown(1)
 +	h.expectPicture()
-+	h.expectLabel("console_age", "")
 +}
 +
 +func TestConsolePageAsksNothingWhenAnotherScreenComesUpFirst(t *testing.T) {
@@ -2306,7 +2180,7 @@ index 00000000..c4854601
 +	}
 +}
 +
-+func TestConsolePageAStillOfAnEarlierShowingIsNotFresh(t *testing.T) {
++func TestConsolePageKeepsTheStillOfAnEarlierShowingWhenTheNextGetsNone(t *testing.T) {
 +	h := useConsolePage(t, ConsolePageSwipe)
 +	h.native.running = true
 +	pause := func(paused bool) {
@@ -2338,14 +2212,13 @@ index 00000000..c4854601
 +	h.expectScreen(consoleScreen)
 +
 +	// The second showing asked for itself, and the still of the first
-+	// showing is up as the last still, with its age.
++	// showing is up as the last still.
 +	if asks := h.asks(); asks != 2 {
 +		t.Fatalf("the page asked the capture %d times, want once for each showing", asks)
 +	}
 +	h.expectCounts(1, 0, 0)
 +	h.expectShown(1)
 +	h.expectPicture()
-+	h.expectLabel("console_age", "1 s ago")
 +}
 +
 +func TestConsolePageEachShowingGetsItsOwnStill(t *testing.T) {
@@ -2361,7 +2234,6 @@ index 00000000..c4854601
 +	h.expectCounts(2, 0, 0)
 +	h.expectShown(2)
 +	h.expectPicture()
-+	h.expectLabel("console_age", "")
 +}
 +
 +func TestConsolePageFollowsTheOwnerOfTheVideoWhileItIsUp(t *testing.T) {
@@ -2378,17 +2250,15 @@ index 00000000..c4854601
 +	h.expectMessage("Not available")
 +	h.expectCounts(1, 0, 0)
 +
-+	// It gives the video back: the last still is up with its age, and a
++	// It gives the video back: the last still is up, and a
 +	// new one comes when the computer has had its time.
 +	h.ownVideo(false)
 +	h.expectPicture()
-+	h.expectLabel("console_age", "1 min ago")
 +	h.expectCounts(1, 0, 0)
 +	h.advance(hardwareCaptureRestartDelay)
 +	h.expectCounts(2, 0, 0)
 +	h.expectShown(2)
 +	h.expectPicture()
-+	h.expectLabel("console_age", "")
 +}
 +
 +func TestConsolePageThatCameUpWithoutTheVideoGetsItsStillLater(t *testing.T) {
@@ -2436,7 +2306,6 @@ index 00000000..c4854601
 +	h.swipeRight()
 +	h.expectCounts(1, 1, 1)
 +	h.expectPicture()
-+	h.expectLabel("console_age", "")
 +}
 +
 +func TestConsolePageSettingIsSavedAndAppliedInOneStep(t *testing.T) {
@@ -2894,10 +2763,10 @@ index 00000000..c7cf78e3
 +}
 diff --git a/console_page_wake_test.go b/console_page_wake_test.go
 new file mode 100644
-index 00000000..9db95e15
+index 00000000..128081ad
 --- /dev/null
 +++ b/console_page_wake_test.go
-@@ -0,0 +1,503 @@
+@@ -0,0 +1,501 @@
 +package kvm
 +
 +import (
@@ -2969,7 +2838,6 @@ index 00000000..9db95e15
 +	w.advance(time.Millisecond)
 +	w.expectCounts(1, 1, 1)
 +	w.expectPicture()
-+	w.expectLabel("console_age", "")
 +
 +	// One more, for a screen that was not ready at the first.
 +	w.advance(consoleWakeRefresh - time.Millisecond)
@@ -2997,9 +2865,8 @@ index 00000000..9db95e15
 +	w.expectActions(1)
 +	w.advance(consoleTouchSettle)
 +	w.expectActions(2)
-+	// The last still stays up, with its age, until the new one.
++	// The last still stays up until the new one.
 +	w.expectPicture()
-+	w.expectLabel("console_age", "1 min ago")
 +	w.expectCounts(2, 0, 0)
 +
 +	w.advance(consoleWakeSettle)
@@ -4193,7 +4060,7 @@ index 00000000..0a98044d
 +	}
 +}
 diff --git a/internal/native/eez/jetkvm.eez-project b/internal/native/eez/jetkvm.eez-project
-index c73e8d37..7f4ed28c 100644
+index c73e8d37..94473b5a 100644
 --- a/internal/native/eez/jetkvm.eez-project
 +++ b/internal/native/eez/jetkvm.eez-project
 @@ -48,7 +48,7 @@
@@ -4220,7 +4087,7 @@ index c73e8d37..7f4ed28c 100644
      }
    ],
    "userPages": [
-@@ -10239,6 +10247,488 @@
+@@ -10239,6 +10247,442 @@
        "isUsedAsUserWidget": false,
        "createAtStart": true,
        "deleteOnScreenUnload": false
@@ -4316,52 +4183,6 @@ index c73e8d37..7f4ed28c 100644
 +                  },
 +                  "groupIndex": 0,
 +                  "text": "Console",
-+                  "textType": "literal",
-+                  "longMode": "WRAP",
-+                  "recolor": false
-+                },
-+                {
-+                  "objID": "5fc5f932-7fd7-4d54-87f8-34c31c7abcbe",
-+                  "type": "LVGLLabelWidget",
-+                  "left": 0,
-+                  "top": 0,
-+                  "width": 115,
-+                  "height": 20,
-+                  "customInputs": [],
-+                  "customOutputs": [],
-+                  "style": {
-+                    "objID": "325fae38-a733-4351-be13-b25e3eac3812",
-+                    "useStyle": "default",
-+                    "conditionalStyles": [],
-+                    "childStyles": []
-+                  },
-+                  "timeline": [],
-+                  "eventHandlers": [],
-+                  "identifier": "ConsoleAge",
-+                  "leftUnit": "px",
-+                  "topUnit": "px",
-+                  "widthUnit": "content",
-+                  "heightUnit": "content",
-+                  "children": [],
-+                  "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
-+                  "hiddenFlagType": "literal",
-+                  "clickableFlagType": "literal",
-+                  "checkedStateType": "literal",
-+                  "disabledStateType": "literal",
-+                  "states": "",
-+                  "useStyle": "LabelFont16",
-+                  "localStyles": {
-+                    "objID": "e28f23af-009a-4a86-af0f-79ad5a4a013b",
-+                    "definition": {
-+                      "MAIN": {
-+                        "DEFAULT": {
-+                          "text_color": "94A3B8"
-+                        }
-+                      }
-+                    }
-+                  },
-+                  "groupIndex": 0,
-+                  "text": "",
 +                  "textType": "literal",
 +                  "longMode": "WRAP",
 +                  "recolor": false
@@ -4751,10 +4572,10 @@ index 58737d71..54acefa4 100644
  extern void action_reset_config_screen_gesture(lv_event_t * e);
  extern void action_about_screen_gesture(lv_event_t * e);
 diff --git a/internal/native/eez/src/ui/screens.c b/internal/native/eez/src/ui/screens.c
-index 6d8a310f..c615a1a2 100644
+index 6d8a310f..c57efd63 100644
 --- a/internal/native/eez/src/ui/screens.c
 +++ b/internal/native/eez/src/ui/screens.c
-@@ -2779,6 +2779,136 @@ void create_screen_cloud_enrollment_screen() {
+@@ -2779,6 +2779,126 @@ void create_screen_cloud_enrollment_screen() {
  void tick_screen_cloud_enrollment_screen() {
  }
  
@@ -4791,16 +4612,6 @@ index 6d8a310f..c615a1a2 100644
 +                    lv_obj_set_size(obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
 +                    add_style_label_font16(obj);
 +                    lv_label_set_text(obj, "Console");
-+                }
-+                {
-+                    // ConsoleAge
-+                    lv_obj_t *obj = lv_label_create(parent_obj);
-+                    objects.console_age = obj;
-+                    lv_obj_set_pos(obj, 0, 0);
-+                    lv_obj_set_size(obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-+                    add_style_label_font16(obj);
-+                    lv_obj_set_style_text_color(obj, lv_color_hex(0xff94a3b8), LV_PART_MAIN | LV_STATE_DEFAULT);
-+                    lv_label_set_text(obj, "");
 +                }
 +            }
 +        }
@@ -4891,7 +4702,7 @@ index 6d8a310f..c615a1a2 100644
  
  
  typedef void (*tick_screen_func_t)();
-@@ -2797,6 +2927,7 @@ tick_screen_func_t tick_screen_funcs[] = {
+@@ -2797,6 +2917,7 @@ tick_screen_func_t tick_screen_funcs[] = {
      tick_screen_switch_dhcp_client_screen,
      tick_screen_local_access_screen,
      tick_screen_cloud_enrollment_screen,
@@ -4899,14 +4710,14 @@ index 6d8a310f..c615a1a2 100644
  };
  void tick_screen(int screen_index) {
      tick_screen_funcs[screen_index]();
-@@ -2824,4 +2955,5 @@ void create_screens() {
+@@ -2824,4 +2945,5 @@ void create_screens() {
      create_screen_switch_dhcp_client_screen();
      create_screen_local_access_screen();
      create_screen_cloud_enrollment_screen();
 +    create_screen_console_screen();
  }
 diff --git a/internal/native/eez/src/ui/screens.h b/internal/native/eez/src/ui/screens.h
-index 4c3002f6..9413eba6 100644
+index 4c3002f6..d4277d7e 100644
 --- a/internal/native/eez/src/ui/screens.h
 +++ b/internal/native/eez/src/ui/screens.h
 @@ -22,6 +22,7 @@ typedef struct _objects_t {
@@ -4917,12 +4728,11 @@ index 4c3002f6..9413eba6 100644
      lv_obj_t *boot_logo;
      lv_obj_t *boot_screen_version;
      lv_obj_t *no_network_header_container;
-@@ -124,6 +125,14 @@ typedef struct _objects_t {
+@@ -124,6 +125,13 @@ typedef struct _objects_t {
      lv_obj_t *cloud_enrollment_container;
      lv_obj_t *cloud_enrollment_host;
      lv_obj_t *cloud_enrollment_code;
 +    lv_obj_t *console_header;
-+    lv_obj_t *console_age;
 +    lv_obj_t *console_image;
 +    lv_obj_t *console_message;
 +    lv_obj_t *console_message_title;
@@ -4932,7 +4742,7 @@ index 4c3002f6..9413eba6 100644
  } objects_t;
  
  extern objects_t objects;
-@@ -143,6 +152,7 @@ enum ScreensEnum {
+@@ -143,6 +151,7 @@ enum ScreensEnum {
      SCREEN_ID_SWITCH_DHCP_CLIENT_SCREEN = 12,
      SCREEN_ID_LOCAL_ACCESS_SCREEN = 13,
      SCREEN_ID_CLOUD_ENROLLMENT_SCREEN = 14,
@@ -4940,7 +4750,7 @@ index 4c3002f6..9413eba6 100644
  };
  
  void create_screen_boot_screen();
-@@ -181,6 +191,9 @@ void tick_screen_rebooting_screen();
+@@ -181,6 +190,9 @@ void tick_screen_rebooting_screen();
  void create_screen_cloud_enrollment_screen();
  void tick_screen_cloud_enrollment_screen();
  

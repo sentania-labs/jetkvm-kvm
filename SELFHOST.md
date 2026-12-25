@@ -154,8 +154,7 @@ before the patch. It is covered by Go tests only. It needs `0003`, `0004` and
 
 `0012` adds a second page to the built-in display, the console page: a still
 of the connected computer's screen, 300 by 168 pixels, with the source
-resolution under it and the age of the still above it when the still is not
-fresh. The setting is "Console page" in the hardware settings, next to the
+resolution under it. The page does not say how old the still is. The setting is "Console page" in the hardware settings, next to the
 other display settings (`getConsolePage`, `setConsolePage`, stored as
 `console_page`), and it is off by default: then the page does not exist. With
 "Show on swipe" a swipe to the right on the home page opens it and a swipe to
@@ -171,7 +170,7 @@ The page takes one still each time it comes up and does not follow the screen
 while it stays up. With a viewer connected that is a frame of the running
 video. With nobody connected the page starts the video as a screenshot does,
 takes one frame and stops it again, at most once in 30 seconds; in between it
-shows the last still with its age. It does not start the video while a
+shows the last still. It does not start the video while a
 browser has paused it or while OS Services owns it, and it leaves the HDMI
 sleep due when it was due. It says "No signal" when no picture comes and "Not
 available" while OS Services has the video.
@@ -208,10 +207,11 @@ environment of the app shows each showing, still and video start.
 It was tested with Go tests against a fake native interface and a fake clock
 (also changes during a capture, the enrollment page in both directions and
 each rule of the key press), tests of the sampler on the build machine, and
-UI unit tests. An earlier build of it ran on one device in rotate mode; the
-changes after that (the return to the main screen on a dim display, the
-rotation rule after a start, the key press and the log lines) have not run
-on a device. It needs `0005` for the enrollment page it yields to, and `0003`
+UI unit tests. The build before this one ran on one device in rotate mode at
+rotation 270: the home page came first after a start, the rotation and the
+return to the main screen on a dim display held, and the key press woke the
+computer's screen. The removal of the age text after that has not run on a
+device. It needs `0005` for the enrollment page it yields to, and `0003`
 and `0004`, whose code and tests it changes next to.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
