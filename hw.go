@@ -39,8 +39,8 @@ var rebootCommand = func(args ...string) error {
 func hwReboot(force bool, postRebootAction *ota.PostRebootAction, delay time.Duration) error {
 	logger.Info().Dur("delayMs", delay).Msg("reboot requested")
 
-	// The secret of a pending enrollment does not outlive the reboot. Nobody should approve it after that.
-	cloudEnrollment.cancel()
+	// A stored enrollment goes on after the reboot. Nobody should approve one that does not.
+	cloudEnrollment.cancelBeforeReboot()
 	cloudPairing.cancel()
 
 	writeJSONRPCEvent("willReboot", postRebootAction, currentSession)

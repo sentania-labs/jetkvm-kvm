@@ -265,7 +265,7 @@ export function createLabDevice(scenario: string) {
     startCloudEnrollment: ({ sendScreen }) => {
       const started = {
         userCode: "DFGH-JKLM",
-        expiresAt: new Date(Date.now() + 900_000).toISOString(),
+        expiresAt: new Date(Date.now() + 172_800_000).toISOString(),
       };
       values.getCloudEnrollmentState = {
         status: "pending",

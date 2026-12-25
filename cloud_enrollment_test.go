@@ -164,8 +164,11 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
 	cloudEnrollmentCapture = func(time.Duration) (*native.Snapshot, error) {
 		return nil, errors.New("this test has no capture")
 	}
+	previousStore, previousClockSet, previousNewPeriod := cloudEnrollmentPath, cloudEnrollmentClockSet, cloudEnrollmentNewPeriod
 	config = &Config{CloudURL: f.server.URL}
 	configPath = filepath.Join(t.TempDir(), "kvm_config.json")
+	cloudEnrollmentPath = filepath.Join(t.TempDir(), "cloud-enrollment.json")
+	cloudEnrollmentClockSet = func() bool { return true }
 	cloudEnrollmentIntervalUnit = 10 * time.Millisecond
 	t.Cleanup(func() {
 		cloudEnrollment.cancel()
@@ -180,6 +183,7 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
 		f.server.Close()
 		config, configPath, cloudEnrollmentIntervalUnit = previousConfig, previousPath, previousUnit
 		cloudEnrollmentCapture, cloudEnrollmentWithdrawTimeout = previousCapture, previousWithdrawTimeout
+		cloudEnrollmentPath, cloudEnrollmentClockSet, cloudEnrollmentNewPeriod = previousStore, previousClockSet, previousNewPeriod
 		cloudEnrollment.mu.Lock()
 		cloudEnrollment.state = CloudEnrollmentState{}
 		cloudEnrollment.mu.Unlock()
@@ -503,9 +507,9 @@ func TestCloudEnrollmentUnusableAnswerToStart(t *testing.T) {
 	if _, err := rpcStartCloudEnrollment(nil); err == nil {
 		t.Fatal("start accepted an enrollment that is already over")
 	}
-	f.lifetime = 48 * time.Hour
+	f.lifetime = 8 * 24 * time.Hour
 	if _, err := rpcStartCloudEnrollment(nil); err == nil {
-		t.Fatal("start accepted an enrollment that lasts two days")
+		t.Fatal("start accepted an enrollment that lasts eight days")
 	}
 	f.lifetime = time.Minute
 	f.userCode = ""
@@ -1104,13 +1108,13 @@ func TestCloudEnrollmentUserCodeShapeAndLifetime(t *testing.T) {
 	}
 
 	f := setupCloudEnrollmentTest(t)
-	f.lifetime = 26 * time.Hour
+	f.lifetime = 7*24*time.Hour + 2*time.Hour
 	if _, err := rpcStartCloudEnrollment(nil); err == nil {
-		t.Fatal("start accepted a lifetime of 26 hours")
+		t.Fatal("start accepted a lifetime of 7 days and 2 hours")
 	}
-	f.lifetime = 24 * time.Hour
+	f.lifetime = 7 * 24 * time.Hour
 	if _, err := rpcStartCloudEnrollment(nil); err != nil {
-		t.Fatalf("start refused a lifetime of 24 hours: %v", err)
+		t.Fatalf("start refused a lifetime of 7 days: %v", err)
 	}
 }
 

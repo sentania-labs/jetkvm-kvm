@@ -20,6 +20,7 @@ type enrollmentDisplayNative struct {
 	mu     sync.Mutex
 	screen string
 	labels map[string]string
+	hidden map[string]bool
 	// logged are the texts that went through a call that logs them.
 	logged   []string
 	labelErr error
@@ -37,6 +38,24 @@ func (n *enrollmentDisplayNative) UIObjSetLabelText(objName string, text string)
 	changed := n.labels[objName] != text
 	n.labels[objName] = text
 	return changed, nil
+}
+
+func (n *enrollmentDisplayNative) UIObjHide(objName string) (bool, error) {
+	return true, n.setHidden(objName, true)
+}
+
+func (n *enrollmentDisplayNative) UIObjShow(objName string) (bool, error) {
+	return true, n.setHidden(objName, false)
+}
+
+func (n *enrollmentDisplayNative) setHidden(objName string, hidden bool) error {
+	n.set(func(n *enrollmentDisplayNative) {
+		if n.hidden == nil {
+			n.hidden = map[string]bool{}
+		}
+		n.hidden[objName] = hidden
+	})
+	return nil
 }
 
 func (n *enrollmentDisplayNative) UpdateLabelIfChanged(objName string, newText string) {

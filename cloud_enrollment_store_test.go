@@ -1,0 +1,557 @@
+package kvm
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jetkvm/kvm/internal/native"
+	"github.com/rs/zerolog"
+)
+
+// stopEnrollmentApp ends the app as a restart does: nothing is cancelled. The next one has a
+// new manager and finds what is stored.
+func stopEnrollmentApp() {
+	cloudEnrollment.mu.Lock()
+	if cloudEnrollment.current != nil {
+		cloudEnrollment.current.cancel()
+		cloudEnrollment.current = nil
+	}
+	cloudEnrollment.mu.Unlock()
+	cloudEnrollment.wg.Wait()
+	cloudEnrollment.withdrawals.Wait()
+	cloudEnrollment = cloudEnrollmentManager{}
+}
+
+func restartEnrollmentApp() {
+	stopEnrollmentApp()
+	cloudEnrollment.resume()
+}
+
+func startStoredEnrollment(t *testing.T) storedCloudEnrollment {
+	t.Helper()
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+		t.Fatal(err)
+	}
+	stored, ok := loadStoredCloudEnrollment()
+	if !ok {
+		t.Fatal("the enrollment is not stored")
+	}
+	return stored
+}
+
+func expectNoStoredEnrollment(t *testing.T) {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Dir(cloudEnrollmentPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("%s is left", entries[0].Name())
+	}
+}
+
+// setAnswers replaces what the cloud answers to the polls from now on.
+func (f *fakeEnrollmentCloud) setAnswers(answers []fakeEnrollmentAnswer) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.answers = answers
+}
+
+func rebootForTest(t *testing.T) {
+	t.Helper()
+	previousNative, previousCommand := nativeInstance, rebootCommand
+	t.Cleanup(func() { nativeInstance, rebootCommand = previousNative, previousCommand })
+	nativeInstance = &native.EmptyNativeInterface{}
+	rebootCommand = func(...string) error { return errors.New("this test does not reboot") }
+	if err := hwReboot(true, nil, 0); err == nil {
+		t.Fatal("the test rebooted the machine")
+	}
+}
+
+func TestCloudEnrollmentGoesOnAfterARestart(t *testing.T) {
+	f := setupCloudEnrollmentTest(t)
+	f.lifetime = 48 * time.Hour
+	cloudEnrollmentIntervalUnit = time.Millisecond
+	fakeEnrollmentCapture(t, enrollmentTestJPEG(t, 320, 180, false), nil)
+
+	stored := startStoredEnrollment(t)
+	before := rpcGetCloudEnrollmentState()
+	if !before.ScreenSent {
+		t.Fatal("the test sent no image")
+	}
+	info, err := os.Stat(cloudEnrollmentPath)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("the file has mode %v, %v", info.Mode(), err)
+	}
+
+	restartEnrollmentApp()
+	after := rpcGetCloudEnrollmentState()
+	if after.Status != CloudEnrollmentPending || after.UserCode != before.UserCode || !after.ScreenSent ||
+		after.ExpiresAt == nil || !after.ExpiresAt.Equal(*before.ExpiresAt) {
+		t.Fatalf("the state is %+v, want %+v", after, before)
+	}
+	// Asking again gives the same code.
+	if started, err := rpcStartCloudEnrollment(nil); err != nil || started.UserCode != before.UserCode {
+		t.Fatalf("a start gave %+v, %v", started, err)
+	}
+
+	f.mu.Lock()
+	polls := len(f.polls)
+	f.mu.Unlock()
+	f.setAnswers(approvedAnswer("issued-token", "client:subject"))
+	waitForEnrollmentStatus(t, CloudEnrollmentApproved)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.starts) != 1 || len(f.polls) <= polls || f.polls[len(f.polls)-1]["secret"] != stored.Secret {
+		t.Fatalf("the cloud got %d starts and %d polls", len(f.starts), len(f.polls))
+	}
+	if config.CloudToken != "issued-token" {
+		t.Fatalf("token is %q", config.CloudToken)
+	}
+	expectNoStoredEnrollment(t)
+}
+
+func TestCloudEnrollmentFileGoesWithTheEnrollment(t *testing.T) {
+	answer := func(status int, body map[string]any) func(*testing.T, *fakeEnrollmentCloud) {
+		return func(t *testing.T, f *fakeEnrollmentCloud) {
+			f.setAnswers([]fakeEnrollmentAnswer{{status, body}})
+		}
+	}
+	for name, end := range map[string]struct {
+		act  func(*testing.T, *fakeEnrollmentCloud)
+		want CloudEnrollmentStatus
+	}{
+		"approved": {func(t *testing.T, f *fakeEnrollmentCloud) { f.setAnswers(approvedAnswer("token", "a:b")) }, CloudEnrollmentApproved},
+		"rejected": {answer(http.StatusOK, map[string]any{"status": "rejected"}), CloudEnrollmentRejected},
+		"unknown":  {answer(http.StatusNotFound, nil), CloudEnrollmentFailed},
+		"cancelled": {func(*testing.T, *fakeEnrollmentCloud) {
+			_ = rpcCancelCloudEnrollment()
+		}, CloudEnrollmentIdle},
+		"cancelled without the cloud": {func(t *testing.T, f *fakeEnrollmentCloud) {
+			f.server.Close()
+			_ = rpcCancelCloudEnrollment()
+		}, CloudEnrollmentIdle},
+		"cloud changed": {func(t *testing.T, f *fakeEnrollmentCloud) {
+			if err := rpcSetCloudUrl("https://other.example.test", ""); err != nil {
+				t.Fatal(err)
+			}
+		}, CloudEnrollmentIdle},
+		"adopted": {func(t *testing.T, f *fakeEnrollmentCloud) {
+			if err := adoptCloudRegistration("browser-token", "a:b", ""); err != nil {
+				t.Fatal(err)
+			}
+		}, CloudEnrollmentIdle},
+		"config reset": {func(t *testing.T, f *fakeEnrollmentCloud) {
+			if err := resetConfig(); err != nil {
+				t.Fatal(err)
+			}
+		}, CloudEnrollmentIdle},
+		"factory reset": {func(*testing.T, *fakeEnrollmentCloud) { beginConfigDiscard()() }, CloudEnrollmentIdle},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setupCloudEnrollmentTest(t)
+			startStoredEnrollment(t)
+			end.act(t, f)
+			waitForEnrollmentStatus(t, end.want)
+			expectNoStoredEnrollment(t)
+			restartEnrollmentApp()
+			if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
+				t.Fatalf("after a restart the state is %+v", state)
+			}
+		})
+	}
+
+	t.Run("expired", func(t *testing.T) {
+		f := setupCloudEnrollmentTest(t)
+		f.lifetime = 150 * time.Millisecond
+		startStoredEnrollment(t)
+		waitForEnrollmentStatus(t, CloudEnrollmentExpired)
+		expectNoStoredEnrollment(t)
+	})
+	if !slices.Contains(factoryResetPaths, "/userdata/jetkvm/cloud-enrollment.json") {
+		t.Error("the factory reset does not remove the file")
+	}
+}
+
+func TestCloudEnrollmentDropsAStoredOneItCannotUse(t *testing.T) {
+	change := func(change func(*storedCloudEnrollment)) func(*testing.T) {
+		return func(t *testing.T) {
+			stored, _ := loadStoredCloudEnrollment()
+			change(&stored)
+			if !stored.save() {
+				t.Fatal("the test cannot write the file")
+			}
+		}
+	}
+	for name, prepare := range map[string]func(*testing.T){
+		"another cloud": func(*testing.T) { config.CloudURL = "https://other.example.test" },
+		"adopted":       func(*testing.T) { config.CloudToken = "token" },
+		"junk": func(t *testing.T) {
+			if err := os.WriteFile(cloudEnrollmentPath, []byte(`{"secret":"leak-marker`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"bad secret":   change(func(s *storedCloudEnrollment) { s.Secret = "leak-marker" }),
+		"bad code":     change(func(s *storedCloudEnrollment) { s.UserCode = "leak-marker" }),
+		"no expiry":    change(func(s *storedCloudEnrollment) { s.ExpiresAt = time.Time{} }),
+		"bad interval": change(func(s *storedCloudEnrollment) { s.Interval = -1 }),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logged lockedBuffer
+			previousLogger := cloudLogger
+			logger := zerolog.New(&logged).Level(zerolog.TraceLevel)
+			cloudLogger = &logger
+			t.Cleanup(func() { cloudLogger = previousLogger })
+			f := setupCloudEnrollmentTest(t)
+			startStoredEnrollment(t)
+			stopEnrollmentApp()
+			// What a write leaves that the power cut off.
+			if err := os.WriteFile(filepath.Join(filepath.Dir(cloudEnrollmentPath), ".cloud-enrollment.json.123"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			prepare(t)
+			before := f.pollCount()
+			cloudEnrollment.resume()
+			if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
+				t.Fatalf("the state is %+v", state)
+			}
+			expectNoStoredEnrollment(t)
+			cloudEnrollment.wg.Wait()
+			if f.pollCount() != before {
+				t.Fatal("the cloud was asked")
+			}
+			if strings.Contains(logged.String(), "leak-marker") {
+				t.Fatalf("the log has the content of the file: %s", logged.String())
+			}
+		})
+	}
+}
+
+// storeEnrollmentThatExpired leaves an enrollment in storage that is over by the clock.
+func storeEnrollmentThatExpired(t *testing.T) {
+	t.Helper()
+	stored := startStoredEnrollment(t)
+	stopEnrollmentApp()
+	stored.ExpiresAt = time.Now().Add(-time.Hour)
+	if !stored.save() {
+		t.Fatal("the test cannot write the file")
+	}
+}
+
+func TestCloudEnrollmentStoredOneThatExpiredIsDropped(t *testing.T) {
+	f := setupCloudEnrollmentTest(t)
+	storeEnrollmentThatExpired(t)
+	before := f.pollCount()
+	cloudEnrollment.resume()
+	waitForEnrollmentStatus(t, CloudEnrollmentExpired)
+	expectPollEnded(t)
+	expectNoStoredEnrollment(t)
+	if f.pollCount() != before {
+		t.Fatal("the cloud was asked for an enrollment that is over")
+	}
+}
+
+func TestCloudEnrollmentWaitsForTheClock(t *testing.T) {
+	setup := func(t *testing.T) (*fakeEnrollmentCloud, chan struct{}) {
+		f := setupCloudEnrollmentTest(t)
+		cloudEnrollmentIntervalUnit = time.Millisecond
+		clockSet := make(chan struct{})
+		cloudEnrollmentClockSet = func() bool {
+			select {
+			case <-clockSet:
+				return true
+			default:
+				return false
+			}
+		}
+		storeEnrollmentThatExpired(t)
+		before := f.pollCount()
+		cloudEnrollment.resume()
+		deadline := time.Now().Add(5 * time.Second)
+		for f.pollCount() < before+2 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentPending || f.pollCount() < before+2 {
+			t.Fatalf("the state is %+v after %d polls", state, f.pollCount()-before)
+		}
+		return f, clockSet
+	}
+	t.Run("then it expires", func(t *testing.T) {
+		_, clockSet := setup(t)
+		close(clockSet)
+		waitForEnrollmentStatus(t, CloudEnrollmentExpired)
+		expectNoStoredEnrollment(t)
+	})
+	t.Run("the cloud decides", func(t *testing.T) {
+		f, _ := setup(t)
+		f.setAnswers(approvedAnswer("issued-token", "client:subject"))
+		waitForEnrollmentStatus(t, CloudEnrollmentApproved)
+	})
+	t.Run("the cloud has dropped it", func(t *testing.T) {
+		f, _ := setup(t)
+		f.setAnswers([]fakeEnrollmentAnswer{{http.StatusNotFound, nil}})
+		waitForEnrollmentStatus(t, CloudEnrollmentFailed)
+		expectNoStoredEnrollment(t)
+	})
+	t.Run("a cancel is sent", func(t *testing.T) {
+		f, _ := setup(t)
+		cloudEnrollment.cancel()
+		waitForWithdrawal(t, f)
+	})
+}
+
+func TestCloudEnrollmentReboot(t *testing.T) {
+	t.Run("a stored one goes on", func(t *testing.T) {
+		f := setupCloudEnrollmentTest(t)
+		startStoredEnrollment(t)
+		rebootForTest(t)
+		expectNoWithdrawal(t, f)
+		restartEnrollmentApp()
+		waitForEnrollmentStatus(t, CloudEnrollmentPending)
+	})
+	t.Run("before the app has read the file", func(t *testing.T) {
+		setupCloudEnrollmentTest(t)
+		startStoredEnrollment(t)
+		stopEnrollmentApp()
+		rebootForTest(t)
+		cloudEnrollment.resume()
+		waitForEnrollmentStatus(t, CloudEnrollmentPending)
+	})
+	t.Run("one that storage did not take is withdrawn", func(t *testing.T) {
+		f := setupCloudEnrollmentTest(t)
+		// The directory cannot be made, because a file has its name.
+		blocked := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(blocked, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cloudEnrollmentPath = filepath.Join(blocked, "cloud-enrollment.json")
+		if _, err := rpcStartCloudEnrollment(nil); err != nil {
+			t.Fatalf("a full disk stops the enrollment: %v", err)
+		}
+		waitForEnrollmentStatus(t, CloudEnrollmentPending)
+		rebootForTest(t)
+		expectOneWithdrawal(t, f)
+	})
+	t.Run("one of a pairing is withdrawn", func(t *testing.T) {
+		h := setupPairingTest(t, "noPassword")
+		h.expectPaired(h.complete(h.startProof()))
+		rebootForTest(t)
+		waitForWithdrawal(t, h.cloud)
+	})
+}
+
+func TestCloudEnrollmentOfAPairingIsNotStored(t *testing.T) {
+	h := setupPairingTest(t, "noPassword")
+	h.expectPaired(h.complete(h.startProof()))
+	expectNoStoredEnrollment(t)
+	if code, isNew := cloudEnrollment.displayCode(); code != "" || isNew {
+		t.Fatal("the display gets the code of a pairing")
+	}
+	restartEnrollmentApp()
+	if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentIdle {
+		t.Fatalf("after a restart the state is %+v", state)
+	}
+}
+
+func TestCloudEnrollmentOfAPairingStaysShort(t *testing.T) {
+	h := setupPairingTest(t, "noPassword")
+	h.cloud.lifetime = 48 * time.Hour
+	if rec := h.complete(h.startProof()); rec.Code != http.StatusBadGateway {
+		t.Fatalf("a pairing for two days answered %d", rec.Code)
+	}
+}
+
+func TestCloudEnrollmentSecretStaysInItsFile(t *testing.T) {
+	var logged lockedBuffer
+	previousLogger := cloudLogger
+	logger := zerolog.New(&logged).Level(zerolog.TraceLevel)
+	cloudLogger = &logger
+	t.Cleanup(func() { cloudLogger = previousLogger })
+
+	setupCloudEnrollmentTest(t)
+	started, err := rpcStartCloudEnrollment(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, _ := loadStoredCloudEnrollment()
+	restartEnrollmentApp()
+	if err := SaveConfig(); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answers, _ := json.Marshal([]any{started, rpcGetCloudEnrollmentState()})
+	cloudEnrollment.cancel()
+	cloudEnrollment.withdrawals.Wait()
+	for where, text := range map[string]string{"the config": string(saved), "an RPC answer": string(answers), "the log": logged.String()} {
+		if text == "" || strings.Contains(text, stored.Secret) {
+			t.Errorf("%s has the secret, or nothing", where)
+		}
+	}
+}
+
+func TestCloudEnrollmentPollsSlowerWhenItIsNotNew(t *testing.T) {
+	gaps := func(f *fakeEnrollmentCloud, from int) time.Duration {
+		deadline := time.Now().Add(5 * time.Second)
+		for f.pollCount() < from+2 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.pollTimes) < from+2 {
+			t.Fatal("the polls stopped")
+		}
+		return f.pollTimes[from+1].Sub(f.pollTimes[from])
+	}
+	// The slow interval is 60 units.
+	const unit = 5 * time.Millisecond
+	setup := func(t *testing.T) *fakeEnrollmentCloud {
+		f := setupCloudEnrollmentTest(t)
+		cloudEnrollmentIntervalUnit = unit
+		return f
+	}
+	t.Run("old", func(t *testing.T) {
+		f := setup(t)
+		cloudEnrollmentNewPeriod = 0
+		startStoredEnrollment(t)
+		if gap := gaps(f, 0); gap < 60*unit-unit {
+			t.Fatalf("the polls are %s apart", gap)
+		}
+	})
+	t.Run("resumed", func(t *testing.T) {
+		f := setup(t)
+		startStoredEnrollment(t)
+		stopEnrollmentApp()
+		before := f.pollCount()
+		cloudEnrollment.resume()
+		if gap := gaps(f, before); gap < 60*unit-unit {
+			t.Fatalf("the polls are %s apart", gap)
+		}
+	})
+	t.Run("refused as too many", func(t *testing.T) {
+		f := setup(t)
+		f.answers = []fakeEnrollmentAnswer{{http.StatusTooManyRequests, nil}, {http.StatusOK, map[string]any{"status": "pending"}}}
+		startStoredEnrollment(t)
+		if gap := gaps(f, 0); gap < 60*unit-unit {
+			t.Fatalf("the poll after the refusal came %s later", gap)
+		}
+	})
+	t.Run("the cloud asked for a longer interval", func(t *testing.T) {
+		if got := cloudEnrollmentSlow(300 * cloudEnrollmentIntervalUnit); got != 300*cloudEnrollmentIntervalUnit {
+			t.Fatalf("the interval is %s", got)
+		}
+	})
+}
+
+func TestCloudEnrollmentOutageIsOneWarning(t *testing.T) {
+	var logged lockedBuffer
+	previousLogger := cloudLogger
+	logger := zerolog.New(&logged).Level(zerolog.WarnLevel)
+	cloudLogger = &logger
+	t.Cleanup(func() { cloudLogger = previousLogger })
+	f := setupCloudEnrollmentTest(t)
+	f.answers = []fakeEnrollmentAnswer{{http.StatusBadGateway, nil}}
+	startStoredEnrollment(t)
+	for f.pollCount() < 5 {
+		time.Sleep(time.Millisecond)
+	}
+	if got := strings.Count(logged.String(), "poll refused"); got != 1 {
+		t.Fatalf("%d warnings for one outage", got)
+	}
+}
+
+func TestCloudEnrollmentHomeLine(t *testing.T) {
+	const home = "Cloud code: BCDF-GHJK"
+	previousIPv6 := homeInfoShowsIPv6
+	t.Cleanup(func() { homeInfoShowsIPv6 = previousIPv6 })
+	homeInfoShowsIPv6 = func() bool { return false }
+
+	expect := func(t *testing.T, display *enrollmentDisplayNative, text string, macShown bool) {
+		t.Helper()
+		if got := display.label(cloudEnrollmentHomeLabel); got != text {
+			t.Fatalf("the home screen has %q, want %q", got, text)
+		}
+		display.mu.Lock()
+		defer display.mu.Unlock()
+		if hidden := display.hidden[cloudEnrollmentHomeLabel]; hidden != (text == "") {
+			t.Fatalf("the line is hidden: %v", hidden)
+		}
+		if hidden := display.hidden["home_info_mac_addr"]; hidden == macShown {
+			t.Fatalf("the MAC address is hidden: %v", hidden)
+		}
+		if slices.ContainsFunc(display.logged, func(s string) bool { return strings.Contains(s, "BCDF") }) {
+			t.Fatal("the code went through a call that logs its text")
+		}
+	}
+
+	t.Run("while it is pending", func(t *testing.T) {
+		_, display := setupCloudEnrollmentDisplayTest(t)
+		updateCloudEnrollmentDisplay()
+		expect(t, display, "", true)
+		startEnrollmentOnDisplay(t)
+		display.expect(t, cloudEnrollmentPage, "BCDF-GHJK")
+		expect(t, display, home, true)
+		display.setScreen("home_screen")
+		updateCloudEnrollmentDisplay()
+		display.expect(t, "home_screen", "BCDF-GHJK")
+		expect(t, display, home, true)
+		homeInfoShowsIPv6 = func() bool { return true }
+		updateCloudEnrollmentDisplay()
+		expect(t, display, home, false)
+		cloudEnrollment.cancel()
+		updateCloudEnrollmentDisplay()
+		expect(t, display, "", true)
+	})
+	t.Run("the page does not stay", func(t *testing.T) {
+		_, display := setupLiveCloudEnrollmentDisplayTest(t)
+		homeInfoShowsIPv6 = func() bool { return false }
+		cloudEnrollmentNewPeriod = time.Second
+		if _, err := rpcStartCloudEnrollment(nil); err != nil {
+			t.Fatal(err)
+		}
+		display.expectSoon(t, cloudEnrollmentPage, "BCDF-GHJK")
+		display.expectSoon(t, "no_network_screen", "")
+		expect(t, display, home, true)
+		if state := rpcGetCloudEnrollmentState(); state.Status != CloudEnrollmentPending {
+			t.Fatalf("the state is %+v", state)
+		}
+	})
+	t.Run("after a restart", func(t *testing.T) {
+		_, display := setupCloudEnrollmentDisplayTest(t)
+		startStoredEnrollment(t)
+		restartEnrollmentApp()
+		updateCloudEnrollmentDisplay()
+		display.expect(t, "no_network_screen", "")
+		expect(t, display, home, true)
+	})
+	t.Run("not for a pairing", func(t *testing.T) {
+		h, display := setupPairingDisplayTest(t, "noPassword")
+		h.expectPaired(h.complete(h.startProof()))
+		updateCloudEnrollmentDisplay()
+		expect(t, display, "", true)
+	})
+}
+
+// A cloud that is not there does not hold a cancel after a restart.
+func TestCloudEnrollmentCancelAfterARestart(t *testing.T) {
+	f := setupCloudEnrollmentTest(t)
+	startStoredEnrollment(t)
+	restartEnrollmentApp()
+	other := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(other.Close)
+	if err := rpcSetCloudUrl(other.URL, ""); err != nil {
+		t.Fatal(err)
+	}
+	expectNoStoredEnrollment(t)
+	expectOneWithdrawal(t, f)
+}

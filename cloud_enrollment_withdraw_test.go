@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jetkvm/kvm/internal/native"
 	"github.com/rs/zerolog"
 )
 
@@ -118,15 +116,6 @@ func TestCloudEnrollmentWithdrawnOnEveryRetirePath(t *testing.T) {
 		"configuration reset": func(t *testing.T) {
 			if err := resetConfig(); err != nil {
 				t.Fatal(err)
-			}
-		},
-		"reboot": func(t *testing.T) {
-			previousNative, previousCommand := nativeInstance, rebootCommand
-			t.Cleanup(func() { nativeInstance, rebootCommand = previousNative, previousCommand })
-			nativeInstance = &native.EmptyNativeInterface{}
-			rebootCommand = func(...string) error { return errors.New("this test does not reboot") }
-			if err := hwReboot(true, nil, 0); err == nil {
-				t.Fatal("the test rebooted the machine")
 			}
 		},
 	}

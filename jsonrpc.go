@@ -842,6 +842,7 @@ var factoryResetPaths = []string{
 	SerialCommandHistoryPath,
 	failsafeDefaultLastCrashPath,
 	cloudPairingStartsPath,
+	cloudEnrollmentPath,
 	osServicesKeyPath,
 }
 
@@ -897,6 +898,8 @@ func rpcFactoryReset() error {
 	// Reboot asynchronously to allow the RPC response to be sent first.
 	go func() {
 		time.Sleep(1 * time.Second)
+		// One that was started since the reset must not be there after the reboot.
+		cloudEnrollment.cancel()
 		if err := hwReboot(true, nil, 0); err != nil {
 			logger.Error().Err(err).Msg("failed to reboot after factory reset")
 		}

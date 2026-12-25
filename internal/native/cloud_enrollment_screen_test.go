@@ -229,3 +229,46 @@ func TestCloudEnrollmentScreenFitsTheDisplay(t *testing.T) {
 		t.Errorf("the labels need %d pixels and the container has %d", labels, room)
 	}
 }
+
+// The home screen has no room to spare: the line with the code fits when the IPv6 or the MAC
+// address is not there.
+func TestHomeScreenHasRoomForTheCloudCode(t *testing.T) {
+	objects := readUIScreen(t, "home_screen")
+	container, address, code := objects["home_info_container"], objects["home_info_ipv4_addr"], objects["home_info_cloud_code"]
+	if container == nil || address == nil || code == nil || code.parent != container {
+		t.Fatal("the line with the code is not with the addresses of the home screen")
+	}
+	if container.height != "LV_PCT(47)" || code.height != "LV_SIZE_CONTENT" {
+		t.Fatalf("the container is %s high and the line %s: this test reads another layout", container.height, code.height)
+	}
+	_, style, _ := strings.Cut(readUISource(t, "styles.c"), "void init_style_flex_screen_MAIN_DEFAULT(lv_style_t *style) {")
+	style, _, _ = strings.Cut(style, "}")
+	width := 300 - cInt(t, style, `lv_style_set_pad_left\(style, (\d+)\)`) - cInt(t, style, `lv_style_set_pad_right\(style, (\d+)\)`)
+	height := (240 - cInt(t, style, `lv_style_set_pad_top\(style, (\d+)\)`) - cInt(t, style, `lv_style_set_pad_bottom\(style, (\d+)\)`)) * 47 / 100
+
+	// The rows between the lines come from the theme, which gives a small display 8 pixels.
+	const row = 8
+	line := readUIFont(t, "ui_font_font_book16")
+	address4 := readUIFont(t, "ui_font_font_bold30").lineHeight
+	if needed := address4 + 2*(row+line.lineHeight); needed > height {
+		t.Errorf("the lines need %d pixels and the container has %d", needed, height)
+	}
+	if address4+3*(row+line.lineHeight) <= height {
+		t.Error("there is room for four lines: the MAC address does not have to go")
+	}
+
+	for _, char := range "BCDFGHJKLMNPQRSTVWXZ" {
+		text := "Cloud code: " + strings.Repeat(string(char), 4) + "-" + strings.Repeat(string(char), 4)
+		needed := 0
+		for i := range len(text) {
+			next := byte(0)
+			if i+1 < len(text) {
+				next = text[i+1]
+			}
+			needed += line.glyphWidth(text[i], next)
+		}
+		if needed > width {
+			t.Errorf("%q needs %d pixels and the line has %d", text, needed, width)
+		}
+	}
+}

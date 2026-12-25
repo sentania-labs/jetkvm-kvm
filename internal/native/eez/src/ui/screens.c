@@ -343,6 +343,16 @@ void create_screen_home_screen() {
                             add_style_label_font16(obj);
                             lv_label_set_text(obj, "01:23:45:67:89:ab");
                         }
+                        {
+                            // HomeInfoCloudCode
+                            lv_obj_t *obj = lv_label_create(parent_obj);
+                            objects.home_info_cloud_code = obj;
+                            lv_obj_set_pos(obj, LV_PCT(0), LV_PCT(0));
+                            lv_obj_set_size(obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+                            lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+                            add_style_label_font16(obj);
+                            lv_label_set_text(obj, "Cloud code: BCDF-GHJK");
+                        }
                     }
                 }
                 {

@@ -415,6 +415,17 @@ try {
   await page.waitForFunction(() => window.calls.some(call => call[0] === "startCloudAdoption"));
   await unmount();
 
+  // The page is opened again, or the device restarted, while the code waits for days.
+  for (const view of ["device", "settings"]) {
+    const twoDays = await page.evaluate(() => new Date(Date.now() + 172_800_000).toISOString());
+    await mountDevice({ ...pending, expiresAt: twoDays }, { view });
+    await code.waitFor();
+    assert.equal(await code.textContent(), pending.userCode, `${view}: the code is still there`);
+    assert.match(await outcome.textContent(), /access_enroll_expires_in (48:00:00|47:59:\d\d)/);
+    assert.deepEqual(await calls("startCloudEnrollment"), [], `${view}: no new request`);
+    await unmount();
+  }
+
   // A code that waited before the page opened went to the cloud the device has saved.
   await mountDevice({ ...pending }, { view: "settings" });
   await code.waitFor();

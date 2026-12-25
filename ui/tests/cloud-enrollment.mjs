@@ -34,6 +34,7 @@ test("the countdown shows minutes and seconds, and hours for a long lifetime", (
   assert.equal(countdown(59), "00:59");
   assert.equal(countdown(0), "00:00");
   assert.equal(countdown(86400), "24:00:00");
+  assert.equal(countdown(7 * 86400), "168:00:00");
   assert.equal(countdown(3723), "1:02:03");
 });
 

@@ -22,9 +22,15 @@ const (
 	cloudEnrollmentDefaultInterval = 5
 	// An interval above this is not believed. The device never polls faster than the cloud asks.
 	cloudEnrollmentMaxInterval = 300
-	// The cloud lets an enrollment live for up to a day. A longer lifetime is not believed.
-	cloudEnrollmentMaxLifetime = 25 * time.Hour
-	cloudEnrollmentMaxResponse = 64 << 10
+	// The cloud lets an enrollment live for up to 7 days. A longer lifetime is not believed.
+	// The hour is for clocks that differ.
+	cloudEnrollmentMaxLifetime = 7*24*time.Hour + time.Hour
+	// An enrollment that a pairing starts is claimed by its cloud right away.
+	cloudPairedEnrollmentMaxLifetime = 25 * time.Hour
+	// An enrollment that is not new is polled at this interval, or at the one the cloud asked
+	// for when that is longer.
+	cloudEnrollmentSlowInterval = 60
+	cloudEnrollmentMaxResponse  = 64 << 10
 )
 
 // cloudEnrollmentUserCode is the shape of a user code: 8 characters without vowels or look-alikes, with a dash.
@@ -36,6 +42,11 @@ var cloudEnrollmentWithdrawTimeout = 5 * time.Second
 
 // cloudEnrollmentIntervalUnit is the unit of the poll interval the cloud sends. Tests make it shorter.
 var cloudEnrollmentIntervalUnit = time.Second
+
+// cloudEnrollmentNewPeriod is how long an enrollment counts as new: the device polls at the
+// interval of the cloud, and the built-in display may show the page with the code. Tests make
+// it shorter.
+var cloudEnrollmentNewPeriod = 15 * time.Minute
 
 type CloudEnrollmentStatus string
 
@@ -76,6 +87,34 @@ type cloudEnrollmentSession struct {
 	screenSent bool
 	// byPairing is CloudEnrollmentState.ByPairing. The display does not show such a code.
 	byPairing bool
+	// startedAt is when this process got the enrollment from the cloud.
+	startedAt time.Time
+	// resumed is set when an earlier run of the app started the enrollment.
+	resumed bool
+	// stored is set when the enrollment outlives a restart.
+	stored bool
+	// Only the poll uses these. throttled is set when the cloud refused the last poll as one
+	// too many, failing when the last poll got no usable answer.
+	throttled, failing bool
+}
+
+// clockTrusted reports that the clock can tell if the enrollment has expired. When this
+// process started it, the lifetime was checked against the clock.
+func (s *cloudEnrollmentSession) clockTrusted() bool {
+	return !s.resumed || cloudEnrollmentClockSet()
+}
+
+func (s *cloudEnrollmentSession) expired() bool {
+	return s.clockTrusted() && !time.Now().Before(s.expiresAt)
+}
+
+// isNew is cloudEnrollmentNewPeriod.
+func (s *cloudEnrollmentSession) isNew() bool {
+	return !s.resumed && time.Since(s.startedAt) < cloudEnrollmentNewPeriod
+}
+
+func cloudEnrollmentSlow(interval time.Duration) time.Duration {
+	return max(interval, cloudEnrollmentSlowInterval*cloudEnrollmentIntervalUnit)
 }
 
 type cloudEnrollmentManager struct {
@@ -295,6 +334,10 @@ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudE
 	_, screenSent := request["screen"]
 	status, err := cloudEnrollmentPostVia(ctx, transport, cloudURL, "/devices/enrollments", request, &created)
 
+	maxLifetime := cloudEnrollmentMaxLifetime
+	if paired != nil {
+		maxLifetime = cloudPairedEnrollmentMaxLifetime
+	}
 	if err == nil {
 		switch {
 		case status == http.StatusConflict:
@@ -302,7 +345,7 @@ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudE
 		case status != http.StatusCreated:
 			err = fmt.Errorf("the cloud refused the enrollment: status %d", status)
 		case !cloudEnrollmentUserCode.MatchString(created.UserCode) || time.Until(created.ExpiresAt) <= 0 ||
-			time.Until(created.ExpiresAt) > cloudEnrollmentMaxLifetime ||
+			time.Until(created.ExpiresAt) > maxLifetime ||
 			created.Interval < 0 || created.Interval > cloudEnrollmentMaxInterval:
 			err = errors.New("the cloud sent an unusable enrollment")
 		}
@@ -347,32 +390,50 @@ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudE
 	if seconds <= 0 {
 		seconds = cloudEnrollmentDefaultInterval
 	}
-	interval := time.Duration(seconds) * cloudEnrollmentIntervalUnit
-
-	expiresAt := created.ExpiresAt
-	session.expiresAt = expiresAt
+	session.expiresAt = created.ExpiresAt
 	session.screenSent = screenSent
-	m.started = CloudEnrollmentStart{
-		UserCode:  created.UserCode,
-		ExpiresAt: expiresAt,
-		Interval:  seconds,
+	session.startedAt = time.Now()
+	if paired == nil {
+		session.stored = storedCloudEnrollment{
+			CloudURL:   cloudURL,
+			Secret:     secret,
+			UserCode:   created.UserCode,
+			ExpiresAt:  created.ExpiresAt,
+			Interval:   seconds,
+			ScreenSent: screenSent,
+		}.save()
 	}
+	m.pendLocked(session, CloudEnrollmentStart{UserCode: created.UserCode, ExpiresAt: created.ExpiresAt, Interval: seconds})
+
+	cloudLogger.Info().Time("expiresAt", created.ExpiresAt).Bool("screenSent", screenSent).Msg("cloud enrollment started")
+	return m.started, nil
+}
+
+// pendLocked makes the session the enrollment that waits for approval, and polls for it. The
+// caller holds mu.
+func (m *cloudEnrollmentManager) pendLocked(session *cloudEnrollmentSession, started CloudEnrollmentStart) {
+	ctx, cancel := context.WithCancel(context.Background())
+	if session.cancel != nil {
+		// The context of the start has done its work.
+		session.cancel()
+	}
+	session.cancel = cancel
+	m.current = session
+	m.started = started
+	expiresAt := started.ExpiresAt
 	m.setState(CloudEnrollmentState{
 		Status:     CloudEnrollmentPending,
-		UserCode:   created.UserCode,
+		UserCode:   started.UserCode,
 		ExpiresAt:  &expiresAt,
-		ScreenSent: screenSent,
+		ScreenSent: session.screenSent,
 		ByPairing:  session.byPairing,
 	})
 
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		m.poll(ctx, session, interval, expiresAt)
+		m.poll(ctx, session, time.Duration(started.Interval)*cloudEnrollmentIntervalUnit)
 	}()
-
-	cloudLogger.Info().Time("expiresAt", expiresAt).Bool("screenSent", screenSent).Msg("cloud enrollment started")
-	return m.started, nil
 }
 
 func (m *cloudEnrollmentManager) getState() CloudEnrollmentState {
@@ -386,15 +447,24 @@ func (m *cloudEnrollmentManager) getState() CloudEnrollmentState {
 func (m *cloudEnrollmentManager) cancel() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.cancelLocked()
+}
 
+func (m *cloudEnrollmentManager) cancelLocked() {
 	if session := m.current; session != nil {
 		session.cancel()
 		m.current = nil
 		// Only an enrollment that has a code and has not ended is known to the cloud as pending.
-		if m.state.Status == CloudEnrollmentPending && time.Now().Before(session.expiresAt) {
-			m.withdraw(cloudTransport(), session, session.expiresAt)
+		if m.state.Status == CloudEnrollmentPending && !session.expired() {
+			expiresAt := session.expiresAt
+			if !session.clockTrusted() {
+				expiresAt = time.Now().Add(cloudEnrollmentWithdrawTimeout)
+			}
+			m.withdraw(cloudTransport(), session, expiresAt)
 		}
 	}
+	// The file goes whatever the cloud answers, also one that no session belongs to.
+	removeStoredCloudEnrollment()
 	m.setState(CloudEnrollmentState{Status: CloudEnrollmentIdle})
 }
 
@@ -414,14 +484,15 @@ func (m *cloudEnrollmentManager) busy() bool {
 	return m.current != nil
 }
 
-// displayCode is the user code the built-in display has to show, or "".
-func (m *cloudEnrollmentManager) displayCode() string {
+// displayCode is the user code of the pending enrollment for the built-in display, or "".
+// isNew says that the page with the code may take the display.
+func (m *cloudEnrollmentManager) displayCode() (code string, isNew bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.state.Status != CloudEnrollmentPending || m.state.ByPairing {
-		return ""
+	if m.current == nil || m.state.Status != CloudEnrollmentPending || m.state.ByPairing {
+		return "", false
 	}
-	return m.state.UserCode
+	return m.state.UserCode, m.current.isNew()
 }
 
 // withdrawCloudEnrollment tells the cloud that the device has given up a pending enrollment, so
@@ -467,6 +538,7 @@ func (m *cloudEnrollmentManager) finish(session *cloudEnrollmentSession, state C
 	}
 	session.cancel()
 	m.current = nil
+	removeStoredCloudEnrollment()
 	state.ScreenSent, state.ByPairing = session.screenSent, session.byPairing
 	m.setState(state)
 }
@@ -476,40 +548,69 @@ func (m *cloudEnrollmentManager) fail(session *cloudEnrollmentSession, err error
 	m.finish(session, CloudEnrollmentState{Status: CloudEnrollmentFailed, Error: err.Error()})
 }
 
-func (m *cloudEnrollmentManager) poll(ctx context.Context, session *cloudEnrollmentSession, interval time.Duration, expiresAt time.Time) {
-	expiry := time.NewTimer(time.Until(expiresAt))
-	defer expiry.Stop()
-	tick := time.NewTimer(interval)
-	defer tick.Stop()
+// poll asks the cloud until the enrollment ends: at the interval of the cloud while the
+// enrollment is new, then more slowly, because it can wait for days.
+func (m *cloudEnrollmentManager) poll(ctx context.Context, session *cloudEnrollmentSession, interval time.Duration) {
+	delay := interval
+	if session.resumed {
+		delay = resumedPollDelay(interval)
+	} else {
+		// The page with the code leaves the display.
+		page := time.AfterFunc(cloudEnrollmentNewPeriod, func() {
+			requestDisplayUpdate(false, "cloud_enrollment")
+		})
+		defer page.Stop()
+	}
 
+	next := time.Now().Add(delay)
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-expiry.C:
-			m.finish(session, CloudEnrollmentState{Status: CloudEnrollmentExpired})
-			return
-		case <-tick.C:
+		case <-timer.C:
 		}
 
-		if done := m.pollOnce(ctx, session, expiresAt); done {
+		// The clock can be set while the enrollment waits, so the expiry is looked at again
+		// every time.
+		if session.expired() {
+			m.finish(session, CloudEnrollmentState{Status: CloudEnrollmentExpired})
 			return
 		}
-		tick.Reset(interval)
+		if !time.Now().Before(next) {
+			if done := m.pollOnce(ctx, session); done {
+				return
+			}
+			delay = interval
+			if session.throttled || !session.isNew() {
+				delay = cloudEnrollmentSlow(interval)
+			}
+			next = time.Now().Add(delay)
+		}
+		wait := time.Until(next)
+		if session.clockTrusted() {
+			wait = min(wait, max(time.Until(session.expiresAt), time.Millisecond))
+		}
+		timer.Reset(wait)
 	}
 }
 
 // pollOnce asks the cloud once. It returns true when the enrollment has ended.
-func (m *cloudEnrollmentManager) pollOnce(ctx context.Context, session *cloudEnrollmentSession, expiresAt time.Time) bool {
+func (m *cloudEnrollmentManager) pollOnce(ctx context.Context, session *cloudEnrollmentSession) bool {
 	var answer struct {
 		Status         string `json:"status"`
 		SecretToken    string `json:"secretToken"`
 		GoogleIdentity string `json:"googleIdentity"`
 		OIDCIssuer     string `json:"oidcIssuer"`
 	}
-	// A poll cannot outlive the enrollment.
-	pollCtx, cancelPoll := context.WithDeadline(ctx, expiresAt)
-	defer cancelPoll()
+	pollCtx := ctx
+	if session.clockTrusted() {
+		// A poll cannot outlive the enrollment.
+		var cancelPoll context.CancelFunc
+		pollCtx, cancelPoll = context.WithDeadline(ctx, session.expiresAt)
+		defer cancelPoll()
+	}
 	status, err := cloudEnrollmentPost(pollCtx, session.cloudURL, "/devices/enrollments/poll", map[string]string{
 		"deviceId": GetDeviceID(),
 		"secret":   session.secret,
@@ -517,28 +618,31 @@ func (m *cloudEnrollmentManager) pollOnce(ctx context.Context, session *cloudEnr
 	if ctx.Err() != nil {
 		return true
 	}
-	if !time.Now().Before(expiresAt) {
+	if session.expired() {
 		m.finish(session, CloudEnrollmentState{Status: CloudEnrollmentExpired})
 		return true
 	}
+	session.throttled = status == http.StatusTooManyRequests
+	// An outage can last for hours. Only its first poll is a warning.
+	failed := cloudLogger.Warn()
+	if session.failing {
+		failed = cloudLogger.Debug()
+	}
+	session.failing = err != nil || (status != http.StatusOK && status != http.StatusNotFound)
 	if err != nil {
 		// The cloud may be unreachable for a while. Try again at the next interval.
-		cloudLogger.Warn().Err(err).Msg("cloud enrollment poll failed")
+		failed.Err(err).Msg("cloud enrollment poll failed")
 		return false
 	}
 
 	switch {
 	case status == http.StatusNotFound:
 		// Unknown, expired and wrong secret look the same to the cloud.
-		if !time.Now().Before(expiresAt) {
-			m.finish(session, CloudEnrollmentState{Status: CloudEnrollmentExpired})
-		} else {
-			m.fail(session, errors.New("the cloud no longer knows this enrollment"))
-		}
+		m.fail(session, errors.New("the cloud no longer knows this enrollment"))
 		return true
 	case status != http.StatusOK:
 		// Includes rate limits and cloud outages. Try again at the next interval.
-		cloudLogger.Warn().Int("status", status).Msg("cloud enrollment poll refused")
+		failed.Int("status", status).Msg("cloud enrollment poll refused")
 		return false
 	}
 
@@ -581,7 +685,7 @@ func (m *cloudEnrollmentManager) approve(session *cloudEnrollmentSession, secret
 	if m.current != session || cloudAPIURL() != session.cloudURL || config.CloudToken != "" {
 		return errors.New("enrollment was cancelled before the cloud approved it")
 	}
-	if !time.Now().Before(session.expiresAt) {
+	if session.expired() {
 		return errors.New("the enrollment expired before the cloud approved it")
 	}
 
@@ -591,6 +695,7 @@ func (m *cloudEnrollmentManager) approve(session *cloudEnrollmentSession, secret
 
 	session.cancel()
 	m.current = nil
+	removeStoredCloudEnrollment()
 	m.setState(CloudEnrollmentState{Status: CloudEnrollmentApproved, ScreenSent: session.screenSent, ByPairing: session.byPairing})
 	cloudLogger.Info().Msg("cloud enrollment approved")
 	return nil

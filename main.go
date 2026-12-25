@@ -102,6 +102,9 @@ func Main() {
 	initTimeSync()
 	timeSync.Start()
 
+	// The time sync tells the enrollment when the clock is set.
+	cloudEnrollment.resume()
+
 	// Initialize mDNS
 	setProcTitle("initMdns")
 	if err := initMdns(); err != nil {

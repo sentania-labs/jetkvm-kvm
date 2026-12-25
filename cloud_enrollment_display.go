@@ -13,6 +13,7 @@ const (
 	cloudEnrollmentCodeLabel     = "cloud_enrollment_code"
 	cloudEnrollmentHostLabel     = "cloud_enrollment_host"
 	cloudEnrollmentHeadlineLabel = "cloud_enrollment_headline"
+	cloudEnrollmentHomeLabel     = "home_info_cloud_code"
 
 	// The line under the headline is the host of the cloud, or the address that asked
 	// for a pairing. The display has no cloud to name for a pairing: the configured one
@@ -63,9 +64,11 @@ func cloudEnrollmentDisplayHost() string {
 }
 
 // cloudEnrollmentDisplayContent is what the page has to show. Without a code there is
-// nothing to show. An enrollment and a pairing are never pending at the same time.
+// nothing to show. An enrollment can wait for days, so only a new one has the page: after
+// that its code is on the home screen alone. An enrollment and a pairing are never pending
+// at the same time.
 func cloudEnrollmentDisplayContent() (code, headline, line string) {
-	if code := cloudEnrollment.displayCode(); code != "" {
+	if code, isNew := cloudEnrollment.displayCode(); isNew {
 		return code, cloudEnrollmentHeadline, cloudEnrollmentDisplayHost()
 	}
 	if state := cloudPairing.getState(); state.Code != "" {
@@ -74,7 +77,39 @@ func cloudEnrollmentDisplayContent() (code, headline, line string) {
 	return "", "", ""
 }
 
-// updateCloudEnrollmentDisplay shows the user code while an enrollment waits for approval,
+// updateCloudEnrollmentHomeLine shows the user code on the home screen for as long as the
+// enrollment is pending. The caller holds cloudEnrollmentDisplayMu.
+func updateCloudEnrollmentHomeLine() {
+	text := ""
+	if code, _ := cloudEnrollment.displayCode(); code != "" {
+		text = "Cloud code: " + code
+	}
+	// Set directly, as on the page: the code must not reach a log.
+	if _, err := nativeInstance.UIObjSetLabelText(cloudEnrollmentHomeLabel, text); err != nil && text != "" {
+		displayLogger.Warn().Err(err).Msg("failed to update the cloud enrollment code of the home screen")
+	}
+	if text == "" {
+		_, _ = nativeInstance.UIObjHide(cloudEnrollmentHomeLabel)
+		_, _ = nativeInstance.UIObjShow("home_info_mac_addr")
+		return
+	}
+	// The home screen has room for three lines. With an IPv6 address the code takes the
+	// place of the MAC address.
+	if homeInfoShowsIPv6() {
+		_, _ = nativeInstance.UIObjHide("home_info_mac_addr")
+	} else {
+		_, _ = nativeInstance.UIObjShow("home_info_mac_addr")
+	}
+	_, _ = nativeInstance.UIObjShow(cloudEnrollmentHomeLabel)
+}
+
+// homeInfoShowsIPv6 reports that the home screen has a line with an IPv6 address. Tests
+// replace it.
+var homeInfoShowsIPv6 = func() bool {
+	return networkManager != nil && networkManager.IPv6String() != ""
+}
+
+// updateCloudEnrollmentDisplay shows the user code while a new enrollment waits for approval,
 // or the code of a pending pairing,
 // and returns to the main screen when it ends. It shows the page once for each code, so a
 // user who leaves the page is not brought back to it.
@@ -88,6 +123,8 @@ func updateCloudEnrollmentDisplay() {
 
 	// A touch after this point gets its own look at the page.
 	cloudEnrollmentTouchQueued.Store(false)
+
+	updateCloudEnrollmentHomeLine()
 
 	userCode, headline, line := cloudEnrollmentDisplayContent()
 	if userCode == "" {
