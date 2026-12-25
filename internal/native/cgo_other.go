@@ -119,7 +119,7 @@ func videoSnapshot(opts SnapshotOptions) (*Snapshot, error) {
 	return nil, errNotSupported
 }
 
-func videoConsoleStill(timeout time.Duration) (*ConsoleStill, error) {
+func videoConsoleStill(timeout time.Duration, view ConsoleStillView) (*ConsoleStill, error) {
 	return nil, errNotSupported
 }
 

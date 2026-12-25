@@ -100,7 +100,10 @@ int jetkvm_video_snapshot(const jetkvm_video_snapshot_request_t *request, jetkvm
 
 // Waits for a still of the next captured frame and gives its number. The
 // still is not on the display until jetkvm_ui_console_still_show puts it there.
-int jetkvm_video_console_still(int timeout_ms, uint32_t *id, uint32_t *source_width, uint32_t *source_height);
+// zoom: the still shows the part of the frame around x, y. rects takes eight
+// numbers: x, y, width and height of the part of the frame that the still
+// shows, and then of the place of that part in the still.
+int jetkvm_video_console_still(int timeout_ms, bool zoom, uint32_t x, uint32_t y, uint32_t *id, uint32_t *source_width, uint32_t *source_height, uint32_t *rects);
 // Puts the still with this number into the picture of the console page.
 // Returns 0, or -1 when a later still has replaced it.
 int jetkvm_ui_console_still_show(uint32_t id);

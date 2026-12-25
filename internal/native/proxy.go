@@ -769,9 +769,9 @@ func (p *NativeProxy) VideoSnapshot(opts SnapshotOptions) (*Snapshot, error) {
 	})
 }
 
-func (p *NativeProxy) VideoConsoleStill(timeout time.Duration) (*ConsoleStill, error) {
+func (p *NativeProxy) VideoConsoleStill(timeout time.Duration, view ConsoleStillView) (*ConsoleStill, error) {
 	return nativeProxyClientExec[*ConsoleStill](p, func(client *GRPCClient) (*ConsoleStill, error) {
-		return client.VideoConsoleStill(timeout)
+		return client.VideoConsoleStill(timeout, view)
 	})
 }
 

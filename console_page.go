@@ -61,8 +61,16 @@ type consolePageState struct {
 	haveStill   bool
 	stillWidth  int
 	stillHeight int
-	// lastWake is the showing that last started a stopped capture.
-	lastWake time.Time
+	// stillRegion is the part of the frame that the still shows, and
+	// stillPicture is where that part is in the picture. stillZoomed: the
+	// still was asked for as a zoomed one.
+	stillRegion  native.ConsoleStillRect
+	stillPicture native.ConsoleStillRect
+	stillZoomed  bool
+	// lastWake is the showing that last started a stopped capture, and
+	// lastStart is when the capture was last started for a still.
+	lastWake  time.Time
+	lastStart time.Time
 
 	// showing numbers the showings of the page. It changes each time the
 	// page comes up, and each time it stops to be shown lit: the mode goes
@@ -90,8 +98,24 @@ type consolePageState struct {
 	lastWakeAction time.Time
 	wakeTimers     []consoleTimer
 	wakeGeneration uint64
-	// touchTimer runs from a touch to its wake action.
-	touchTimer consoleTimer
+
+	// zoomed: the picture shows the part of the frame around zoomX, zoomY,
+	// a point of the frame. zoomSeq changes with each zoom and each move.
+	zoomed       bool
+	zoomX, zoomY int
+	zoomSeq      uint64
+	// zoomLeft: the page was left with a zoomed still as its last. The next
+	// showing does not show it as the whole screen and asks for a new one.
+	zoomLeft bool
+	// zoomTimer waits for the time when the video may be started again for
+	// a still that a person asked for.
+	zoomTimer consoleTimer
+	// tapTimer runs from a tap to its wake action: a second tap in that
+	// time makes the two a double tap. tapX, tapY and tapAt are the tap.
+	tapTimer      consoleTimer
+	tapGeneration uint64
+	tapX, tapY    int
+	tapAt         uint32
 
 	rotateTimer      consoleTimer
 	rotateGeneration uint64
@@ -253,7 +277,6 @@ func (c *consolePageState) touched() {
 	// A person is at the display. The interval runs from their last touch,
 	// whatever page that touch leaves up.
 	c.startRotationLocked(true)
-	c.touchWakeLocked()
 }
 
 func (c *consolePageState) backlightChanged() {
@@ -324,7 +347,11 @@ func (c *consolePageState) nativeRestarted() {
 	c.wanted = 0
 	c.view = consoleViewEmpty
 	c.haveStill = false
+	c.stillZoomed = false
+	c.zoomLeft = false
+	c.resetZoomLocked()
 	c.lastWake = time.Time{}
+	c.lastStart = time.Time{}
 	// The new process starts on its boot screen. The interval starts again,
 	// and the home page that comes up gets a whole one.
 	c.armRotationLocked()
@@ -375,6 +402,12 @@ func (c *consolePageState) rotate(generation uint64) {
 			consoleLogger.Debug().Msg("rotation waits: the home page was not up for an interval")
 		}
 	case consoleScreen:
+		if c.zoomed {
+			// A person looks at a part of the screen. The page stays
+			// until the zoom ends, which it does when the display dims.
+			consoleLogger.Debug().Msg("rotation waits: the picture is zoomed")
+			break
+		}
 		consoleLogger.Debug().Msg("rotation: to the main screen")
 		c.endShowingLocked()
 		nativeInstance.SwitchToScreenIf(c.mainScreen(), []string{consoleScreen})
@@ -469,38 +502,23 @@ func (c *consolePageState) wakeStill(generation, showing uint64) {
 	c.requestStillLocked(c.now(), true)
 }
 
-// touchWakeLocked: the display was touched. When the console page is still
-// up a moment later, the touch was on it and not a swipe away from it, and
-// the screen of the computer is woken. The display is not asked which
-// screen is up here: this runs for each event of the touch panel.
-func (c *consolePageState) touchWakeLocked() {
-	if c.wakeAction == consoleWakeNone || c.mode == ConsolePageOff || c.touchTimer != nil || !consoleDisplayLit.Load() {
-		return
-	}
-	if !c.lastWakeAction.IsZero() && c.now().Sub(c.lastWakeAction) < consoleWakeActionInterval {
-		return
-	}
-	c.touchTimer = c.afterFunc(consoleTouchSettle, c.touchSettled)
-}
-
-func (c *consolePageState) touchSettled() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.touchTimer = nil
-	if !c.shownLocked(c.epoch) {
-		return
-	}
-	if now := c.now(); c.mayWakeLocked(now) {
-		c.startWakeLocked(now)
-	}
-}
-
 // beginShowingLocked: the page comes up, or the backlight has lit it
 // again, or the owner of the video changed. This is a new showing. The page
 // shows what it showed last until a new still is there.
 func (c *consolePageState) beginShowingLocked() {
 	c.showing++
 	c.wanted = 0
+	c.resetZoomLocked()
+	if c.stillZoomed {
+		// The last still shows a part of the screen. It does not come up
+		// as the whole screen: the page has no still until a new one.
+		c.stillZoomed = false
+		c.haveStill = false
+		c.zoomLeft = true
+		if c.view == consoleViewStill {
+			c.view = consoleViewEmpty
+		}
+	}
 	if osServicesOwnsVideo() {
 		c.view = consoleViewUnavailable
 	} else if c.view == consoleViewUnavailable || c.view == consoleViewWaking {
@@ -517,20 +535,23 @@ func (c *consolePageState) endShowingLocked() {
 	c.showing++
 	c.wanted = 0
 	c.stopWakeLocked()
+	c.resetZoomLocked()
 	if c.view == consoleViewWaking {
 		c.restoreStillLocked()
 	}
 }
 
 // requestStillLocked asks for a still for the showing that is up. forced:
-// it is a still after a wake action.
+// it is a still after a wake action, a zoom or a move.
 func (c *consolePageState) requestStillLocked(now time.Time, forced bool) {
 	if !consoleDisplayLit.Load() || osServicesOwnsVideo() {
 		return
 	}
 	c.wanted = c.showing
 	c.wantedAt = now
-	c.wantedForced = forced
+	// Without a still of the whole screen, after a zoom, the page has
+	// nothing to keep inside consoleWakeInterval.
+	c.wantedForced = forced || c.zoomLeft
 	consoleLogger.Debug().Uint64("showing", c.showing).Bool("after_wake_action", forced).Msg("still wanted")
 	if c.working {
 		return
@@ -558,10 +579,14 @@ type consoleRequest struct {
 	showing uint64
 	epoch   uint64
 	shownAt time.Time
-	// forced: a still after a wake action. A person asked for it, so it
-	// starts the video also inside consoleWakeInterval. The wake action is
-	// done at most once in consoleWakeActionInterval, which bounds these.
+	// forced: a still after a wake action, a zoom or a move. A person asked
+	// for it, so it starts the video also inside consoleWakeInterval. The
+	// video is started for these at most once in
+	// consoleForcedStartInterval.
 	forced bool
+	// view is what the still is to show, and seq is the zoomSeq of it.
+	view native.ConsoleStillView
+	seq  uint64
 }
 
 type consoleCapture struct {
@@ -569,13 +594,18 @@ type consoleCapture struct {
 	still *native.ConsoleStill
 	// keep: the page keeps what it shows.
 	keep bool
+	// later: the still is asked for again when the video may be started.
+	later bool
 }
 
 // work serves the requests for a still until none waits.
 func (c *consolePageState) work() {
 	for {
 		c.mu.Lock()
-		request := consoleRequest{showing: c.wanted, epoch: c.epoch, shownAt: c.wantedAt, forced: c.wantedForced}
+		request := consoleRequest{showing: c.wanted, epoch: c.epoch, shownAt: c.wantedAt, forced: c.wantedForced, seq: c.zoomSeq}
+		if c.zoomed {
+			request.view = native.ConsoleStillView{Zoom: true, X: c.zoomX, Y: c.zoomY}
+		}
 		c.wanted = 0
 		c.wantedForced = false
 		if request.showing == 0 {
@@ -625,6 +655,15 @@ func (c *consolePageState) publishLocked(request consoleRequest, result consoleC
 		c.haveStill = true
 		c.stillWidth = result.still.SourceWidth
 		c.stillHeight = result.still.SourceHeight
+		c.stillRegion = result.still.Region
+		c.stillPicture = result.still.Picture
+		c.stillZoomed = request.view.Zoom
+		c.zoomLeft = false
+		if c.zoomed && request.view.Zoom && request.seq == c.zoomSeq {
+			// The capture moved the part to lie inside the frame.
+			c.zoomX = c.stillRegion.X + c.stillRegion.Width/2
+			c.zoomY = c.stillRegion.Y + c.stillRegion.Height/2
+		}
 	case result.keep:
 		if c.view == consoleViewWaking {
 			// Nothing came of the wait, and nothing is known about the
@@ -636,6 +675,11 @@ func (c *consolePageState) publishLocked(request consoleRequest, result consoleC
 		// showing that is up, also when an earlier one asked.
 		consoleLogger.Debug().Uint64("showing", request.showing).Msg("no signal")
 		c.view = result.view
+	}
+	if c.zoomed && !result.later && request.seq == c.zoomSeq && (c.view != consoleViewStill || !c.stillZoomed) {
+		// The zoomed still did not come: the page is not zoomed.
+		consoleLogger.Debug().Uint64("showing", request.showing).Msg("no zoomed still: the zoom ends")
+		c.resetZoomLocked()
 	}
 	c.renderLocked()
 }
@@ -651,7 +695,7 @@ func (c *consolePageState) takeStill(request consoleRequest) consoleCapture {
 	}
 
 	// This starts nothing: a frame comes only while the video runs.
-	still, err := nativeInstance.VideoConsoleStill(screenshotFrameTimeout)
+	still, err := nativeInstance.VideoConsoleStill(screenshotFrameTimeout, request.view)
 	if err == nil {
 		log.Debug().Uint32("id", still.ID).Msg("frame taken from the running video, no video start")
 		return consoleCapture{still: still}
@@ -678,6 +722,13 @@ func (c *consolePageState) takeStill(request consoleRequest) consoleCapture {
 			Msg("no video start: one start for a still in this time, the page keeps what it shows")
 		return consoleCapture{keep: true}
 	}
+	if wait := consoleForcedStartInterval - c.now().Sub(c.lastStart); request.forced && !c.lastStart.IsZero() && wait > 0 {
+		c.stillLaterLocked(wait)
+		c.mu.Unlock()
+		log.Debug().Dur("wait", wait).Dur("limit", consoleForcedStartInterval).
+			Msg("no video start yet: one start in this time for a still that a person asked for")
+		return consoleCapture{keep: true, later: true}
+	}
 	release, ok := startVideoForStill()
 	if !ok {
 		// The video was not started: the next showing may try again.
@@ -687,9 +738,10 @@ func (c *consolePageState) takeStill(request consoleRequest) consoleCapture {
 	}
 	log.Debug().Msg("video started for a still")
 	c.lastWake = request.shownAt
+	c.lastStart = c.now()
 	c.mu.Unlock()
 
-	still, err = nativeInstance.VideoConsoleStill(screenshotStartTimeout)
+	still, err = nativeInstance.VideoConsoleStill(screenshotStartTimeout, request.view)
 	release()
 	switch {
 	case err == nil:

@@ -264,12 +264,18 @@ func videoSnapshot(opts SnapshotOptions) (*Snapshot, error) {
 	return snapshot, nil
 }
 
-func videoConsoleStill(timeout time.Duration) (*ConsoleStill, error) {
+func videoConsoleStill(timeout time.Duration, view ConsoleStillView) (*ConsoleStill, error) {
 	var id, width, height C.uint32_t
-	if C.jetkvm_video_console_still(C.int(timeout.Milliseconds()), &id, &width, &height) != C.JETKVM_VIDEO_CONSOLE_STILL_OK {
+	var rects [8]C.uint32_t
+	x, y := max(view.X, 0), max(view.Y, 0)
+	if C.jetkvm_video_console_still(C.int(timeout.Milliseconds()), C.bool(view.Zoom), C.uint32_t(x), C.uint32_t(y),
+		&id, &width, &height, &rects[0]) != C.JETKVM_VIDEO_CONSOLE_STILL_OK {
 		return nil, ErrSnapshotNoFrame
 	}
-	return &ConsoleStill{ID: uint32(id), SourceWidth: int(width), SourceHeight: int(height)}, nil
+	rect := func(i int) ConsoleStillRect {
+		return ConsoleStillRect{X: int(rects[i]), Y: int(rects[i+1]), Width: int(rects[i+2]), Height: int(rects[i+3])}
+	}
+	return &ConsoleStill{ID: uint32(id), SourceWidth: int(width), SourceHeight: int(height), Region: rect(0), Picture: rect(4)}, nil
 }
 
 func uiConsoleStillShow(id uint32) (bool, error) {

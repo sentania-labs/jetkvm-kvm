@@ -88,6 +88,11 @@ void action_console_screen_gesture(lv_event_t * e) {
     if (lv_event_get_code(e) != LV_EVENT_GESTURE || lv_indev_get_gesture_dir(lv_indev_get_act()) != LV_DIR_LEFT) {
         return;
     }
+    // The app gives the picture this state while it is zoomed. Then a drag
+    // moves the picture and does not leave the page.
+    if (objects.console_image != NULL && lv_obj_has_state(objects.console_image, LV_STATE_USER_1)) {
+        return;
+    }
     lv_indev_wait_release(lv_indev_get_act());
     handle_gesture_main_screen_switch(e, LV_DIR_LEFT);
 }

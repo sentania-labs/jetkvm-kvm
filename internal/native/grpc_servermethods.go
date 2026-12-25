@@ -132,8 +132,13 @@ func (s *grpcServer) VideoSnapshot(ctx context.Context, req *pb.VideoSnapshotReq
 	}, nil
 }
 
+func pbConsoleStillRect(rect ConsoleStillRect) *pb.ConsoleStillRect {
+	return &pb.ConsoleStillRect{X: int32(rect.X), Y: int32(rect.Y), Width: int32(rect.Width), Height: int32(rect.Height)}
+}
+
 func (s *grpcServer) VideoConsoleStill(ctx context.Context, req *pb.VideoConsoleStillRequest) (*pb.VideoConsoleStillResponse, error) {
-	still, err := s.native.VideoConsoleStill(time.Duration(req.TimeoutMs) * time.Millisecond)
+	still, err := s.native.VideoConsoleStill(time.Duration(req.TimeoutMs)*time.Millisecond,
+		ConsoleStillView{Zoom: req.Zoom, X: int(req.X), Y: int(req.Y)})
 	switch {
 	case errors.Is(err, ErrSnapshotNoFrame):
 		return nil, status.Error(codes.Unavailable, err.Error())
@@ -144,6 +149,8 @@ func (s *grpcServer) VideoConsoleStill(ctx context.Context, req *pb.VideoConsole
 		Id:           still.ID,
 		SourceWidth:  int32(still.SourceWidth),
 		SourceHeight: int32(still.SourceHeight),
+		Region:       pbConsoleStillRect(still.Region),
+		Picture:      pbConsoleStillRect(still.Picture),
 	}, nil
 }
 

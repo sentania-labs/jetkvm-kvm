@@ -452,10 +452,20 @@ int jetkvm_video_snapshot(const jetkvm_video_snapshot_request_t *request, jetkvm
     return video_snapshot(request, result);
 }
 
-int jetkvm_video_console_still(int timeout_ms, uint32_t *id, uint32_t *source_width, uint32_t *source_height) {
-    return console_still_take(timeout_ms, id, source_width, source_height) == CONSOLE_STILL_OK
-        ? JETKVM_VIDEO_CONSOLE_STILL_OK
-        : JETKVM_VIDEO_CONSOLE_STILL_NO_FRAME;
+int jetkvm_video_console_still(int timeout_ms, bool zoom, uint32_t x, uint32_t y, uint32_t *id, uint32_t *source_width, uint32_t *source_height, uint32_t *rects) {
+    console_still_view_t view = {zoom, x, y};
+    console_still_rect_t region, picture;
+    if (console_still_take(timeout_ms, &view, id, source_width, source_height, &region, &picture) != CONSOLE_STILL_OK) {
+        return JETKVM_VIDEO_CONSOLE_STILL_NO_FRAME;
+    }
+    const console_still_rect_t *from[] = {&region, &picture};
+    for (int i = 0; i < 2; i++) {
+        rects[i * 4] = from[i]->x;
+        rects[i * 4 + 1] = from[i]->y;
+        rects[i * 4 + 2] = from[i]->width;
+        rects[i * 4 + 3] = from[i]->height;
+    }
+    return JETKVM_VIDEO_CONSOLE_STILL_OK;
 }
 
 int jetkvm_ui_console_still_show(uint32_t id) {

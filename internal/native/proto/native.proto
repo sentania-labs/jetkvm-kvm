@@ -142,12 +142,27 @@ message VideoSetJPEGStreamRequest {
 
 message VideoConsoleStillRequest {
   int32 timeout_ms = 1;
+  // zoom: the still shows the part of the frame around x, y, not all of it.
+  bool zoom = 2;
+  int32 x = 3;
+  int32 y = 4;
+}
+
+message ConsoleStillRect {
+  int32 x = 1;
+  int32 y = 2;
+  int32 width = 3;
+  int32 height = 4;
 }
 
 message VideoConsoleStillResponse {
   int32 source_width = 1;
   int32 source_height = 2;
   uint32 id = 3;
+  // region: the part of the frame that the still shows.
+  ConsoleStillRect region = 4;
+  // picture: where that part is in the still, without the black bars.
+  ConsoleStillRect picture = 5;
 }
 
 message GetLVGLVersionResponse {

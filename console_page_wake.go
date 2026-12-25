@@ -46,10 +46,6 @@ const (
 	// touches do not fill the computer with input, and at most two video
 	// starts in this time come from it.
 	consoleWakeActionInterval = 10 * time.Second
-	// consoleTouchSettle is the time from a touch on the page to its wake
-	// action. A swipe that leaves the page is a touch on it too, and by
-	// then the page is gone.
-	consoleTouchSettle = 500 * time.Millisecond
 )
 
 // Tests replace these.

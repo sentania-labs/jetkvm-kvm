@@ -72,6 +72,9 @@ func initNative(systemVersion *semver.Version, appVersion *semver.Version) {
 			case "openConsolePage":
 				go consolePage.open()
 			default:
+				if consolePageTouch(event) {
+					break
+				}
 				nativeLogger.Warn().Str("event", event).Msg("unknown rpc event received")
 			}
 		},

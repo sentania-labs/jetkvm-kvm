@@ -41,6 +41,22 @@ type ConsoleStill struct {
 	ID           uint32
 	SourceWidth  int
 	SourceHeight int
+	// Region is the part of the captured frame that the still shows.
+	Region ConsoleStillRect
+	// Picture is where that part is in the still, without the black bars.
+	Picture ConsoleStillRect
+}
+
+// ConsoleStillRect is a rectangle of pixels, in a frame or in the still.
+type ConsoleStillRect struct {
+	X, Y, Width, Height int
+}
+
+// ConsoleStillView says what a still is to show: the whole frame, or with
+// Zoom the part of it around the point X, Y of the frame.
+type ConsoleStillView struct {
+	Zoom bool
+	X, Y int
 }
 
 type JPEGStream struct {

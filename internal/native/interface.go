@@ -20,7 +20,7 @@ type NativeInterface interface {
 	VideoRequestKeyframe() error
 	VideoSnapshot(opts SnapshotOptions) (*Snapshot, error)
 	VideoSetJPEGStream(stream JPEGStream) error
-	VideoConsoleStill(timeout time.Duration) (*ConsoleStill, error)
+	VideoConsoleStill(timeout time.Duration, view ConsoleStillView) (*ConsoleStill, error)
 	GetLVGLVersion() (string, error)
 	UIObjHide(objName string) (bool, error)
 	UIObjShow(objName string) (bool, error)

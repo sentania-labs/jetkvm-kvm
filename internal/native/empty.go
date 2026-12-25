@@ -66,7 +66,7 @@ func (e *EmptyNativeInterface) VideoSnapshot(opts SnapshotOptions) (*Snapshot, e
 	return nil, errors.New("video is not available")
 }
 
-func (e *EmptyNativeInterface) VideoConsoleStill(timeout time.Duration) (*ConsoleStill, error) {
+func (e *EmptyNativeInterface) VideoConsoleStill(timeout time.Duration, view ConsoleStillView) (*ConsoleStill, error) {
 	return nil, errors.New("video is not available")
 }
 

@@ -45,10 +45,9 @@ func (w *consoleWakeTest) expectActions(want int) {
 	}
 }
 
-// touch is a touch on the page that is up.
+// touch is a tap on the page that is up.
 func (w *consoleWakeTest) touch() {
-	w.page.touched()
-	w.drain()
+	w.tap(150, 84)
 }
 
 func TestConsolePageWakesTheScreenWhenAPersonOpensIt(t *testing.T) {
@@ -94,7 +93,7 @@ func TestConsolePageWakesTheScreenWhenAPersonTouchesIt(t *testing.T) {
 	// The touch is on the page when the page is still up a moment later.
 	w.touch()
 	w.expectActions(1)
-	w.advance(consoleTouchSettle)
+	w.advance(consoleTapSettle)
 	w.expectActions(2)
 	// The last still stays up until the new one.
 	w.expectPicture()
@@ -159,7 +158,7 @@ func TestConsolePageWakesNoScreenItMustLeaveAlone(t *testing.T) {
 			w.expectActions(0)
 			consoleDisplayLit.Store(true)
 			w.touch()
-			w.advance(consoleTouchSettle)
+			w.advance(consoleTapSettle)
 			if name != "the backlight is not lit yet" {
 				w.expectActions(0)
 				w.expectCounts(1, 0, 0)
@@ -204,7 +203,7 @@ func TestConsolePageWakesTheScreenAtMostOnceInTheInterval(t *testing.T) {
 
 	w.advance(consoleWakeActionInterval)
 	w.touch()
-	w.advance(consoleTouchSettle)
+	w.advance(consoleTapSettle)
 	w.expectActions(2)
 }
 
@@ -220,7 +219,7 @@ func TestConsolePageStillsAfterAWakeActionAreNotHeldBackByTheWakeLimit(t *testin
 
 	w.advance(5 * time.Second)
 	w.touch()
-	w.advance(consoleTouchSettle)
+	w.advance(consoleTapSettle)
 	w.expectActions(1)
 	w.advance(consoleWakeSettle)
 	w.expectCounts(2, 2, 2)
@@ -262,7 +261,7 @@ func TestConsolePageShowsNoSignalOnlyAfterTheWait(t *testing.T) {
 	w.expectMessage("No signal")
 	w.advance(time.Minute)
 	w.touch()
-	w.advance(consoleTouchSettle)
+	w.advance(consoleTapSettle)
 	w.expectMessage("Waking...")
 }
 

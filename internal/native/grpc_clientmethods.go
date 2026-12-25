@@ -126,9 +126,16 @@ func (c *GRPCClient) VideoSnapshot(opts SnapshotOptions) (*Snapshot, error) {
 	}, nil
 }
 
-func (c *GRPCClient) VideoConsoleStill(timeout time.Duration) (*ConsoleStill, error) {
+func consoleStillRect(rect *pb.ConsoleStillRect) ConsoleStillRect {
+	return ConsoleStillRect{X: int(rect.GetX()), Y: int(rect.GetY()), Width: int(rect.GetWidth()), Height: int(rect.GetHeight())}
+}
+
+func (c *GRPCClient) VideoConsoleStill(timeout time.Duration, view ConsoleStillView) (*ConsoleStill, error) {
 	resp, err := c.client.VideoConsoleStill(context.Background(), &pb.VideoConsoleStillRequest{
 		TimeoutMs: int32(timeout.Milliseconds()),
+		Zoom:      view.Zoom,
+		X:         int32(view.X),
+		Y:         int32(view.Y),
 	})
 	switch status.Code(err) {
 	case codes.OK:
@@ -141,6 +148,8 @@ func (c *GRPCClient) VideoConsoleStill(timeout time.Duration) (*ConsoleStill, er
 		ID:           resp.Id,
 		SourceWidth:  int(resp.SourceWidth),
 		SourceHeight: int(resp.SourceHeight),
+		Region:       consoleStillRect(resp.Region),
+		Picture:      consoleStillRect(resp.Picture),
 	}, nil
 }
 

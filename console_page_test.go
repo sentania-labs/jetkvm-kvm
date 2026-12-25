@@ -40,6 +40,12 @@ type consoleNative struct {
 	sleeps         int
 	// stillErr: the native process refuses the still with this error.
 	stillErr error
+	// views are the views that the page asked stills of, and states the
+	// states that it gave to objects of the display. width and height are
+	// the size of the frame, 1920 x 1080 when not set.
+	views         []native.ConsoleStillView
+	states        map[string]bool
+	width, height int
 
 	// The hooks run without the lock of this type, where the real calls
 	// take time: a test changes the mode, the backlight, the screen or
@@ -109,9 +115,43 @@ func (n *consoleNative) UIObjShow(name string) (bool, error) {
 	return true, nil
 }
 
-func (n *consoleNative) VideoConsoleStill(timeout time.Duration) (*native.ConsoleStill, error) {
+func (n *consoleNative) UIObjAddState(name, state string) (bool, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.states == nil {
+		n.states = map[string]bool{}
+	}
+	n.states[name+" "+state] = true
+	return true, nil
+}
+
+func (n *consoleNative) UIObjClearState(name, state string) (bool, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	delete(n.states, name+" "+state)
+	return true, nil
+}
+
+// consoleZoomSize is the part of a frame that a zoomed still shows.
+const consoleZoomWidth, consoleZoomHeight = 300, 168
+
+// stillOf is what the capture makes of a view of a frame of this size: the
+// part of the frame, moved to lie inside it, and its place in the picture.
+// The frames of these tests have the shape of the picture.
+func stillOf(view native.ConsoleStillView, width, height int) (region, picture native.ConsoleStillRect) {
+	region = native.ConsoleStillRect{Width: width, Height: height}
+	if view.Zoom {
+		region.Width, region.Height = min(width, consoleZoomWidth), min(height, consoleZoomHeight)
+		region.X = min(max(view.X-region.Width/2, 0), width-region.Width)
+		region.Y = min(max(view.Y-region.Height/2, 0), height-region.Height)
+	}
+	return region, native.ConsoleStillRect{Width: 300, Height: 168}
+}
+
+func (n *consoleNative) VideoConsoleStill(timeout time.Duration, view native.ConsoleStillView) (*native.ConsoleStill, error) {
 	n.mu.Lock()
 	n.asks = append(n.asks, timeout)
+	n.views = append(n.views, view)
 	call := len(n.asks)
 	during, after := n.duringStill, n.afterStill
 	n.mu.Unlock()
@@ -128,7 +168,12 @@ func (n *consoleNative) VideoConsoleStill(timeout time.Duration) (*native.Consol
 	if n.running && n.signal {
 		n.stills++
 		n.stillID++
-		still = &native.ConsoleStill{ID: n.stillID, SourceWidth: 1920, SourceHeight: 1080}
+		width, height := 1920, 1080
+		if n.width != 0 {
+			width, height = n.width, n.height
+		}
+		still = &native.ConsoleStill{ID: n.stillID, SourceWidth: width, SourceHeight: height}
+		still.Region, still.Picture = stillOf(view, width, height)
 	}
 	n.mu.Unlock()
 	if after != nil {
@@ -301,6 +346,27 @@ func (h *consoleTest) advance(d time.Duration) {
 func (h *consoleTest) swipeRight() {
 	h.page.touched()
 	h.page.open()
+	h.drain()
+}
+
+// tap is a tap on the picture of the page that is up, at x, y of it.
+func (h *consoleTest) tap(x, y int) {
+	h.page.touched()
+	h.page.tap(x, y, uint32(h.clock.UnixMilli()))
+	h.drain()
+}
+
+// doubleTap is two taps at one place, 150 ms apart.
+func (h *consoleTest) doubleTap(x, y int) {
+	h.tap(x, y)
+	h.advance(150 * time.Millisecond)
+	h.tap(x, y)
+}
+
+// dragBy is a touch that moved by dx, dy and was lifted.
+func (h *consoleTest) dragBy(dx, dy int) {
+	h.page.touched()
+	h.page.drag(dx, dy)
 	h.drain()
 }
 

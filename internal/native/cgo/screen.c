@@ -24,7 +24,55 @@ void lvgl_set_indev_handler(indev_handler_t *handler) {
     indev_handler = handler;
 }
 
+// A touch on the console page that ends within this many pixels of where it
+// began is a tap; one that ends farther away is a drag.
+#define CONSOLE_TAP_SLOP 12
+
+// Tells the app of the taps and drags on the console page: "consoleTap x y
+// ms" with the place in the picture and the time of the display, and
+// "consoleDrag dx dy". The app knows what they mean: a second tap zooms, a
+// drag moves the zoomed picture. A swipe that changes the page waits for the
+// release, so no release comes for it and it is neither.
+static void console_page_touch(lv_event_t *e) {
+    static bool down = false;
+    static lv_point_t from;
+
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code != LV_EVENT_PRESSED && code != LV_EVENT_RELEASED) {
+        return;
+    }
+    lv_indev_t *indev = lv_event_get_target(e);
+    if (indev == NULL || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER) {
+        return;
+    }
+    lv_point_t at;
+    lv_indev_get_point(indev, &at);
+    bool on_page = objects.console_screen != NULL && lv_screen_active() == objects.console_screen;
+    if (code == LV_EVENT_PRESSED) {
+        down = on_page;
+        from = at;
+        return;
+    }
+    if (!down || !on_page || objects.console_image == NULL) {
+        down = false;
+        return;
+    }
+    down = false;
+
+    char event[64];
+    int32_t dx = at.x - from.x, dy = at.y - from.y;
+    if (LV_ABS(dx) <= CONSOLE_TAP_SLOP && LV_ABS(dy) <= CONSOLE_TAP_SLOP) {
+        lv_area_t picture;
+        lv_obj_get_coords(objects.console_image, &picture);
+        snprintf(event, sizeof(event), "consoleTap %d %d %u", (int)(at.x - picture.x1), (int)(at.y - picture.y1), (unsigned)lv_tick_get());
+    } else {
+        snprintf(event, sizeof(event), "consoleDrag %d %d", (int)dx, (int)dy);
+    }
+    ui_call_rpc_handler(event, NULL);
+}
+
 void handle_indev_event(lv_event_t *e) {
+    console_page_touch(e);
     if (indev_handler == NULL) {
         return;
     }
