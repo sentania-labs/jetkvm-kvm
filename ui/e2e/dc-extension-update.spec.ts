@@ -154,14 +154,19 @@ async function openFirmwareSection(page: Page): Promise<Locator> {
   return popover;
 }
 
-// Choose a file and confirm the update in the dialog.
+// Choose a file and confirm the update. The section always asks first and
+// looks at the file after the confirmation, so a wrong file gets the dialog
+// too. The dialog's root element has no box of its own (its parts are
+// fixed), so the form inside it is what is addressed, as in the other specs.
 async function startUpdateInUi(page: Page, popover: Locator, path: string): Promise<void> {
   await popover.getByTestId("dc-firmware-file").setInputFiles(path);
   await expect(popover.getByText(basename(path), { exact: true })).toBeVisible();
   await popover.getByTestId("dc-firmware-update").click();
-  const confirm = page.getByRole("dialog").filter({ hasText: "Update the extension firmware" });
-  await expect(confirm).toBeVisible();
+  const confirm = page
+    .locator("form")
+    .filter({ has: page.getByRole("heading", { name: /^Update the extension firmware/ }) });
   await confirm.getByRole("button", { name: "Update firmware", exact: true }).click();
+  await expect(confirm).toHaveCount(0);
 }
 
 async function uploadAndStartByRpc(page: Page, file: Uint8Array): Promise<void> {
