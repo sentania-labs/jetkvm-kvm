@@ -182,19 +182,19 @@ func runATXControl(port io.Reader, stop <-chan struct{}, link *atxLink) {
 }
 
 func pressATXPowerButton(duration time.Duration) error {
-	err := extPort.write([]byte("\n"))
+	err := extPort.writeATX([]byte("\n"))
 	if err != nil {
 		return err
 	}
 
-	err = extPort.write([]byte("BTN_PWR_ON\n"))
+	err = extPort.writeATX([]byte("BTN_PWR_ON\n"))
 	if err != nil {
 		return err
 	}
 
 	time.Sleep(duration)
 
-	err = extPort.write([]byte("BTN_PWR_OFF\n"))
+	err = extPort.writeATX([]byte("BTN_PWR_OFF\n"))
 	if err != nil {
 		return err
 	}
@@ -203,19 +203,19 @@ func pressATXPowerButton(duration time.Duration) error {
 }
 
 func pressATXResetButton(duration time.Duration) error {
-	err := extPort.write([]byte("\n"))
+	err := extPort.writeATX([]byte("\n"))
 	if err != nil {
 		return err
 	}
 
-	err = extPort.write([]byte("BTN_RST_ON\n"))
+	err = extPort.writeATX([]byte("BTN_RST_ON\n"))
 	if err != nil {
 		return err
 	}
 
 	time.Sleep(duration)
 
-	err = extPort.write([]byte("BTN_RST_OFF\n"))
+	err = extPort.writeATX([]byte("BTN_RST_OFF\n"))
 	if err != nil {
 		return err
 	}
@@ -234,23 +234,61 @@ func getDCState() DCPowerState {
 	return dcState
 }
 
-func runDCControl(port io.Reader, stop <-chan struct{}) {
+// publishDCReading sends a reading to the web UI and to MQTT.
+var publishDCReading = func(state DCPowerState) {
+	if currentSession != nil {
+		writeJSONRPCEvent("dcState", state, currentSession)
+	}
+	if mqttManager != nil {
+		mqttManager.publishDCState(state)
+	}
+}
+
+func runDCControl(port io.Reader, stop <-chan struct{}, link *dcPowerLink, publish func(DCPowerState)) {
 	scopedLogger := serialLogger.With().Str("service", "dc_control").Logger()
-	reader := bufio.NewReader(port)
+	reader := bufio.NewReaderSize(port, dcLineLimit)
 	hasRestoreFeature := false
+
+	// The reader also carries the replies to firmware update commands, which
+	// have a deadline, so it never waits for the web UI or for MQTT: readings
+	// are published from another goroutine, and when that one is busy it
+	// gets the newest reading next. The reader ends only after that
+	// goroutine has, so nothing is published once the extension is unloaded.
+	readings := make(chan DCPowerState, 1)
+	published := make(chan struct{})
+	defer func() {
+		close(readings)
+		<-published
+	}()
+	go func() {
+		defer close(published)
+		for state := range readings {
+			publish(state)
+		}
+	}()
+
 	for {
-		line, err := reader.ReadString('\n')
+		line, err := readDCLine(reader)
 		if err != nil {
 			select {
 			case <-stop:
 			default:
 				scopedLogger.Warn().Err(err).Msg("Error reading from serial port")
+				// Nobody reads this port any more, so commands would wait
+				// for replies that cannot arrive.
+				link.fail(errDCPortReadFailed)
 			}
 			return
 		}
 
+		// Version lines and replies to firmware update commands come in
+		// between the readings and go to the command that waits for them.
+		if link.handleLine(line) {
+			continue
+		}
+
 		// Split the line by semicolon
-		parts := strings.Split(strings.TrimSpace(line), ";")
+		parts := strings.Split(line, ";")
 		if len(parts) == 5 {
 			scopedLogger.Debug().Str("line", line).Msg("Detected DC extension with restore feature")
 			hasRestoreFeature = true
@@ -312,52 +350,40 @@ func runDCControl(port io.Reader, stop <-chan struct{}) {
 		snapshot := dcState
 		dcStateMu.Unlock()
 
+		link.sawReading()
+
 		// Update Prometheus metrics
 		updateDCMetrics(snapshot)
 
-		if currentSession != nil {
-			writeJSONRPCEvent("dcState", snapshot, currentSession)
-		}
-
-		if mqttManager != nil {
-			mqttManager.publishDCState(snapshot)
+		select {
+		case readings <- snapshot:
+		default:
+			select {
+			case <-readings:
+			default:
+			}
+			readings <- snapshot
 		}
 	}
 }
 
 func setDCPowerState(on bool) error {
-	err := extPort.write([]byte("\n"))
-	if err != nil {
-		return err
-	}
-	command := "PWR_OFF\n"
+	command := "PWR_OFF"
 	if on {
-		command = "PWR_ON\n"
+		command = "PWR_ON"
 	}
-	err = extPort.write([]byte(command))
-	if err != nil {
-		return err
-	}
-	return nil
+	return sendDCCommand(command)
 }
 
 func setDCRestoreState(state int) error {
-	err := extPort.write([]byte("\n"))
-	if err != nil {
-		return err
-	}
-	command := "RESTORE_MODE_OFF\n"
+	command := "RESTORE_MODE_OFF"
 	switch state {
 	case 1:
-		command = "RESTORE_MODE_ON\n"
+		command = "RESTORE_MODE_ON"
 	case 2:
-		command = "RESTORE_MODE_LAST_STATE\n"
+		command = "RESTORE_MODE_LAST_STATE"
 	}
-	err = extPort.write([]byte(command))
-	if err != nil {
-		return err
-	}
-	return nil
+	return sendDCCommand(command)
 }
 
 func sendCustomCommand(command string) error {

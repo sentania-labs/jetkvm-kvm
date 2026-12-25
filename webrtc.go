@@ -582,6 +582,7 @@ func (s *Session) close() {
 	s.retireInput()
 	s.closeOnce.Do(func() {
 		close(s.done)
+		dropDCFirmwareUpload(s)
 	})
 }
 

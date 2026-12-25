@@ -2,7 +2,9 @@ import { PowerIcon } from "@phosphor-icons/react/Power";
 import { useCallback, useEffect, useState } from "react";
 
 import { JsonRpcResponse, useJsonRpc } from "@/hooks/useJsonRpc";
+import { DCFirmwareState } from "@/utils/dcFirmware";
 import { Button } from "@components/Button";
+import { DCFirmwareUpdate } from "@components/extensions/DCFirmwareUpdate";
 import { InlineError } from "@components/InlineError";
 import LoadingSpinner from "@components/LoadingSpinner";
 import { Select } from "@components/Select";
@@ -27,7 +29,10 @@ export function DCPowerControl() {
   const [powerState, setPowerState] = useState<DCPowerState | null>(null);
   const [readError, setReadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [firmware, setFirmware] = useState<DCFirmwareState | null>(null);
   const error = actionError ?? readError;
+  // The extension takes no command while it installs a firmware.
+  const installing = firmware?.update?.phase === "applying";
 
   const getDCPowerState = useCallback(() => {
     send("getDCPowerState", {}, (resp: JsonRpcResponse) => {
@@ -37,6 +42,13 @@ export function DCPowerControl() {
       }
       setReadError(null);
       setPowerState(resp.result as DCPowerState);
+    });
+  }, [send]);
+
+  const getDCFirmwareState = useCallback(() => {
+    send("getDCFirmwareState", {}, (resp: JsonRpcResponse) => {
+      // A KVM without this method shows the power control as before.
+      if (!("error" in resp)) setFirmware(resp.result as DCFirmwareState);
     });
   }, [send]);
 
@@ -66,11 +78,15 @@ export function DCPowerControl() {
   };
 
   useEffect(() => {
-    getDCPowerState();
+    const poll = () => {
+      getDCPowerState();
+      getDCFirmwareState();
+    };
+    poll();
     // Set up polling interval to update status
-    const interval = setInterval(getDCPowerState, 1000);
+    const interval = setInterval(poll, 1000);
     return () => clearInterval(interval);
-  }, [getDCPowerState]);
+  }, [getDCPowerState, getDCFirmwareState]);
 
   return (
     <div className="space-y-4">
@@ -96,14 +112,14 @@ export function DCPowerControl() {
               LeadingIcon={PowerIcon}
               text={m.dc_power_control_power_on_button()}
               onClick={() => handlePowerToggle(true)}
-              disabled={powerState.isOn}
+              disabled={powerState.isOn || installing}
             />
             <Button
               size="SM"
               theme="light"
               LeadingIcon={PowerIcon}
               text={m.dc_power_control_power_off_button()}
-              disabled={!powerState.isOn}
+              disabled={!powerState.isOn || installing}
               onClick={() => handlePowerToggle(false)}
             />
           </div>
@@ -113,6 +129,7 @@ export function DCPowerControl() {
               <Select
                 size="SM"
                 value={powerState.restoreState.toString()}
+                disabled={installing}
                 onChange={next => handleRestoreChange(parseInt(next))}
                 options={[
                   { value: "0", label: m.dc_power_control_power_off_state() },
@@ -144,6 +161,7 @@ export function DCPowerControl() {
           </dl>
         </SettingsSection>
       )}
+      {firmware && <DCFirmwareUpdate firmware={firmware} refresh={getDCFirmwareState} />}
     </div>
   );
 }

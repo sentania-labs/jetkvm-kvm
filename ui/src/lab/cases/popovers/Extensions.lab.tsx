@@ -53,6 +53,30 @@ export default function ExtensionsLab() {
         <ExtensionPopover />
       </Case>
 
+      <Case title="DC power: stock firmware, no update" scenario="dc-firmware-stock">
+        <ExtensionPopover />
+      </Case>
+
+      <Case title="DC power: firmware version unknown" scenario="dc-firmware-unknown">
+        <ExtensionPopover />
+      </Case>
+
+      <Case title="DC power: firmware being sent" scenario="dc-firmware-sending">
+        <ExtensionPopover />
+      </Case>
+
+      <Case title="DC power: firmware being installed" scenario="dc-firmware-applying">
+        <ExtensionPopover />
+      </Case>
+
+      <Case title="DC power: firmware updated" scenario="dc-firmware-done">
+        <ExtensionPopover />
+      </Case>
+
+      <Case title="DC power: firmware update failed" scenario="dc-firmware-failed">
+        <ExtensionPopover />
+      </Case>
+
       <Case title="Serial console" scenario="serial-console">
         <ExtensionPopover />
       </Case>

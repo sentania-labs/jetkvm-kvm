@@ -282,6 +282,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 |---|---|---|
 | `getATXState` |  | object |
 | `getActiveExtension` |  | string |
+| `getDCFirmwareState` |  | object |
 | `getDCPowerState` |  | object |
 | `getDeviceCapabilities` |  | string[] |
 | `getDeviceID` |  | string |
@@ -305,6 +306,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 | Method | Parameters | Result |
 |---|---|---|
 | `absMouseReport` | `x`: number, `y`: number, `buttons`: number |  |
+| `cancelDCFirmwareUpdate` |  |  |
 | `cancelStorageDownload` |  |  |
 | `getKeyboardMacros` |  | any |
 | `getWakeOnLanDevices` |  | object[] |
@@ -321,8 +323,10 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 | `setATXPowerAction` | `action`: string |  |
 | `setDCPowerState` | `enabled`: boolean |  |
 | `setJigglerState` | `enabled`: boolean |  |
+| `startDCFirmwareUpdate` | `size`: number, `crc32`: string |  |
 | `startStorageDownload` | `url`: string, `filename`: string | object |
 | `unmountImage` |  |  |
+| `uploadDCFirmwareChunk` | `offset`: number, `data`: string | number |
 | `wakeHost` |  |  |
 | `wheelReport` | `wheelY`: number, `wheelX`: number |  |
 

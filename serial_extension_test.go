@@ -412,7 +412,7 @@ func TestSameExtensionCanBeRetriedAfterPortFailure(t *testing.T) {
 	if extPort.active("atx-power") || extPort.active("dc-power") {
 		t.Fatal("an extension is reported active without an open serial port")
 	}
-	if err := extPort.write([]byte("x")); !errors.Is(err, errSerialPortClosed) {
+	if err := extPort.writeATX([]byte("x")); !errors.Is(err, errSerialPortClosed) {
 		t.Fatalf("write without a port returned %v", err)
 	}
 
