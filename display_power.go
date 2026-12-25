@@ -145,6 +145,10 @@ func (p *displayPowerState) leaveIfHiddenLocked() {
 // on a display that is not.
 func (p *displayPowerState) refreshDimLocked() {
 	dim := p.dim.Load()
+	// The backlight may be set before there is a display to tell.
+	if nativeInstance == nil {
+		return
+	}
 	if p.dimShown != nil && *p.dimShown == dim {
 		return
 	}
