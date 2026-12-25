@@ -477,16 +477,23 @@ func executeTokenKeyboardMacro(token *APIToken, macro []hidrpc.KeyboardMacroStep
 	return run.execute(nil, macro)
 }
 
+func apiRoleError(token *APIToken, method string, need APIRole) *apiError {
+	if token.Role.allows(need) {
+		return nil
+	}
+	if need == APIRoleWebUI {
+		return &apiError{Status: http.StatusForbidden, Code: apiErrForbidden, Message: fmt.Sprintf("The method %s works only in the JetKVM web UI.", method)}
+	}
+	return &apiError{Status: http.StatusForbidden, Code: apiErrForbidden, Message: fmt.Sprintf("The method %s needs the %s role. The token %q has the %s role.", method, need, token.Name, token.Role)}
+}
+
 func callAPIMethod(token *APIToken, method string, params map[string]any) (any, *apiError) {
 	handler, ok := rpcHandlers[method]
 	if !ok {
 		return nil, &apiError{Status: http.StatusOK, Code: -32601, Message: "Method not found"}
 	}
-	if need := handler.role(); !token.Role.allows(need) {
-		if need == APIRoleWebUI {
-			return nil, &apiError{Status: http.StatusForbidden, Code: apiErrForbidden, Message: fmt.Sprintf("The method %s works only in the JetKVM web UI.", method)}
-		}
-		return nil, &apiError{Status: http.StatusForbidden, Code: apiErrForbidden, Message: fmt.Sprintf("The method %s needs the %s role. The token %q has the %s role.", method, need, token.Name, token.Role)}
+	if apiErr := apiRoleError(token, method, handler.role()); apiErr != nil {
+		return nil, apiErr
 	}
 	if handler.Input {
 		if apiErr := apiInputError(token); apiErr != nil {

@@ -8,6 +8,7 @@ switch the power, mount disk images, and change settings.
 |---|---|
 | `POST /api/rpc` | Call the methods of the web UI from your own code. |
 | `GET /api/screenshot` | Get the screen of the connected computer as a JPEG image. |
+| `GET /api/dc-power/history` | Get the past readings of the DC Power Control extension as JSON or CSV. |
 | `POST /api/mcp` | Connect an AI agent through the Model Context Protocol (MCP). |
 
 All endpoints use the same tokens, roles, and rules.
@@ -78,6 +79,85 @@ it is off or asleep. While OS Services sends the video, the screenshot comes fro
 OS Services. A release of OS Services that cannot send screenshots also gives
 status 503. To get screenshots in that case, turn off **Video** in the OS
 Services settings.
+
+## Get the DC power history
+
+The DC Power Control extension sends one reading each second. The JetKVM keeps
+the readings while that extension is the active one:
+
+| `resolution` | Rows | Kept |
+|---|---|---|
+| `1s` | Each reading | One hour, in memory. A restart of the JetKVM clears it. |
+| `10s` | The readings of 10 seconds | 30 days, on the JetKVM. New rows are written every 3 minutes. |
+
+`GET /api/dc-power/history` and the method `getDCPowerHistory` return them. The
+call needs the View role.
+
+```sh
+curl "http://jetkvm.local/api/dc-power/history?resolution=10s&limit=1" \
+  -H "Authorization: Bearer $JETKVM_TOKEN"
+```
+
+```json
+{
+  "active": true,
+  "clockSet": true,
+  "resolution": "10s",
+  "from": 1780315200000,
+  "to": 1780315210000,
+  "rows": [
+    {
+      "time": 1780315200000,
+      "readings": 10,
+      "isOn": true,
+      "changed": false,
+      "mV": [19480, 19502, 19530],
+      "mA": [1010, 1184, 1420],
+      "mW": [19675, 23090, 27733]
+    }
+  ],
+  "more": true,
+  "missed": false,
+  "cursor": "10s.0.1.1780315200000.8640.0"
+}
+```
+
+All parameters are optional:
+
+| Parameter | Use |
+|---|---|
+| `since` | Return the rows from this time on. Without it, the call returns all rows. |
+| `resolution` | `1s`, `10s`, or `auto`. `auto` is the default. It selects `1s` when `since` is in the last hour, and `10s` for all other calls. |
+| `limit` | The maximum number of rows. One answer has at most 5000 rows, and at most 300 rows with `getDCPowerHistory`. |
+| `cursor` | The `cursor` of the answer before this one. The call returns the rows after it, and does not use `since`. |
+| `format` | `json` or `csv`. Only for `GET`. |
+
+- All times are Unix times in milliseconds. `from` and `to` are the time that the
+  rows of the answer cover. They are 0 when there are no rows.
+- `mV`, `mA`, and `mW` have the minimum, the average, and the maximum. `isOn` is
+  the state of the output at the last reading of the row, and `changed` is true
+  when the output changed between the readings of the row. A `1s` row also has
+  `restoreState`.
+- A time without readings has no row.
+- To get all rows, repeat the call with the `cursor` of the last answer while
+  `more` is true. To get the new rows later, keep the cursor and use it again.
+  No row comes twice.
+- `missed` is true when rows after the cursor are not available any more, for
+  example because the cursor is too old, or because the JetKVM restarted and the
+  cursor is for `1s`.
+- When `active` is false, the extension is not the active one, and there are no
+  rows. The answer has the cursor of the request, and its other values have no
+  meaning.
+- When `clockSet` is false, the JetKVM does not know the time yet. It keeps the
+  readings and returns them when it does. If it does not get the time from the
+  network, but its clock has a possible time, it uses that time after 5 minutes.
+- Rows are in the order in which they were recorded. After a correction of the
+  clock, the time of a row can be before the time of the row in front of it.
+
+With `format=csv`, the answer has a header line and one line for each row. The
+response headers `X-History-Cursor`, `X-History-More`, `X-History-Missed`,
+`X-History-Active`, `X-History-Clock-Set`, `X-History-Resolution`,
+`X-History-From`, and `X-History-To` have the other values.
 
 ## Connect an AI agent
 
@@ -196,14 +276,14 @@ says what to do.
 | HTTP status | Code | Cause |
 |---|---|---|
 | 400 | -32700 | The body is not one JSON-RPC request object. |
-| 400 | -32602 | A parameter of `/api/screenshot` is not valid. |
+| 400 | -32602 | A parameter of `/api/screenshot` or `/api/dc-power/history` is not valid. |
 | 401 | -32001 | The token is missing, not valid, revoked, or expired. |
 | 403 | -32002 | The role of the token does not include the method. |
 | 403 | -32004 | API access is off. |
 | 409 | -32005 | A person is using the keyboard or mouse, or has control of them. |
 | 200 | -32601 | The method does not exist. |
 | 200 | -32603 | The method failed. The cause is in `data`. |
-| 503 | -32603 | No screenshot is available. The message gives the cause. |
+| 503 | -32603 | No screenshot is available, or the DC power history cannot be read. The message gives the cause. |
 
 While the JetKVM has no password, it answers only to its IP addresses, its
 hostname (also with `.local` and with its DNS domain), its Tailscale and
@@ -283,6 +363,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 | `getATXState` |  | object |
 | `getActiveExtension` |  | string |
 | `getDCFirmwareState` |  | object |
+| `getDCPowerHistory` | `since?`: number, `resolution?`: string, `limit?`: number, `cursor?`: string | object |
 | `getDCPowerState` |  | object |
 | `getDeviceCapabilities` |  | string[] |
 | `getDeviceID` |  | string |

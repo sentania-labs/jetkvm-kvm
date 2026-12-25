@@ -354,6 +354,7 @@ func runDCControl(port io.Reader, stop <-chan struct{}, link *dcPowerLink, publi
 
 		// Update Prometheus metrics
 		updateDCMetrics(snapshot)
+		recordDCHistory(snapshot.IsOn, restoreState, milliVolts, milliAmps, milliWatts)
 
 		select {
 		case readings <- snapshot:

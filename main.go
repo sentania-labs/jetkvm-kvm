@@ -192,6 +192,7 @@ func Main() {
 	go RunWebsocketClient()
 	initPublicIPState()
 
+	initDCHistory()
 	initSerialPort()
 
 	setProcTitle("ready")
@@ -201,6 +202,7 @@ func Main() {
 	<-sigs
 
 	logger.Log().Msg("JetKVM Shutting Down")
+	closeDCHistory()
 
 	if mDNS != nil {
 		// Close the multicast sockets so we stop responding to
