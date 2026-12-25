@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jetkvm/kvm/internal/sync"
@@ -28,6 +29,8 @@ import (
 // starts with "UPD;". One goroutine reads the port (runDCControl) and hands
 // each line that is not a reading to the dcPowerLink, which passes it to the
 // command that waits for it.
+//
+// Replies to the commands for the values start with "STAT;", see dc_values.go.
 //
 // Everything written to the extension goes through the dcPowerLink. Between
 // UPD_APPLY and the result of the install nothing is written, and the port
@@ -78,14 +81,27 @@ type dcLinkTimeouts struct {
 	silence time.Duration
 	// write bounds one line on its way into the serial port.
 	write time.Duration
+	// poll is the time between two rounds of reading the values, and
+	// pollWaiting while the extension watches the load after a power
+	// command. Without poll the values are not read.
+	poll        time.Duration
+	pollWaiting time.Duration
+	// quiet is how long the values are not asked for after a power command.
+	quiet time.Duration
+	// stale is the age from which values no longer count as current.
+	stale time.Duration
 }
 
 var dcLinkDefaultTimeouts = dcLinkTimeouts{
-	reply:     2 * time.Second,
-	slowReply: 10 * time.Second,
-	apply:     30 * time.Second,
-	silence:   5 * time.Second,
-	write:     2 * time.Second,
+	reply:       2 * time.Second,
+	slowReply:   10 * time.Second,
+	apply:       30 * time.Second,
+	silence:     5 * time.Second,
+	write:       2 * time.Second,
+	poll:        10 * time.Second,
+	pollWaiting: 2 * time.Second,
+	quiet:       500 * time.Millisecond,
+	stale:       time.Minute,
 }
 
 // dcFirmwareInstallMarkerPath names a small file that exists from UPD_APPLY
@@ -285,6 +301,12 @@ type dcPowerLink struct {
 	// midLine says that a write failed and may have left part of a line on
 	// the wire; the next line starts by ending it. Guarded by txMu.
 	midLine bool
+	// lastSent is when the last power command was written. Guarded by txMu.
+	lastSent time.Time
+	// urgent counts the power commands that wait for txMu.
+	urgent atomic.Int32
+
+	values *dcValues
 
 	mu          sync.Mutex
 	waiter      chan string
@@ -311,14 +333,15 @@ func newDCPowerLink(port io.Writer, stop <-chan struct{}) *dcPowerLink {
 		timeouts:   dcLinkDefaultTimeouts,
 		markerPath: dcFirmwareInstallMarkerPath,
 		gate:       dcNoGate{},
+		values:     newDCValues(dcLinkDefaultTimeouts),
 	}
 }
 
 // handleLine takes a line the extension sent and reports whether it was a
-// version line or a reply to an update command, and so not a reading.
+// version line or a reply to another command, and so not a reading.
 func (l *dcPowerLink) handleLine(line string) bool {
 	isVersion := strings.HasPrefix(line, "EXTVER;")
-	if !isVersion && !strings.HasPrefix(line, "UPD;") {
+	if !isVersion && !strings.HasPrefix(line, "UPD;") && !strings.HasPrefix(line, "STAT;") {
 		return false
 	}
 
@@ -397,7 +420,9 @@ func (l *dcPowerLink) probe() {
 		l.version = ""
 	}
 	l.info = info
+	l.values.forgetFirmware()
 	l.probed = true
+	l.values.nudge()
 	serialLogger.Info().
 		Str("version", l.version).
 		Bool("updatable", info != nil).
@@ -554,6 +579,11 @@ func (l *dcPowerLink) exchange(command string, timeout time.Duration, cancel <-c
 	if l.isApplying() {
 		return "", errDCFirmwareApplying
 	}
+	return l.converse(command, timeout, cancel, accept)
+}
+
+// converse writes a command and waits for its reply. The caller holds txMu.
+func (l *dcPowerLink) converse(command string, timeout time.Duration, cancel <-chan struct{}, accept func(line string) bool) (string, error) {
 	waiter := l.listen()
 	defer l.unlisten()
 	if err := l.writeLine(command); err != nil {
@@ -564,14 +594,19 @@ func (l *dcPowerLink) exchange(command string, timeout time.Duration, cancel <-c
 
 // send writes a command that has no reply, such as PWR_ON.
 func (l *dcPowerLink) send(command string) error {
+	l.urgent.Add(1)
 	l.txMu.Lock()
+	l.urgent.Add(-1)
 	defer l.txMu.Unlock()
 
 	if l.isApplying() {
 		return errDCFirmwareApplying
 	}
 	// The empty line ends whatever the extension may hold of a broken line.
-	return l.writeLine("\n" + command)
+	err := l.writeLine("\n" + command)
+	l.lastSent = time.Now()
+	l.values.nudge()
+	return err
 }
 
 // step runs one update command whose reply is "UPD;OK;<want>" or

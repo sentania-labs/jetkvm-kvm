@@ -1740,6 +1740,8 @@ var rpcHandlers = map[string]RPCHandler{
 	"setDCPowerState":            {Func: rpcSetDCPowerState, Params: []string{"enabled"}, Role: APIRoleControl},
 	"setDCRestoreState":          {Func: rpcSetDCRestoreState, Params: []string{"state"}},
 	"getDCFirmwareState":         {Func: rpcGetDCFirmwareState, Role: APIRoleView},
+	"getDCExtensionValues":       {Func: rpcGetDCExtensionValues, Role: APIRoleView},
+	"clearDCExtensionValues":     {Func: rpcClearDCExtensionValues, Role: APIRoleControl},
 	"uploadDCFirmwareChunk":      {Func: rpcUploadDCFirmwareChunk, Params: []string{"offset", "data"}, Role: APIRoleControl},
 	"startDCFirmwareUpdate":      {Func: rpcStartDCFirmwareUpdate, Params: []string{"size", "crc32"}, Role: APIRoleControl},
 	"cancelDCFirmwareUpdate":     {Func: rpcCancelDCFirmwareUpdate, Role: APIRoleControl},

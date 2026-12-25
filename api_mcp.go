@@ -573,7 +573,7 @@ func mcpPowerState() (string, error) {
 			return "", err
 		}
 		return fmt.Sprintf("%s DC power: %s. Voltage: %.2f V. Current: %.2f A. Power: %.2f W.",
-			text, mcpOnOff(state.IsOn), state.Voltage, state.Current, state.Power), nil
+			text, mcpOnOff(state.IsOn), state.Voltage, state.Current, state.Power) + dcValuesText(getDCExtensionState()), nil
 	}
 	return text + " This extension gives no power state.", nil
 }

@@ -62,6 +62,11 @@ type MQTTManager struct {
 	atxDebounceTimer *time.Timer
 	atxLastPublished *ATXState
 
+	// What the discovery entries of the DC extension's values were last
+	// published for.
+	dcValuesMu      sync.Mutex
+	dcValuesSupport string
+
 	// Cached virtual media options to avoid redundant discovery republishes.
 	lastVMOptions []string
 
@@ -213,6 +218,7 @@ func (m *MQTTManager) onConnect(client mqtt.Client) {
 	}
 	if config.ActiveExtension == "dc-power" {
 		m.publishDCState(getDCState())
+		m.publishDCValues(getDCExtensionState())
 	}
 	m.publishExtendedStates()
 }

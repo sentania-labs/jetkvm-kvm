@@ -282,6 +282,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 |---|---|---|
 | `getATXState` |  | object |
 | `getActiveExtension` |  | string |
+| `getDCExtensionValues` |  | object |
 | `getDCFirmwareState` |  | object |
 | `getDCPowerState` |  | object |
 | `getDeviceCapabilities` |  | string[] |
@@ -308,6 +309,7 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 | `absMouseReport` | `x`: number, `y`: number, `buttons`: number |  |
 | `cancelDCFirmwareUpdate` |  |  |
 | `cancelStorageDownload` |  |  |
+| `clearDCExtensionValues` |  |  |
 | `getKeyboardMacros` |  | any |
 | `getWakeOnLanDevices` |  | object[] |
 | `guestClipboardGet` |  | object |

@@ -129,8 +129,14 @@ func (e *extensionPort) start(extension string) error {
 		link.gate = &e.mu
 		link.resumeInstall()
 		e.dc = link
-		publish := publishDCReading
-		e.readerDone = startPortReader(func() { runDCControl(port, stop, link, publish) })
+		publish, publishValues := publishDCReading, publishDCValues
+		e.readerDone = startPortReader(func() {
+			valuesDone := startPortReader(func() {
+				link.runValues(func(state DCExtensionState) { publishValues(state, stop) })
+			})
+			runDCControl(port, stop, link, publish)
+			<-valuesDone
+		})
 	case "serial-console":
 		e.broker = NewConsoleBroker(e.sink, e.settings.norm)
 		e.broker.Start()

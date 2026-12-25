@@ -73,6 +73,14 @@ type fakeDCExtension struct {
 	// seen gets the name of every command, when a test listens.
 	seen chan string
 
+	// values answers the commands of firmware 0.4.0; without it they stay
+	// unanswered, as on an older one. valuesAfterUpdate takes its place
+	// after an install.
+	values            *fakeDCValues
+	valuesAfterUpdate *fakeDCValues
+	// timeouts replaces dcTestTimeouts, which has no poll.
+	timeouts *dcLinkTimeouts
+
 	closedWrites atomic.Int32
 	rxMu         sync.Mutex
 	rx           []byte
@@ -179,6 +187,9 @@ func useFakeDCExtension(t *testing.T, configure func(*fakeDCExtension)) *fakeDCE
 
 	originalTimeouts, originalMarker := dcLinkDefaultTimeouts, dcFirmwareInstallMarkerPath
 	dcLinkDefaultTimeouts = dcTestTimeouts
+	if ext.timeouts != nil {
+		dcLinkDefaultTimeouts = *ext.timeouts
+	}
 	if dcFirmwareInstallMarkerPath == originalDCInstallMarkerPath {
 		dcFirmwareInstallMarkerPath = filepath.Join(t.TempDir(), "install.json")
 	}
@@ -296,6 +307,15 @@ func (x *fakeDCExtension) handle(line string) {
 		}
 		return
 	}
+	if strings.HasPrefix(name, "STAT_") || name == "UPD_LAST" {
+		if x.values != nil {
+			x.values.handle(x, line)
+		}
+		return
+	}
+	if strings.HasPrefix(name, "PWR_") && x.values != nil && x.values.pending {
+		x.values.powerOverlaps++
+	}
 	if !x.updatable || !strings.HasPrefix(name, "UPD_") {
 		return
 	}
@@ -333,6 +353,9 @@ func (x *fakeDCExtension) handle(line string) {
 		return
 	}
 	x.version = x.newVersion
+	if x.valuesAfterUpdate != nil {
+		x.values = x.valuesAfterUpdate
+	}
 	if x.noNewVersion {
 		return
 	}
@@ -420,10 +443,15 @@ func dcFirmwareImage(payloadSize int) []byte {
 	for i := range payload {
 		payload[i] = byte(i*7 + i/251)
 	}
-	image := make([]byte, dcFirmwareHeaderSize, dcFirmwareHeaderSize+payloadSize)
+	return dcFirmwareFile(payload)
+}
+
+// dcFirmwareFile puts the header of a .upd file in front of payload.
+func dcFirmwareFile(payload []byte) []byte {
+	image := make([]byte, dcFirmwareHeaderSize, dcFirmwareHeaderSize+len(payload))
 	copy(image, dcFirmwareMagic)
 	binary.LittleEndian.PutUint32(image[4:], 1)
-	binary.LittleEndian.PutUint32(image[8:], uint32(payloadSize))
+	binary.LittleEndian.PutUint32(image[8:], uint32(len(payload)))
 	binary.LittleEndian.PutUint32(image[12:], crc32.ChecksumIEEE(payload))
 	return append(image, payload...)
 }

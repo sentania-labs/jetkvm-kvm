@@ -647,6 +647,8 @@ func (m *MQTTManager) publishDCDiscovery(device *haDevice, availTopic, availTemp
 		m.removeDiscovery("select", "dc_restore")
 		m.removeDiscovery("sensor", "dc_restore")
 	}
+
+	m.publishDCValuesDiscovery(getDCExtensionState().Support, nil)
 }
 
 // macroObjectID keys a macro's Home Assistant button by the macro ID, so a
@@ -745,6 +747,7 @@ func (m *MQTTManager) removeDCDiscovery() {
 	m.removeDiscovery("binary_sensor", "dc_power")
 	m.removeDiscovery("select", "dc_restore")
 	m.removeDiscovery("sensor", "dc_restore")
+	m.removeDCValuesDiscovery()
 }
 
 // removeAllDiscovery removes all HA discovery entries (general + extension-specific).
@@ -806,6 +809,7 @@ func (m *MQTTManager) cleanupAllTopics() {
 		m.topic("update", "state"),
 		m.topic("atx", "state"),
 		m.topic("dc", "state"),
+		m.topic("dc", "values"),
 	}
 	for _, t := range stateTopics {
 		m.publishString(t, "", true)
