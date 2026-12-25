@@ -346,6 +346,8 @@ func rpcSetDisplayRotation(params DisplayRotationSettings) error {
 	if err != nil {
 		return err
 	}
+	// The home screen has a shorter text on an upright display.
+	requestDisplayUpdate(false, "display_rotation")
 
 	if err := SaveConfig(); err != nil {
 		return fmt.Errorf("failed to save config: %w", err)

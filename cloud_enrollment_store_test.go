@@ -1030,3 +1030,26 @@ func TestCloudEnrollmentOfAPairingHasNoCodeInTheState(t *testing.T) {
 		t.Fatalf("the state is %s, %v", data, err)
 	}
 }
+
+func TestCloudEnrollmentHomeLineOnAnUprightDisplay(t *testing.T) {
+	_, display := setupLiveCloudEnrollmentDisplayTest(t)
+	config.DisplayRotation = "270"
+	startStoredEnrollment(t)
+	expect := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for display.label(cloudEnrollmentHomeLabel) != want && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if got := display.label(cloudEnrollmentHomeLabel); got != want {
+			t.Fatalf("the home screen has %q, want %q", got, want)
+		}
+	}
+	expect("Cloud code: BCDF-GHJK")
+	for rotation, want := range map[string]string{"0": "Code BCDF-GHJK", "90": "Cloud code: BCDF-GHJK", "180": "Code BCDF-GHJK"} {
+		if err := rpcSetDisplayRotation(DisplayRotationSettings{Rotation: rotation}); err != nil {
+			t.Fatal(err)
+		}
+		expect(want)
+	}
+}

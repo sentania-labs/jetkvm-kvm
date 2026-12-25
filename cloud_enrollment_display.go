@@ -77,12 +77,21 @@ func cloudEnrollmentDisplayContent() (code, headline, line string) {
 	return "", "", ""
 }
 
+// cloudEnrollmentHomeText is what stands before the code on the home screen. A display that is
+// upright (0 and 180) has less width.
+func cloudEnrollmentHomeText(rotation uint16) string {
+	if rotation == 90 || rotation == 270 {
+		return "Cloud code: "
+	}
+	return "Code "
+}
+
 // updateCloudEnrollmentHomeLine shows the user code on the home screen for as long as the
 // enrollment is pending. The caller holds cloudEnrollmentDisplayMu.
 func updateCloudEnrollmentHomeLine() {
 	text := ""
 	if code, _ := cloudEnrollment.displayCode(); code != "" {
-		text = "Cloud code: " + code
+		text = cloudEnrollmentHomeText(config.GetDisplayRotation()) + code
 	}
 	// Set directly, as on the page: the code must not reach a log.
 	if _, err := nativeInstance.UIObjSetLabelText(cloudEnrollmentHomeLabel, text); err != nil && text != "" {

@@ -257,18 +257,22 @@ func TestHomeScreenHasRoomForTheCloudCode(t *testing.T) {
 		t.Error("there is room for four lines: the MAC address does not have to go")
 	}
 
-	for _, char := range "BCDFGHJKLMNPQRSTVWXZ" {
-		text := "Cloud code: " + strings.Repeat(string(char), 4) + "-" + strings.Repeat(string(char), 4)
-		needed := 0
-		for i := range len(text) {
-			next := byte(0)
-			if i+1 < len(text) {
-				next = text[i+1]
+	// The panel is 240x300. Turned by 90 or 270 the page is 300 wide, at 0 and 180 it is 240
+	// wide, with the same padding. The app has a text for each (cloudEnrollmentHomeText).
+	for before, width := range map[string]int{"Cloud code: ": width, "Code ": width - 60} {
+		for _, char := range "BCDFGHJKLMNPQRSTVWXZ" {
+			text := before + strings.Repeat(string(char), 4) + "-" + strings.Repeat(string(char), 4)
+			needed := 0
+			for i := range len(text) {
+				next := byte(0)
+				if i+1 < len(text) {
+					next = text[i+1]
+				}
+				needed += line.glyphWidth(text[i], next)
 			}
-			needed += line.glyphWidth(text[i], next)
-		}
-		if needed > width {
-			t.Errorf("%q needs %d pixels and the line has %d", text, needed, width)
+			if needed > width {
+				t.Errorf("%q needs %d pixels and the line has %d", text, needed, width)
+			}
 		}
 	}
 }
