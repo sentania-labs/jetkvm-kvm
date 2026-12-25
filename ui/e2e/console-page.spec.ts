@@ -6,18 +6,15 @@ import {
   rebootAndReconnect,
   selectOption,
   openSelect,
-  skipWithoutDeviceShell,
   skipWithoutRpc,
-  sshExec,
   waitForDecodedFrames,
   waitForVideoStream,
   waitForWebRTCReady,
 } from "./helpers";
 
 // The console page of the built-in display: a still of the connected
-// computer's screen. The setting has three modes. Nothing but a shell on the
-// device tells which page the display shows, so the cases that watch the
-// display read the device log and carry @ssh.
+// computer's screen. The setting has three modes. getDisplayScreen tells
+// which page the display shows.
 
 type Mode = "off" | "swipe" | "rotate";
 
@@ -38,10 +35,8 @@ const MODES: { mode: Mode; label: string; help: string }[] = [
 // In rotate mode the home page and the console page each stay up this long.
 const ROTATE_INTERVAL_MS = 15_000;
 
-const DEVICE_LOG_PATH = "/userdata/jetkvm/last.log";
-const TO_CONSOLE_PAGE = "rotation: to the console page";
-const TO_HOME_PAGE = "rotation: to the main screen";
-const SHOWING_BEGINS = "showing begins";
+const CONSOLE_SCREEN = "console_screen";
+const HOME_SCREEN = "home_screen";
 
 async function start(page: Page): Promise<Mode> {
   await page.goto("/");
@@ -100,12 +95,8 @@ async function keepDisplayLit(page: Page): Promise<() => Promise<void>> {
   };
 }
 
-async function logLines(text: string): Promise<number> {
-  const output = await sshExec(
-    `sh -lc "grep -F -c -- \\"${text}\\" ${DEVICE_LOG_PATH} 2>/dev/null || true"`,
-    true,
-  );
-  return Number.parseInt(output.trim() || "0", 10);
+async function displayScreen(page: Page): Promise<string> {
+  return ((await callJsonRpc(page, "getDisplayScreen")) as { screen: string }).screen;
 }
 
 async function framesDecoded(page: Page): Promise<number> {
@@ -218,54 +209,59 @@ test.describe("Console page", () => {
     }
   });
 
-  test("rotate brings the console page up and takes it away, off never shows it @ssh", async ({
+  test("rotate brings the console page up and takes it away, off never shows it", async ({
     page,
   }) => {
-    test.setTimeout(240_000);
-    await skipWithoutDeviceShell();
+    test.setTimeout(180_000);
     const original = await start(page);
-    const originalLevel = (await callJsonRpc(page, "getDefaultLogLevel")) as string;
+    await skipWithoutRpc(page, "getDisplayScreen", "screen of the display");
     const restoreDisplay = await keepDisplayLit(page);
 
     try {
-      // The page tells what it does at debug level.
       await setMode(page, "off");
-      await callJsonRpc(page, "setDefaultLogLevel", { level: "DEBUG" });
+      await expect
+        .poll(() => displayScreen(page), {
+          message: "the display must be on its home page for this test",
+          timeout: 10_000,
+        })
+        .toBe(HOME_SCREEN);
 
-      const shown = await logLines(TO_CONSOLE_PAGE);
-      const left = await logLines(TO_HOME_PAGE);
       await setMode(page, "rotate");
       await expect
-        .poll(() => logLines(TO_CONSOLE_PAGE), {
-          message: "rotate shows the console page (the display must be on its home page for this)",
-          timeout: 3 * ROTATE_INTERVAL_MS,
-          intervals: [2_000],
+        .poll(() => displayScreen(page), {
+          message: "rotate shows the console page",
+          timeout: 2 * ROTATE_INTERVAL_MS,
+          intervals: [1_000],
         })
-        .toBeGreaterThan(shown);
+        .toBe(CONSOLE_SCREEN);
       await expect
-        .poll(() => logLines(TO_HOME_PAGE), {
+        .poll(() => displayScreen(page), {
           message: "rotate goes back to the home page",
           timeout: 2 * ROTATE_INTERVAL_MS,
-          intervals: [2_000],
+          intervals: [1_000],
         })
-        .toBeGreaterThan(left);
+        .toBe(HOME_SCREEN);
 
+      // Off takes the page away when it is up, and never shows it.
+      await expect
+        .poll(() => displayScreen(page), {
+          message: "rotate shows the console page again",
+          timeout: 2 * ROTATE_INTERVAL_MS,
+          intervals: [1_000],
+        })
+        .toBe(CONSOLE_SCREEN);
       await setMode(page, "off");
-      // A rotation that was under way when the mode changed is over by now.
-      await page.waitForTimeout(2_000);
-      const shownBefore = await logLines(TO_CONSOLE_PAGE);
-      const showingsBefore = await logLines(SHOWING_BEGINS);
-      await page.waitForTimeout(2 * ROTATE_INTERVAL_MS + 5_000);
-      expect(
-        await logLines(TO_CONSOLE_PAGE),
-        "rotations to the console page while it is off",
-      ).toBeLessThanOrEqual(shownBefore);
-      expect(
-        await logLines(SHOWING_BEGINS),
-        "showings of the console page while it is off",
-      ).toBeLessThanOrEqual(showingsBefore);
+      await expect
+        .poll(() => displayScreen(page), { message: "off takes the page away", timeout: 5_000 })
+        .toBe(HOME_SCREEN);
+      const until = Date.now() + 2 * ROTATE_INTERVAL_MS + 5_000;
+      while (Date.now() < until) {
+        expect(await displayScreen(page), "the screen while the page is off").not.toBe(
+          CONSOLE_SCREEN,
+        );
+        await page.waitForTimeout(1_000);
+      }
     } finally {
-      await callJsonRpc(page, "setDefaultLogLevel", { level: originalLevel }).catch(() => {});
       await restoreMode(page, original);
       await restoreDisplay();
     }
