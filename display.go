@@ -292,6 +292,7 @@ func updateBacklightLocked(now time.Time, reason string) {
 	inDim, inOff := backlightWindowsNow(now)
 	level := scheduledBrightness(settings, inDim, inOff, now.Sub(backlightWokeAt), backlightTouched, now.Sub(backlightTouchedAt))
 	consolePageBacklight(level, settings.MaxBrightness)
+	displayPower.backlight(level > 0 && level == settings.MaxBrightness)
 	if level == backlightLevel {
 		return
 	}

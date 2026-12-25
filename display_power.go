@@ -2,6 +2,7 @@ package kvm
 
 import (
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/jetkvm/kvm/internal/sync"
@@ -11,16 +12,23 @@ import (
 // output of the DC power extension. It names the opposite of what the output
 // is, opens a page with a button to hold, and is there only while the state of
 // the output is known. The page and the hold are native code (action_power).
+//
+// The command cuts the power of a computer, so it is sent only for what the
+// person saw: the native process says when a hold begins, and the command of a
+// completed hold goes to the link and for the state of that moment, or not at
+// all.
 
 const (
 	displayPowerScreen = "power_screen"
-	displayPowerHint   = "Press and hold for\n5 seconds"
 	displayPowerSilent = "No answer from\nthe extension"
 
 	displayPowerPoll = 500 * time.Millisecond
 )
 
-var errDisplayPowerNoAnswer = errors.New("the DC power extension did not report the new state")
+var (
+	errDisplayPowerNoAnswer = errors.New("the DC power extension did not report the new state")
+	errDisplayPowerChanged  = errors.New("the state of the output changed or became unknown during the hold")
+)
 
 var (
 	// displayPowerAnswerTimeout bounds the wait for a reading that shows
@@ -43,11 +51,27 @@ const (
 type displayPowerState struct {
 	mu    sync.Mutex
 	shown displayPowerView
+	// link is the one whose state the item shows.
+	link *dcPowerLink
+	// armed is what the person saw when the hold under way began.
+	armed *displayPowerArm
 	// busy: a command is on its way and its answer is not in.
 	busy bool
 	// message: the page says why the last command did not work.
 	message    bool
 	generation uint64
+
+	// dim: the display is not fully lit. dimShown is what the native
+	// process was told, nil when nothing.
+	dim      atomic.Bool
+	dimShown *bool
+}
+
+type displayPowerArm struct {
+	link *dcPowerLink
+	// view is what the item showed.
+	view displayPowerView
+	at   time.Time
 }
 
 var displayPower = &displayPowerState{}
@@ -60,16 +84,23 @@ func (l *dcPowerLink) lastReadingAt() (time.Time, bool) {
 	return l.lastReading, l.broken == nil && l.aliveLocked(time.Now())
 }
 
-// dcOutput is the state of the output of the DC power extension, when that
-// extension is the active one and has sent a reading lately, with the time of
-// that reading.
-func dcOutput() (on bool, at time.Time, known bool) {
-	link := extPort.dcPower()
+// dcOutput is the state of the output of the DC power extension behind link,
+// with the time of the last reading. It is not known when the link is not the
+// one in use or has sent no reading lately.
+func dcOutput(link *dcPowerLink) (view displayPowerView, at time.Time) {
 	if link == nil {
-		return false, time.Time{}, false
+		return displayPowerHidden, time.Time{}
 	}
-	at, known = link.lastReadingAt()
-	return getDCState().IsOn, at, known
+	at, known := link.lastReadingAt()
+	on := getDCState().IsOn
+	// Looked at last: the state is that of the link only while it is in use.
+	if !known || extPort.dcPower() != link {
+		return displayPowerHidden, at
+	}
+	if on {
+		return displayPowerOutputOn, at
+	}
+	return displayPowerOutputOff, at
 }
 
 // refresh brings the menu item and its page up to the state of the output.
@@ -80,14 +111,14 @@ func (p *displayPowerState) refresh() {
 }
 
 func (p *displayPowerState) refreshLocked() {
-	on, _, known := dcOutput()
-	view := displayPowerHidden
-	if known && on {
-		view = displayPowerOutputOn
-	} else if known {
-		view = displayPowerOutputOff
-	}
+	p.refreshDimLocked()
 
+	link := extPort.dcPower()
+	view, _ := dcOutput(link)
+	if link != p.link {
+		p.link = link
+		p.armed = nil
+	}
 	if view == p.shown {
 		return
 	}
@@ -108,6 +139,38 @@ func (p *displayPowerState) leaveIfHiddenLocked() {
 	if p.shown == displayPowerHidden && !p.busy && !p.message {
 		leaveDisplayPowerPage()
 	}
+}
+
+// refreshDimLocked tells the page if the display is fully lit: no hold is good
+// on a display that is not.
+func (p *displayPowerState) refreshDimLocked() {
+	dim := p.dim.Load()
+	if p.dimShown != nil && *p.dimShown == dim {
+		return
+	}
+	change := nativeInstance.UIObjClearState
+	if dim {
+		change = nativeInstance.UIObjAddState
+	}
+	if _, err := change("power_button", "LV_STATE_USER_2"); err != nil {
+		displayLogger.Debug().Err(err).Msg("failed to update the power page")
+		p.dimShown = nil
+		return
+	}
+	p.dimShown = &dim
+}
+
+// backlight takes whether the display is fully lit.
+func (p *displayPowerState) backlight(lit bool) {
+	if p.dim.Swap(!lit) == !lit {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !lit {
+		p.armed = nil
+	}
+	p.refreshDimLocked()
 }
 
 // showDisplayPower writes the item and its page. action_power reads the text
@@ -140,11 +203,30 @@ func leaveDisplayPowerPage() {
 }
 
 // nativeRestarted forgets what the display was told: a new native process
-// starts with the item hidden.
+// starts with the item hidden and no message.
 func (p *displayPowerState) nativeRestarted() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.shown = displayPowerUnsent
+	p.dimShown = nil
+	p.armed = nil
+	p.message = false
+	p.generation++
+}
+
+// hold notes what the person sees as a hold begins.
+func (p *displayPowerState) hold() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.armed = nil
+	if p.busy || p.message || p.dim.Load() {
+		return
+	}
+	view, _ := dcOutput(p.link)
+	if view == displayPowerHidden || view != p.shown {
+		return
+	}
+	p.armed = &displayPowerArm{link: p.link, view: view, at: time.Now()}
 }
 
 // confirm sends the command of a completed hold, the one that the button named.
@@ -155,21 +237,37 @@ func (p *displayPowerState) confirm(on bool) {
 	if p.busy {
 		return
 	}
-	p.busy = true
-	p.message = false
-	p.generation++
-	setDisplayPowerLabel(displayPowerHint)
+	armed := p.armed
+	p.armed = nil
 
-	go p.send(on)
+	// The same link, still known, with a reading from the time of the hold,
+	// and still in the state that the person saw and asked to change.
+	wanted := displayPowerOutputOn
+	if on {
+		wanted = displayPowerOutputOff
+	}
+	ok := armed != nil && armed.view == wanted
+	if ok {
+		view, at := dcOutput(armed.link)
+		ok = view == armed.view && at.After(armed.at)
+	}
+	if !ok {
+		p.failLocked(on, errDisplayPowerChanged)
+		return
+	}
+
+	p.busy = true
+	go p.send(armed.link, on)
 }
 
-func (p *displayPowerState) send(on bool) {
+func (p *displayPowerState) send(link *dcPowerLink, on bool) {
 	displayLogger.Info().Bool("enabled", on).Msg("Setting DC power state from the display")
 	asked := time.Now()
-	// The path of the web UI's control, with its refusals.
-	err := rpcSetDCPowerState(on)
+	// As the web UI's control sends it, with the same refusals, but to the
+	// link that the person saw and to no other.
+	err := link.send(dcPowerCommand(on))
 	if err == nil {
-		err = awaitDCOutput(on, asked)
+		err = awaitDCOutput(link, on, asked)
 	}
 
 	p.mu.Lock()
@@ -181,7 +279,12 @@ func (p *displayPowerState) send(on bool) {
 		p.refreshLocked()
 		return
 	}
+	p.failLocked(on, err)
+}
 
+// failLocked says on the page why the command did not work. No hold is good
+// while it does.
+func (p *displayPowerState) failLocked(on bool, err error) {
 	displayLogger.Warn().Err(err).Bool("enabled", on).Msg("DC power command from the display failed")
 	text := "Power off failed"
 	if on {
@@ -193,7 +296,7 @@ func (p *displayPowerState) send(on bool) {
 	p.message = true
 	p.generation++
 	generation := p.generation
-	setDisplayPowerLabel(text)
+	showDisplayPowerMessage(text)
 	time.AfterFunc(displayPowerMessageTime, func() { p.endMessage(generation) })
 }
 
@@ -204,27 +307,46 @@ func (p *displayPowerState) endMessage(generation uint64) {
 		return
 	}
 	p.message = false
-	setDisplayPowerLabel(displayPowerHint)
+	showDisplayPowerMessage("")
 	p.refreshLocked()
 	p.leaveIfHiddenLocked()
 }
 
-func setDisplayPowerLabel(text string) {
-	if _, err := nativeInstance.UIObjSetLabelText("power_label", text); err != nil {
+// showDisplayPowerMessage puts the message in the place of the hold's prompt,
+// which the native code writes; "" puts the prompt back.
+func showDisplayPowerMessage(text string) {
+	show, hide := "power_message", "power_label"
+	var err error
+	if text == "" {
+		show, hide = hide, show
+	} else {
+		_, err = nativeInstance.UIObjSetLabelText("power_message", text)
+	}
+	if err == nil {
+		_, err = nativeInstance.UIObjHide(hide)
+	}
+	if err == nil {
+		_, err = nativeInstance.UIObjShow(show)
+	}
+	if err != nil {
 		displayLogger.Debug().Err(err).Msg("failed to update the power page")
 	}
 }
 
-// awaitDCOutput waits for a reading, sent after asked, that shows the output
-// as asked for.
-func awaitDCOutput(on bool, asked time.Time) error {
+// awaitDCOutput waits for a reading of link, sent after asked, that shows the
+// output as asked for. A reading of another link is no answer.
+func awaitDCOutput(link *dcPowerLink, on bool, asked time.Time) error {
+	want := displayPowerOutputOff
+	if on {
+		want = displayPowerOutputOn
+	}
 	deadline := time.Now().Add(displayPowerAnswerTimeout)
 	for {
-		got, at, known := dcOutput()
-		if known && got == on && at.After(asked) {
+		view, at := dcOutput(link)
+		if view == want && at.After(asked) {
 			return nil
 		}
-		if time.Now().After(deadline) {
+		if extPort.dcPower() != link || time.Now().After(deadline) {
 			return errDisplayPowerNoAnswer
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -235,6 +357,8 @@ func awaitDCOutput(on bool, asked time.Time) error {
 // process. It says if the event was one of them.
 func displayPowerEvent(event string) bool {
 	switch event {
+	case "dcPowerHold":
+		displayPower.hold()
 	case "dcPowerOn":
 		displayPower.confirm(true)
 	case "dcPowerOff":

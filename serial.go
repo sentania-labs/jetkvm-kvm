@@ -367,12 +367,15 @@ func runDCControl(port io.Reader, stop <-chan struct{}, link *dcPowerLink, publi
 	}
 }
 
-func setDCPowerState(on bool) error {
-	command := "PWR_OFF"
+func dcPowerCommand(on bool) string {
 	if on {
-		command = "PWR_ON"
+		return "PWR_ON"
 	}
-	return sendDCCommand(command)
+	return "PWR_OFF"
+}
+
+func setDCPowerState(on bool) error {
+	return sendDCCommand(dcPowerCommand(on))
 }
 
 func setDCRestoreState(state int) error {
