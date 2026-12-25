@@ -215,10 +215,9 @@ device. It needs `0005` for the enrollment page it yields to, and `0003`
 and `0004`, whose code and tests it changes next to.
 
 `0014` lets a person read the console page of `0012`. A double tap on the
-picture zooms in at that place: the picture then shows a 300 by 168 pixel part
-of the captured frame, one pixel of the frame for each pixel of the display
-(about 6.4 times at 1080p), sampled from the frame and not scaled up from the
-still. A drag moves the part and the new still is taken when the finger
+picture zooms in at that place: the picture then shows a quarter of the
+captured frame each way (4 times), sampled from the frame with an area average
+and not scaled up from the still. A drag moves the part and the new still is taken when the finger
 lifts. A second double tap goes back to the whole screen. While zoomed a swipe
 does not leave the page and the rotation waits; the zoom ends when the display
 dims, when the page is left or another screen takes the display, and when no
