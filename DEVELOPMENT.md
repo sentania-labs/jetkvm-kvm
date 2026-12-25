@@ -400,7 +400,11 @@ takes updates from the KVM. The ones that send a firmware also need
 `JETKVM_DC_FIRMWARE`, the path of the firmware file (`.upd`) of the version
 the extension already runs; installing it again leaves the extension as it
 was. They never send a power command: the only command besides the update is
-the restore setting with its current value.
+the restore setting with its current value. They skip on a device that is not
+set up or is password protected, and change no access setting. Run them with
+`JETKVM_DEVICE_SSH=0` and without `BASELINE_BINARY_PATH` on a device whose
+configuration must be kept: with a device shell the suite's global teardown
+deletes the configuration, whichever tests were selected.
 
 Host suites require no-password access. If the device is protected, disable
 protection before running them; host-suite setup no longer deletes configuration

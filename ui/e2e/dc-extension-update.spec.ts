@@ -1,10 +1,10 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { basename, join } from "path";
 
 import { test, expect, type Locator, type Page } from "@playwright/test";
 
-import { callJsonRpc, ensureNoPasswordViaAPI, ensureRpcReady, withRpcPage } from "./helpers";
+import { callJsonRpc, ensureRpcReady, withRpcPage } from "./helpers";
 
 // The firmware of the DC power extension is updated over the serial link.
 // These tests need a device whose active extension is the DC power extension
@@ -78,19 +78,51 @@ async function settledFirmwareState(page: Page, timeoutMs = 15_000): Promise<Fir
   return state;
 }
 
-// An update a failed test left running is cancelled, or awaited when the
-// install has begun, so the next test starts from an idle extension.
+// Read-only check that the device can be used as it is. The shared helpers
+// would finish the setup of a device that is not set up, and their password
+// recovery edits the configuration over a shell; this spec does neither and
+// skips instead.
+async function whyDeviceCannotBeUsed(): Promise<string | null> {
+  const origin = new URL(process.env.JETKVM_URL!).origin;
+  const status = await fetch(`${origin}/device/status`);
+  if (!status.ok) throw new Error(`device status failed: ${status.status}`);
+  const { isSetup } = (await status.json()) as { isSetup: boolean };
+  if (!isSetup) return "the device is not set up";
+  const probe = await fetch(`${origin}/device`);
+  if (probe.status === 401) {
+    return "the device is password protected, and this spec does not change the access settings";
+  }
+  if (!probe.ok) throw new Error(`device probe failed: ${probe.status}`);
+  return null;
+}
+
+// Ends an update of this spec that is still running: cancelled, or awaited
+// when the install has begun. Throws, naming what is left, when it cannot.
 async function endRunningUpdate(page: Page): Promise<void> {
   const deadline = Date.now() + 60_000;
+  let cancelError = "";
   for (;;) {
     const { update } = await firmwareState(page);
     if (!isRunning(update)) return;
-    if (Date.now() > deadline) throw new Error(`update still running: ${JSON.stringify(update)}`);
+    if (Date.now() > deadline) {
+      throw new Error(
+        `a firmware update of the DC power extension is left running: ${JSON.stringify(update)}${cancelError && `; cancel failed with: ${cancelError}`}`,
+      );
+    }
     if (update?.phase !== "applying") {
-      await callJsonRpc(page, "cancelDCFirmwareUpdate").catch(() => undefined);
+      // A cancel can lose the race with the end of the update; the loop
+      // decides by the state, and reports the last error if it stays running.
+      await callJsonRpc(page, "cancelDCFirmwareUpdate").catch((error: unknown) => {
+        cancelError = String(error);
+      });
     }
     await page.waitForTimeout(500);
   }
+}
+
+async function expectNoUpdateRunning(page: Page): Promise<void> {
+  const { update } = await firmwareState(page);
+  expect(isRunning(update), `an update is running: ${JSON.stringify(update)}`).toBe(false);
 }
 
 async function waitForPhase(
@@ -144,8 +176,56 @@ test.describe("DC power extension firmware update", () => {
   let found: { firmware: FirmwareState; power: PowerState } | undefined;
   let scratch = "";
 
+  // Registered before anything of this spec touches the device. An update
+  // is the only thing a test starts; it is ended after each test, and a
+  // failure to end it fails that test.
+  test.afterEach(async ({ browser }) => {
+    if (!found) return;
+    await withRpcPage(browser, endRunningUpdate);
+  });
+
+  // Nothing here lasts beyond a test, so this is a check, with one repair:
+  // the restore setting is put back if it differs. Whatever is not as it
+  // was found fails the run and is named. The power output is reported and
+  // never switched from here.
+  test.afterAll(async ({ browser }) => {
+    if (scratch) rmSync(scratch, { recursive: true, force: true });
+    if (!found) return;
+    const before = found;
+    const left: string[] = [];
+    await withRpcPage(browser, async page => {
+      await endRunningUpdate(page).catch((error: unknown) => left.push(String(error)));
+      const extension = (await callJsonRpc(page, "getActiveExtension")) as string;
+      if (extension !== "dc-power") {
+        left.push(`the active extension is now "${extension}", it was "dc-power"`);
+        return;
+      }
+      const power = await powerState(page);
+      if (power.isOn !== before.power.isOn) {
+        left.push(`the power output is now ${power.isOn ? "on" : "off"}, not restored`);
+      }
+      if (power.restoreState !== before.power.restoreState) {
+        const change = `the restore setting was ${before.power.restoreState} and is now ${power.restoreState}`;
+        await callJsonRpc(page, "setDCRestoreState", { state: before.power.restoreState }).then(
+          () => left.push(`${change}; the old value was sent again`),
+          (error: unknown) => left.push(`${change}; restoring it failed: ${String(error)}`),
+        );
+      }
+      const firmware = await settledFirmwareState(page);
+      if (firmware.version !== before.firmware.version) {
+        left.push(
+          `the extension firmware was ${before.firmware.version} and is now ${firmware.version || "unknown"}, not restored`,
+        );
+      }
+    });
+    expect(left, "state that is not as it was found").toEqual([]);
+  });
+
+  // Reads only. The first thing that changes the device is an update that a
+  // test starts, after every check here has passed.
   test.beforeAll(async ({ browser }) => {
-    await ensureNoPasswordViaAPI();
+    const unusable = await whyDeviceCannotBeUsed();
+    test.skip(unusable !== null, unusable ?? "");
     await withRpcPage(browser, async page => {
       const extension = (await callJsonRpc(page, "getActiveExtension")) as string;
       test.skip(
@@ -163,34 +243,18 @@ test.describe("DC power extension firmware update", () => {
         throw error;
       }
       test.skip(
+        isRunning(firmware.update),
+        "a firmware update of the extension is running that this spec did not start",
+      );
+      test.skip(
         firmware.support !== "supported",
         firmware.support === "unsupported"
           ? `the extension firmware ${firmware.version || "(unknown version)"} cannot be updated from the KVM`
           : "the DC power extension sends no readings or has not answered",
       );
-      await endRunningUpdate(page);
-      found = { firmware: await settledFirmwareState(page), power: await powerState(page) };
-    });
-    scratch = mkdtempSync(join(tmpdir(), "jetkvm-e2e-dc-"));
-  });
-
-  // The tests change nothing that lasts. This ends an update a failed test
-  // left running and reports anything that is not as it was found.
-  test.afterAll(async ({ browser }) => {
-    if (!found) return;
-    const before = found;
-    await withRpcPage(browser, async page => {
-      await endRunningUpdate(page);
       const power = await powerState(page);
-      if (power.restoreState !== before.power.restoreState) {
-        await callJsonRpc(page, "setDCRestoreState", { state: before.power.restoreState });
-      }
-      expect(await callJsonRpc(page, "getActiveExtension"), "active extension").toBe("dc-power");
-      expect(power.isOn, "power output").toBe(before.power.isOn);
-      expect(power.restoreState, "restore setting").toBe(before.power.restoreState);
-      expect((await settledFirmwareState(page)).version, "firmware version").toBe(
-        before.firmware.version,
-      );
+      scratch = mkdtempSync(join(tmpdir(), "jetkvm-e2e-dc-"));
+      found = { firmware, power };
     });
   });
 
@@ -212,18 +276,21 @@ test.describe("DC power extension firmware update", () => {
     test.setTimeout(UPDATE_TIMEOUT_MS + 60_000);
 
     const popover = await openFirmwareSection(page);
-    await endRunningUpdate(page);
+    await expectNoUpdateRunning(page);
     const before = { firmware: await settledFirmwareState(page), power: await powerState(page) };
     expect(before.firmware.support).toBe("supported");
 
     await startUpdateInUi(page, popover, FIRMWARE_PATH);
     const progress = popover.getByRole("progressbar", { name: "Firmware update progress" });
     await expect(progress).toBeVisible({ timeout: 20_000 });
+    // The result of an earlier update is gone while this one runs, so the
+    // result read below belongs to this update.
+    const result = popover.getByTestId("dc-firmware-result");
+    await expect(result).toHaveCount(0);
     await expect(popover.getByText(/Sending the firmware: \d+ of \d+ KB/)).toBeVisible({
       timeout: 30_000,
     });
 
-    const result = popover.getByTestId("dc-firmware-result");
     await expect(result).toBeVisible({ timeout: UPDATE_TIMEOUT_MS });
     await expect(result).toHaveText(
       `Firmware installed. Version ${before.firmware.version}, as before.`,
@@ -264,7 +331,7 @@ test.describe("DC power extension firmware update", () => {
     writeFileSync(notFirmware, Buffer.alloc(2048, 0x55));
 
     const popover = await openFirmwareSection(page);
-    await endRunningUpdate(page);
+    await expectNoUpdateRunning(page);
     const before = await firmwareState(page);
 
     await startUpdateInUi(page, popover, notFirmware);
@@ -289,7 +356,7 @@ test.describe("DC power extension firmware update", () => {
     writeFileSync(damaged, Buffer.concat([header, payload]));
 
     const popover = await openFirmwareSection(page);
-    await endRunningUpdate(page);
+    await expectNoUpdateRunning(page);
     const before = await firmwareState(page);
 
     await startUpdateInUi(page, popover, damaged);
@@ -310,7 +377,7 @@ test.describe("DC power extension firmware update", () => {
     test.setTimeout(UPDATE_TIMEOUT_MS + 60_000);
 
     const popover = await openFirmwareSection(page);
-    await endRunningUpdate(page);
+    await expectNoUpdateRunning(page);
     const before = { firmware: await settledFirmwareState(page), power: await powerState(page) };
     const progress = popover.getByRole("progressbar", { name: "Firmware update progress" });
     const cancelInSection = popover
@@ -325,9 +392,11 @@ test.describe("DC power extension firmware update", () => {
         `the transfer (${round} update)`,
       );
       await expect(progress).toBeVisible();
+      // The result of the update before is gone while this one runs.
+      const result = popover.getByTestId("dc-firmware-result");
+      await expect(result).toHaveCount(0);
       await cancelInSection.click();
 
-      const result = popover.getByTestId("dc-firmware-result");
       await expect(result).toBeVisible({ timeout: 20_000 });
       await expect(result).toContainText("Firmware update failed: the update was cancelled");
       await expect(progress).toHaveCount(0);
@@ -357,7 +426,7 @@ test.describe("DC power extension firmware update", () => {
     test.setTimeout(UPDATE_TIMEOUT_MS + 60_000);
 
     await ensureRpcReady(page, { navigateFirst: true });
-    await endRunningUpdate(page);
+    await expectNoUpdateRunning(page);
     const before = { firmware: await settledFirmwareState(page), power: await powerState(page) };
     test.skip(
       ![0, 1, 2].includes(before.power.restoreState),
