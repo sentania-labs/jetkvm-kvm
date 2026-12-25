@@ -231,6 +231,51 @@ official release of that version (and anything newer) still wins on update.
 Copy `jetkvm_app` to the device as `/userdata/jetkvm/jetkvm_app.update` and
 reboot, as `dev_deploy.sh -i` does. Check the SHA-256 first.
 
+## Running the end-to-end suite on a device you care about
+
+The Playwright suite in `ui/e2e` is written for a disposable test device.
+
+With a shell on the device it deletes the configuration. `global-teardown.ts`
+removes `/userdata/kvm_config.json` and the Tailscale and NetBird state at
+the end of every run (`resetConfigViaSSH`). `global-setup.ts` does the same
+when it deploys a baseline binary, as do the OTA specs and a recovery path in
+`helpers/auth.ts`. Cloud adoption and every setting are lost. This has
+happened here once.
+
+On an adopted device:
+
+- Always set `JETKVM_DEVICE_SSH=0`, and copy `/userdata/kvm_config.json`
+  aside first anyway. The `@ssh` cases then skip; run them only on a
+  disposable device.
+- Never run `make test_e2e`. It deploys its own build and runs the OTA
+  projects.
+- Always exclude `@destructive` and `@ota`. Exclude `@serial`, `@h265`,
+  `@custom-edid` and `@metrics` when the equipment for them is missing.
+- The device must have no password. One browser owns the device at a time.
+- The host-side suites need the Go remote agent on a Linux machine that is
+  connected to the device's HDMI and USB (`JETKVM_REMOTE_HOST`). A hypervisor
+  host cannot run it. Without it they skip.
+
+From `ui/`, after `npm ci` and `npx playwright install chromium`:
+
+```sh
+JETKVM_URL=http://device-under-test \
+JETKVM_DEVICE_SSH=0 \
+./node_modules/.bin/playwright test --no-deps \
+  --grep-invert '@ssh|@destructive|@ota|@serial|@h265|@custom-edid|@metrics'
+```
+
+One feature: add a file name (`console-page`) or a tag
+(`--grep '@dc-extension'`) and keep the `--grep-invert`.
+
+Specs of the fork's own patches:
+
+- `console-page.spec.ts`: the console page setting, and that a viewer's video
+  keeps playing. Its display case is `@ssh`.
+- `dc-extension-update.spec.ts` (`@dc-extension`): the firmware update of the
+  DC extension. Needs `JETKVM_DC_FIRMWARE`, the path of the `.upd` file of
+  the version that is running.
+
 ## Retiring this fork
 
 When upstream has merged the PRs, remove their lines from `overlay-prs.txt`.
