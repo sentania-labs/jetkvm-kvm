@@ -406,6 +406,12 @@ set up or is password protected, and change no access setting. Run them with
 configuration must be kept: with a device shell the suite's global teardown
 deletes the configuration, whichever tests were selected.
 
+The values that the DC power extension measures itself use `@dc-values`. Those
+tests skip unless the DC power extension is the active extension, and only
+read. With `JETKVM_DC_VALUES_CLEAR=1` one more test clears the energy counter,
+the voltage and current ranges and the count of sags of the extension, which
+cannot be undone. The notes above on `JETKVM_DEVICE_SSH=0` apply to them too.
+
 Host suites require no-password access. If the device is protected, disable
 protection before running them; host-suite setup no longer deletes configuration
 through SSH. Browser authentication helpers accept `JETKVM_PASSWORD` for an
