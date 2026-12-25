@@ -252,10 +252,16 @@ func runDCControl(port io.Reader, stop <-chan struct{}, link *dcPowerLink, publi
 	// The reader also carries the replies to firmware update commands, which
 	// have a deadline, so it never waits for the web UI or for MQTT: readings
 	// are published from another goroutine, and when that one is busy it
-	// gets the newest reading next.
+	// gets the newest reading next. The reader ends only after that
+	// goroutine has, so nothing is published once the extension is unloaded.
 	readings := make(chan DCPowerState, 1)
-	defer close(readings)
+	published := make(chan struct{})
+	defer func() {
+		close(readings)
+		<-published
+	}()
 	go func() {
+		defer close(published)
 		for state := range readings {
 			publish(state)
 		}

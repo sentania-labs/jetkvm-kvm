@@ -2024,3 +2024,33 @@ func TestDCErrorCodeOfTheExtensionIsCleanedAndCut(t *testing.T) {
 		t.Fatalf("the error keeps what the extension sent: %d bytes", len(update.Error))
 	}
 }
+
+func TestDCReadingIsNotPublishedAfterTheExtensionIsUnloaded(t *testing.T) {
+	var running, finished atomic.Int32
+	original := publishDCReading
+	publishDCReading = func(DCPowerState) {
+		running.Add(1)
+		time.Sleep(100 * time.Millisecond)
+		running.Add(-1)
+		finished.Add(1)
+	}
+	t.Cleanup(func() { publishDCReading = original })
+	ext := useFakeDCExtension(t, func(x *fakeDCExtension) { x.updatable, x.answersVersion = false, false })
+
+	ext.reading("1;12000;500;6000;1")
+	eventually(t, "a reading that is being published", func() bool { return running.Load() == 1 })
+	ext.reading("1;12000;600;6000;1")
+	eventually(t, "the next reading", func() bool { return getDCState().Current == 0.6 })
+	if err := extPort.activate(""); err != nil {
+		t.Fatal(err)
+	}
+
+	if running.Load() != 0 {
+		t.Fatal("a reading is still being published after the extension was unloaded")
+	}
+	done := finished.Load()
+	time.Sleep(150 * time.Millisecond)
+	if finished.Load() != done {
+		t.Fatal("a reading was published after the extension was unloaded")
+	}
+}
