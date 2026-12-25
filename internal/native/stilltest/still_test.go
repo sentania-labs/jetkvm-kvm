@@ -3,6 +3,10 @@
 package stilltest
 
 import (
+	"encoding/binary"
+	"encoding/json"
+	"hash/fnv"
+	"os"
 	"testing"
 	"time"
 
@@ -367,7 +371,7 @@ func TestZoomRegionIsAQuarterOfTheWidthAndHeightOfTheFrame(t *testing.T) {
 		"640x480":                 {640, 480, view{true, 320, 240}, rect{240, 180, 160, 120}},
 		"an odd size":             {1365, 767, view{true, 1364, 0}, rect{1024, 0, 341, 191}},
 		"four pixels":             {4, 4, view{true, 3, 3}, rect{3, 3, 1, 1}},
-		"too small to divide":     {3, 3, view{true, 2, 2}, rect{0, 0, 3, 3}},
+		"too small to divide":     {3, 3, view{true, 2, 2}, rect{2, 2, 1, 1}},
 		"one row":                 {1920, 1, view{true, 960, 0}, rect{720, 0, 480, 1}},
 		"no frame":                {0, 0, view{true, 5, 5}, rect{0, 0, 0, 0}},
 	} {
@@ -671,4 +675,104 @@ func TestZoomedStillGoesFromTheCaptureToTheCaller(t *testing.T) {
 	still, _ = show(whole.id)
 	expectPixel(t, still, 10, 10, rgbWhite)
 	expectPixel(t, still, 290, 10, rgbRed)
+}
+
+func TestPartAndPictureOfEachSize(t *testing.T) {
+	// The table that the tests of the app take the sampler's answers from.
+	data, err := os.ReadFile("../testdata/console_still_pictures.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var table []struct {
+		Width, Height int
+		Part          [2]int
+		Picture       [4]int
+	}
+	if err := json.Unmarshal(data, &table); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range table {
+		frame := picture(row.Width, row.Height, row.Width*2, uniform(white))
+		want := rect{row.Picture[0], row.Picture[1], row.Picture[2], row.Picture[3]}
+		zoomed := region(row.Width, row.Height, view{true, 0, 0})
+		if zoomed != (rect{0, 0, row.Part[0], row.Part[1]}) {
+			t.Errorf("%dx%d: the zoomed part is %+v, want %v", row.Width, row.Height, zoomed, row.Part)
+		}
+		for name, part := range map[string]rect{"whole": {0, 0, row.Width, row.Height}, "zoomed": zoomed} {
+			if _, got, ok := sampleRegion(frame, row.Width*2, row.Width, row.Height, part); !ok || got != want {
+				t.Errorf("%dx%d %s: the picture is %+v, want %+v", row.Width, row.Height, name, got, want)
+			}
+		}
+	}
+}
+
+func TestZoomedStillOfATinyFrameIsOnePixelOfIt(t *testing.T) {
+	frame := picture(3, 3, 6, uniform(black))
+	for y := range 3 {
+		frame[y*6+2] = 235 // the middle column is white
+	}
+	still, where, ok := sampleRegion(frame, 6, 3, 3, region(3, 3, view{true, 0, 0}))
+	if !ok {
+		t.Fatal("the sampler refused the part")
+	}
+	expectPixel(t, still, where.x+where.width/2, 84, rgbBlack)
+}
+
+func TestZoomedStillAveragesBeyondTwoToOne(t *testing.T) {
+	// A white column of one pixel in a part that is more than twice its
+	// picture shows with the share of the still's pixel that it covers.
+	for _, c := range []struct {
+		width, height, column, at, light int
+	}{
+		{3840, 2160, 13, 4, 63 * 5 / 16}, // 960 columns in 300
+		{2560, 1080, 2, 0, 63 / 16},      // 640 columns in 300
+	} {
+		frame := picture(c.width, c.height, c.width*2, uniform(black))
+		for y := range c.height {
+			frame[y*c.width*2+c.column*2] = 235
+		}
+		still, where, ok := sampleRegion(frame, c.width*2, c.width, c.height, region(c.width, c.height, view{true, 0, 0}))
+		if !ok {
+			t.Fatal("the sampler refused the part")
+		}
+		if got := luma(still[(where.y+1)*stillWidth+c.at]); got < c.light-1 || got > c.light+1 {
+			t.Errorf("%dx%d: the column %d has a light of %d in pixel %d, want %d", c.width, c.height, c.column, got, c.at, c.light)
+		}
+	}
+}
+
+// noise is a frame of fixed pseudo-random bytes.
+func noise(width, height int) []byte {
+	frame := make([]byte, width*height*2)
+	x := uint32(1)
+	for i := range frame {
+		x = x*1103515245 + 12345
+		frame[i] = byte(x >> 16)
+	}
+	return frame
+}
+
+func TestWholeStillIsSampledAsWithoutTheZoom(t *testing.T) {
+	// The hashes of the stills that the sampler of the commit before the
+	// quarter zoom made of these frames.
+	for _, c := range []struct {
+		width, height int
+		want          uint64
+	}{
+		{320, 240, 0x1fbb9a3741964a57},
+		{600, 336, 0xc62605cf6b3d27d7},
+		{640, 480, 0xb90338befa1ccccc},
+		{800, 600, 0xd07e1ed7026a5aa5},
+		{1365, 767, 0x6893c8e982911e52},
+		{1920, 1080, 0x4cba1416e0d7494f},
+		{2560, 1080, 0xaa26c8889a78a71b},
+	} {
+		hash := fnv.New64a()
+		if err := binary.Write(hash, binary.LittleEndian, sample(noise(c.width, c.height), c.width*2, c.width, c.height)); err != nil {
+			t.Fatal(err)
+		}
+		if got := hash.Sum64(); got != c.want {
+			t.Errorf("%dx%d: the still has the hash %#x, want %#x", c.width, c.height, got, c.want)
+		}
+	}
 }

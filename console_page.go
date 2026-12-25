@@ -106,7 +106,10 @@ type consolePageState struct {
 	// were asked for with, and do nothing when it is not the current one.
 	zoomed       bool
 	zoomX, zoomY int
-	zoomSeq      uint64
+	// zoomRestX, zoomRestY: what the drags have left to move, less than a
+	// pixel of the frame, in 1/width and 1/height of the picture.
+	zoomRestX, zoomRestY int
+	zoomSeq              uint64
 	// zoomingOut: a double tap asked for the whole screen. The page stays
 	// zoomed, with the part up, until the still of the whole screen is
 	// there: the picture and the zoom always agree.
@@ -702,6 +705,7 @@ func (c *consolePageState) publishLocked(request consoleRequest, result consoleC
 			// The still of a move did not come. The part that is up is
 			// where the page is.
 			c.zoomCentreLocked()
+			c.zoomRestX, c.zoomRestY = 0, 0
 		}
 	}
 	c.renderLocked()

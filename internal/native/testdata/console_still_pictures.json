@@ -1,0 +1,14 @@
+[
+  {"width": 1920, "height": 1080, "part": [480, 270], "picture": [0, 0, 300, 168]},
+  {"width": 1920, "height": 1200, "part": [480, 300], "picture": [16, 0, 268, 168]},
+  {"width": 1280, "height": 720, "part": [320, 180], "picture": [0, 0, 300, 168]},
+  {"width": 1024, "height": 768, "part": [256, 192], "picture": [38, 0, 224, 168]},
+  {"width": 800, "height": 600, "part": [200, 150], "picture": [38, 0, 224, 168]},
+  {"width": 640, "height": 480, "part": [160, 120], "picture": [38, 0, 224, 168]},
+  {"width": 641, "height": 479, "part": [160, 119], "picture": [38, 0, 224, 168]},
+  {"width": 1365, "height": 767, "part": [341, 191], "picture": [0, 0, 300, 168]},
+  {"width": 640, "height": 100, "part": [160, 25], "picture": [0, 61, 300, 46]},
+  {"width": 2560, "height": 1080, "part": [640, 270], "picture": [0, 21, 300, 126]},
+  {"width": 3, "height": 3, "part": [1, 1], "picture": [66, 0, 168, 168]},
+  {"width": 2, "height": 2, "part": [1, 1], "picture": [66, 0, 168, 168]}
+]

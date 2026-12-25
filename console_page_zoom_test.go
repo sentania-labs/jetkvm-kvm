@@ -303,7 +303,7 @@ func TestConsolePageZoomedInASmallFrameShowsWhatFits(t *testing.T) {
 	h.doubleTap(150, 84)
 	h.expectZoomed(true)
 	// A quarter of the 640 columns and of the 100 rows.
-	if got, want := h.page.stillRegion, (native.ConsoleStillRect{X: 241, Y: 38, Width: 160, Height: 25}); got != want {
+	if got, want := h.page.stillRegion, (native.ConsoleStillRect{X: 241, Y: 39, Width: 160, Height: 25}); got != want {
 		t.Fatalf("the still shows %+v, want %+v", got, want)
 	}
 	h.dragBy(-1000, -1000)
@@ -313,12 +313,12 @@ func TestConsolePageZoomedInASmallFrameShowsWhatFits(t *testing.T) {
 }
 
 func TestConsolePageDragMovesAPartByItsSizeInThePicture(t *testing.T) {
-	// The finger's move in the picture, in pixels of the frame: the part
-	// of the frame is a quarter of it, in a picture of 300 by 168.
+	// The finger's move in the picture, in pixels of the frame: a quarter
+	// of the frame is in the picture that the sampler gives for its size.
 	for _, c := range []struct{ width, height, dx, dy int }{
 		{1920, 1080, 48, 33}, // 480/300 and 270/168 of 30 and 21
 		{1280, 720, 32, 22},  // 320/300 and 180/168
-		{800, 600, 20, 18},   // 200/300 and 150/168
+		{800, 600, 26, 18},   // 200/224 and 150/168: bars at the sides
 		{1365, 767, 34, 23},  // 341/300 and 191/168
 	} {
 		h := useConsolePage(t, ConsolePageSwipe)
@@ -329,6 +329,47 @@ func TestConsolePageDragMovesAPartByItsSizeInThePicture(t *testing.T) {
 		x, y := h.page.zoomX, h.page.zoomY
 		h.dragBy(-30, -21)
 		h.expectView(zoomedAt(x+c.dx, y+c.dy))
+	}
+}
+
+func TestConsolePageDragsThatAddUpToNothingEndWhereTheyBegan(t *testing.T) {
+	// 13 pixels of the picture are 20.8 of the frame.
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.native.running = true
+	h.swipeRight()
+	h.doubleTap(150, 84)
+	for range 20 {
+		for _, move := range [][2]int{{-13, -13}, {-13, -13}, {26, 26}} {
+			h.advance(consoleForcedStartInterval)
+			h.dragBy(move[0], move[1])
+		}
+	}
+	h.expectView(zoomedAt(963, 543))
+
+	// What is left of a move does not push on from an edge.
+	h.dragBy(5000, 5000)
+	h.dragBy(13, 13)
+	h.dragBy(-13, -13)
+	h.expectView(zoomedAt(260, 155))
+}
+
+func TestConsolePageADragBeforeTheFirstZoomedStillMovesAsFarAsAfterIt(t *testing.T) {
+	moved := func(before bool) (int, int) {
+		h := useConsolePage(t, ConsolePageSwipe)
+		h.native.width, h.native.height = 641, 479
+		h.native.running = before == false
+		h.swipeRight()
+		h.advance(100 * time.Millisecond)
+		h.doubleTap(150, 84)
+		x, y := h.page.zoomX, h.page.zoomY
+		h.dragBy(-14, -14)
+		h.advance(consoleForcedStartInterval)
+		return h.page.zoomX - x, h.page.zoomY - y
+	}
+	beforeX, beforeY := moved(true)
+	afterX, afterY := moved(false)
+	if beforeX != afterX || beforeY != afterY {
+		t.Fatalf("a drag moves %d, %d before the first zoomed still and %d, %d after it", beforeX, beforeY, afterX, afterY)
 	}
 }
 
@@ -903,7 +944,7 @@ func TestConsolePageTakesTouchesInTheOrderOfTheDisplay(t *testing.T) {
 		t.Fatalf("%d touches wait with %d workers, want %d and 1", len(h.page.touches), len(h.pending), consoleTouchQueue)
 	}
 	h.drain()
-	h.expectView(zoomedAt(963+consoleTouchQueue, 543))
+	h.expectView(zoomedAt(963+consoleTouchQueue*480/300, 543))
 	if len(h.page.touches) != 0 {
 		t.Fatal("touches are left")
 	}

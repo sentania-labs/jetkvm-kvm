@@ -9,10 +9,6 @@
 
 // At most this many samples in each direction go into one pixel of the still.
 #define CONSOLE_STILL_TAPS 3
-// Up to this reduction in each direction the pixels are area averaged. A
-// pixel of the still then covers at most CONSOLE_STILL_TAPS pixels of the
-// frame in each direction, so this costs no more than the samples.
-#define CONSOLE_STILL_AREA_RATIO 2
 #define CONSOLE_STILL_HD_HEIGHT 720
 #define CONSOLE_STILL_FILL_PERCENT 2
 
@@ -35,15 +31,20 @@ void console_still_region(uint32_t width, uint32_t height, const console_still_v
     region->height = height;
     if (view == NULL || !view->zoom)
         return;
+    // At least a pixel in each direction, also of a frame too small to divide.
     uint32_t zoom_w = width / CONSOLE_STILL_ZOOM_DIVISOR, zoom_h = height / CONSOLE_STILL_ZOOM_DIVISOR;
-    if (zoom_w > 0)
+    if (zoom_w == 0)
+        zoom_w = 1;
+    if (zoom_h == 0)
+        zoom_h = 1;
+    if (width > 0)
     {
         // The point of the view is the middle, as far as the frame allows.
         uint32_t x = view->x > zoom_w / 2 ? view->x - zoom_w / 2 : 0;
         region->x = x > width - zoom_w ? width - zoom_w : x;
         region->width = zoom_w;
     }
-    if (zoom_h > 0)
+    if (height > 0)
     {
         uint32_t y = view->y > zoom_h / 2 ? view->y - zoom_h / 2 : 0;
         region->y = y > height - zoom_h ? height - zoom_h : y;
@@ -74,57 +75,47 @@ static size_t pair_of(uint32_t x, uint32_t width)
     return (size_t)pair * 4;
 }
 
-// The pixels of one direction of a part that one pixel of the still covers,
-// and how much of each, in units of 1 / (pixels of the still).
-typedef struct
+// How much of the pixel s of a part the pixel out of the still covers, in
+// units of 1 / out_size pixels of the part: out covers [out * part,
+// (out + 1) * part) and s is [s * out_size, (s + 1) * out_size).
+static uint32_t covered(uint32_t s, uint32_t out, uint32_t out_size, uint32_t part)
 {
-    uint32_t first;
-    uint32_t count;
-    uint32_t weight[CONSOLE_STILL_TAPS];
-} console_still_span_t;
-
-// The pixel out of out_size covers [out * part, (out + 1) * part) and the
-// pixel s of the part is [s * out_size, (s + 1) * out_size). The weights sum
-// to part, and part <= CONSOLE_STILL_AREA_RATIO * out_size.
-static console_still_span_t span_of(uint32_t out, uint32_t out_size, uint32_t part)
-{
-    console_still_span_t span = {0};
     uint32_t begin = out * part, end = begin + part;
-    span.first = begin / out_size;
-    for (uint32_t s = span.first; s * out_size < end && span.count < CONSOLE_STILL_TAPS; s++)
-    {
-        uint32_t from = s * out_size > begin ? s * out_size : begin;
-        uint32_t to = (s + 1) * out_size < end ? (s + 1) * out_size : end;
-        span.weight[span.count++] = to - from;
-    }
-    return span;
+    uint32_t from = s * out_size > begin ? s * out_size : begin;
+    uint32_t to = (s + 1) * out_size < end ? (s + 1) * out_size : end;
+    return to - from;
 }
 
 // Area averages the part of the frame into the out_w x out_h pixels at out.
 // The caller has checked that the part is in the frame.
+//
+// A pixel of the still reads the pixels of the part that it covers, at most
+// part / out + 2 in each direction, and the whole still at most
+// (part width + out_w) * (part height + out_h). A zoomed part of a frame of
+// up to 1920x1200 is less than twice its picture, so at most 3 x 3.
 static void sample_area(const uint8_t *yuyv, uint32_t stride, uint32_t width, const console_still_rect_t *part,
                         uint16_t *out, uint32_t out_w, uint32_t out_h, bool hd)
 {
-    console_still_span_t across[CONSOLE_STILL_WIDTH];
-    for (uint32_t ox = 0; ox < out_w; ox++)
-        across[ox] = span_of(ox, out_w, part->width);
     uint32_t total = part->width * part->height;
 
     for (uint32_t oy = 0; oy < out_h; oy++)
     {
-        console_still_span_t down = span_of(oy, out_h, part->height);
+        uint32_t top = oy * part->height / out_h;
+        uint32_t bottom = ((oy + 1) * part->height - 1) / out_h;
         uint16_t *line = out + (size_t)oy * CONSOLE_STILL_WIDTH;
         for (uint32_t ox = 0; ox < out_w; ox++)
         {
-            const console_still_span_t *span = &across[ox];
+            uint32_t left = ox * part->width / out_w;
+            uint32_t right = ((ox + 1) * part->width - 1) / out_w;
             uint32_t sum_y = 0, sum_u = 0, sum_v = 0;
-            for (uint32_t ty = 0; ty < down.count; ty++)
+            for (uint32_t ty = top; ty <= bottom; ty++)
             {
-                const uint8_t *row = yuyv + (size_t)(part->y + down.first + ty) * stride;
-                for (uint32_t tx = 0; tx < span->count; tx++)
+                const uint8_t *row = yuyv + (size_t)(part->y + ty) * stride;
+                uint32_t down = covered(ty, oy, out_h, part->height);
+                for (uint32_t tx = left; tx <= right; tx++)
                 {
-                    uint32_t sx = part->x + span->first + tx;
-                    uint32_t weight = down.weight[ty] * span->weight[tx];
+                    uint32_t sx = part->x + tx;
+                    uint32_t weight = down * covered(tx, ox, out_w, part->width);
                     size_t pair = pair_of(sx, width);
                     sum_y += weight * row[(size_t)sx * 2];
                     sum_u += weight * row[pair + 1];
@@ -161,10 +152,12 @@ bool console_still_sample_region(const uint8_t *yuyv, size_t size, uint32_t stri
     uint32_t from_x = region->x, from_y = region->y, part_w = region->width, part_h = region->height;
 
     uint32_t out_w = CONSOLE_STILL_WIDTH, out_h = CONSOLE_STILL_HEIGHT;
-    if ((uint64_t)part_w * CONSOLE_STILL_HEIGHT > (uint64_t)part_h * CONSOLE_STILL_WIDTH)
-        out_h = (uint32_t)((uint64_t)part_h * CONSOLE_STILL_WIDTH / part_w);
+    // The place in the still is by the shape of the frame, also for a part
+    // of it: a zoomed still is where the whole screen was.
+    if ((uint64_t)width * CONSOLE_STILL_HEIGHT > (uint64_t)height * CONSOLE_STILL_WIDTH)
+        out_h = (uint32_t)((uint64_t)height * CONSOLE_STILL_WIDTH / width);
     else
-        out_w = (uint32_t)((uint64_t)part_w * CONSOLE_STILL_HEIGHT / part_h);
+        out_w = (uint32_t)((uint64_t)width * CONSOLE_STILL_HEIGHT / height);
     // The page is not exactly 16:9. A frame that misses an edge by less
     // than CONSOLE_STILL_FILL_PERCENT of the page is stretched to it.
     if (CONSOLE_STILL_WIDTH - out_w <= CONSOLE_STILL_WIDTH * CONSOLE_STILL_FILL_PERCENT / 100)
@@ -187,7 +180,9 @@ bool console_still_sample_region(const uint8_t *yuyv, size_t size, uint32_t stri
     // The colors are by the size of the frame, not of the part of it.
     bool hd = height >= CONSOLE_STILL_HD_HEIGHT;
 
-    if (part_w <= out_w * CONSOLE_STILL_AREA_RATIO && part_h <= out_h * CONSOLE_STILL_AREA_RATIO)
+    // A part of the frame is area averaged, whatever its size. The whole
+    // frame is sampled below.
+    if (part_w < width || part_h < height)
     {
         sample_area(yuyv, stride, width, region, out + (size_t)top * CONSOLE_STILL_WIDTH + left, out_w, out_h, hd);
         return true;

@@ -190,6 +190,7 @@ func (c *consolePageState) doubleTapLocked(firstX, firstY, x, y int) {
 	picture, region := c.stillPicture, c.stillRegion
 	c.zoomX = region.X + (2*(x-picture.X)+1)*region.Width/(2*picture.Width)
 	c.zoomY = region.Y + (2*(y-picture.Y)+1)*region.Height/(2*picture.Height)
+	c.zoomRestX, c.zoomRestY = 0, 0
 	consoleLogger.Debug().Uint64("showing", c.showing).Int("x", c.zoomX).Int("y", c.zoomY).Msg("double tap: zoom")
 	c.setZoomLocked(true)
 	c.zoomStillLocked(now)
@@ -217,8 +218,8 @@ func (c *consolePageState) drag(dx, dy int) {
 		height = max(height/native.ConsoleStillZoomDivisor, 1)
 	}
 	if picture.Width > 0 && picture.Height > 0 {
-		c.zoomX = movedZoom(c.zoomX, dx*width/picture.Width, width, c.stillWidth)
-		c.zoomY = movedZoom(c.zoomY, dy*height/picture.Height, height, c.stillHeight)
+		c.zoomX, c.zoomRestX = movedZoom(c.zoomX, dx*width+c.zoomRestX, picture.Width, width, c.stillWidth)
+		c.zoomY, c.zoomRestY = movedZoom(c.zoomY, dy*height+c.zoomRestY, picture.Height, height, c.stillHeight)
 	}
 	c.zoomSeq++
 	consoleLogger.Debug().Uint64("showing", c.showing).Int("x", c.zoomX).Int("y", c.zoomY).Msg("drag: the zoomed part moves")
@@ -226,12 +227,18 @@ func (c *consolePageState) drag(dx, dy int) {
 }
 
 // movedZoom moves the middle of a part of size pixels, in a frame of frame
-// pixels, against a finger that moved by by pixels of the frame. The part
-// stays inside the frame before and after, so a drag at an edge does not add
-// up, and one from a tap at an edge starts at the part that is shown there.
-func movedZoom(middle, by, size, frame int) int {
+// pixels, against a finger's move of by/per pixels of the frame. rest is what
+// is left of the move, less than a pixel, for the next one: moves that add up
+// to nothing end where they began. The part stays inside the frame before and
+// after, so a drag at an edge does not add up, and one from a tap at an edge
+// starts at the part that is shown there.
+func movedZoom(middle, by, per, size, frame int) (moved, rest int) {
 	low, high := size/2, frame-size+size/2
-	return min(max(min(max(middle, low), high)-by, low), high)
+	moved = min(max(middle, low), high) - by/per
+	if moved < low || moved > high {
+		return min(max(moved, low), high), 0
+	}
+	return moved, by % per
 }
 
 // zoomCentreLocked: the page is at the part of the screen that is up.

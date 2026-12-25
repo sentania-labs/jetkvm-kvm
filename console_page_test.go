@@ -2,7 +2,9 @@ package kvm
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -135,9 +137,31 @@ func (n *consoleNative) UIObjClearState(name, state string) (bool, error) {
 	return true, nil
 }
 
+// consoleStillPictures is where the sampler puts the still of a frame of each
+// of these sizes, whole or zoomed. The tests of the sampler check the table.
+var consoleStillPictures = sync.OnceValue(func() map[[2]int]native.ConsoleStillRect {
+	data, err := os.ReadFile("internal/native/testdata/console_still_pictures.json")
+	if err != nil {
+		panic(err)
+	}
+	var table []struct {
+		Width, Height int
+		Picture       [4]int
+	}
+	if err := json.Unmarshal(data, &table); err != nil {
+		panic(err)
+	}
+	pictures := map[[2]int]native.ConsoleStillRect{}
+	for _, row := range table {
+		p := row.Picture
+		pictures[[2]int{row.Width, row.Height}] = native.ConsoleStillRect{X: p[0], Y: p[1], Width: p[2], Height: p[3]}
+	}
+	return pictures
+})
+
 // stillOf is what the capture makes of a view of a frame of this size: the
 // part of the frame, moved to lie inside it, and its place in the picture.
-// The frames of these tests have the shape of the picture.
+// A size that is not in consoleStillPictures has the shape of the picture.
 func stillOf(view native.ConsoleStillView, width, height int) (region, picture native.ConsoleStillRect) {
 	region = native.ConsoleStillRect{Width: width, Height: height}
 	if view.Zoom {
@@ -146,7 +170,11 @@ func stillOf(view native.ConsoleStillView, width, height int) (region, picture n
 		region.X = min(max(view.X-region.Width/2, 0), width-region.Width)
 		region.Y = min(max(view.Y-region.Height/2, 0), height-region.Height)
 	}
-	return region, native.ConsoleStillRect{Width: 300, Height: 168}
+	picture, ok := consoleStillPictures()[[2]int{width, height}]
+	if !ok {
+		picture = native.ConsoleStillRect{Width: 300, Height: 168}
+	}
+	return region, picture
 }
 
 func (n *consoleNative) VideoConsoleStill(timeout time.Duration, view native.ConsoleStillView) (*native.ConsoleStill, error) {
