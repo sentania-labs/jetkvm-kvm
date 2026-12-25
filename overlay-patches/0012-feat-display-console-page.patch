@@ -1,4 +1,4 @@
-From 3cfa2a94994f18a54c3c0158cf74d30897126502 Mon Sep 17 00:00:00 2001
+From cb8ac1d4a1b0062207173bfb72605207b55433c4 Mon Sep 17 00:00:00 2001
 From: overlay-build <overlay-build@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 16:06:00 -0600
 Subject: [PATCH] feat(display): console page with a still of the connected
@@ -55,22 +55,26 @@ tests. Not tested on a device.
  API.md                                        |    2 +
  cloud_enrollment_display.go                   |    4 +
  config.go                                     |    2 +
- console_page.go                               |  612 ++++++++
- console_page_enrollment_test.go               |  163 +++
- console_page_test.go                          | 1289 +++++++++++++++++
+ console_page.go                               |  815 +++++++++
+ console_page_enrollment_test.go               |  192 +++
+ console_page_test.go                          | 1521 +++++++++++++++++
+ console_page_wake.go                          |  146 ++
+ console_page_wake_test.go                     |  503 ++++++
  display.go                                    |    3 +
+ internal/native/cgo.go                        |    1 +
  internal/native/cgo/console_still.c           |  221 +++
  internal/native/cgo/console_still.h           |   71 +
- internal/native/cgo/ctrl.c                    |   11 +
- internal/native/cgo/ctrl.h                    |   10 +
+ internal/native/cgo/ctrl.c                    |   15 +
+ internal/native/cgo/ctrl.h                    |   12 +
  internal/native/cgo/lvgl_defconfig            |    1 +
- internal/native/cgo/screen.c                  |   60 +
- internal/native/cgo/screen.h                  |    8 +
+ internal/native/cgo/screen.c                  |   53 +
+ internal/native/cgo/screen.h                  |    9 +
  internal/native/cgo/video.c                   |   40 +
- internal/native/cgo_linux_arm.go              |   15 +
- internal/native/cgo_other.go                  |    9 +
- internal/native/display.go                    |   11 +
- internal/native/eez/jetkvm.eez-project        |  492 ++++++-
+ internal/native/cgo_linux_arm.go              |   25 +
+ internal/native/cgo_other.go                  |   13 +
+ internal/native/display.go                    |   37 +
+ internal/native/display_memory_test.go        |   46 +
+ internal/native/eez/jetkvm.eez-project        |  492 +++++-
  internal/native/eez/src/ui/actions.c          |   18 +-
  internal/native/eez/src/ui/actions.h          |    1 +
  internal/native/eez/src/ui/screens.c          |  132 ++
@@ -79,7 +83,8 @@ tests. Not tested on a device.
  internal/native/grpc_clientmethods.go         |   35 +
  internal/native/grpc_servermethods.go         |   27 +
  internal/native/interface.go                  |    5 +
- internal/native/proto/native.pb.go            |  673 ++++++---
+ internal/native/log.go                        |    5 +
+ internal/native/proto/native.pb.go            |  673 +++++---
  internal/native/proto/native.proto            |   25 +
  internal/native/proto/native_grpc.pb.go       |  114 ++
  internal/native/proxy.go                      |   23 +-
@@ -87,9 +92,10 @@ tests. Not tested on a device.
  internal/native/stilltest/console_still.c     |    1 +
  internal/native/stilltest/hold.c              |   19 +
  internal/native/stilltest/still.go            |  124 ++
- internal/native/stilltest/still_test.go       |  344 +++++
+ internal/native/stilltest/still_test.go       |  344 ++++
  internal/native/video.go                      |   10 +
  jsonrpc.go                                    |    2 +
+ log.go                                        |    3 +
  native.go                                     |    3 +
  os_services_video.go                          |    3 +
  screenshot.go                                 |   61 +-
@@ -117,12 +123,15 @@ tests. Not tested on a device.
  ui/src/utils/consolePage.ts                   |   41 +
  ui/tests/console-page.mjs                     |  138 ++
  video.go                                      |   36 +
- 65 files changed, 4913 insertions(+), 214 deletions(-)
+ 71 files changed, 6121 insertions(+), 214 deletions(-)
  create mode 100644 console_page.go
  create mode 100644 console_page_enrollment_test.go
  create mode 100644 console_page_test.go
+ create mode 100644 console_page_wake.go
+ create mode 100644 console_page_wake_test.go
  create mode 100644 internal/native/cgo/console_still.c
  create mode 100644 internal/native/cgo/console_still.h
+ create mode 100644 internal/native/display_memory_test.go
  create mode 120000 internal/native/stilltest/console_still.c
  create mode 100644 internal/native/stilltest/hold.c
  create mode 100644 internal/native/stilltest/still.go
@@ -187,10 +196,10 @@ index 78c82325..e07ae31f 100644
  		JigglerConfig: func() *JigglerConfig { c := defaultJigglerConfig; return &c }(),
 diff --git a/console_page.go b/console_page.go
 new file mode 100644
-index 00000000..fab7ffd7
+index 00000000..fd774824
 --- /dev/null
 +++ b/console_page.go
-@@ -0,0 +1,612 @@
+@@ -0,0 +1,815 @@
 +package kvm
 +
 +import (
@@ -242,6 +251,9 @@ index 00000000..fab7ffd7
 +	consoleViewStill
 +	consoleViewNoSignal
 +	consoleViewUnavailable
++	// consoleViewWaking: the wake action was done and the page has no still
++	// to show until the first one after it.
++	consoleViewWaking
 +)
 +
 +type consoleTimer interface {
@@ -268,7 +280,8 @@ index 00000000..fab7ffd7
 +
 +	// showing numbers the showings of the page. It changes each time the
 +	// page comes up, and each time it stops to be shown lit: the mode goes
-+	// off, the backlight dims, the rotation leaves the page. A request for
++	// off, the backlight dims (which also leaves the page), the rotation
++	// leaves the page. A request for
 +	// a still carries the number, so that an old request does nothing for
 +	// a later showing.
 +	showing uint64
@@ -280,19 +293,42 @@ index 00000000..fab7ffd7
 +	// after the other; a later request replaces one that waits.
 +	wanted   uint64
 +	wantedAt time.Time
-+	working  bool
++	// wantedForced: the request is one of the two stills after a wake
++	// action. It may start the video inside consoleWakeInterval.
++	wantedForced bool
++	working      bool
++
++	// wakeAction is what the page does to wake the computer's screen when
++	// a person opens or touches it. lastWakeAction is when it last did.
++	wakeAction     consoleWakeAction
++	lastWakeAction time.Time
++	wakeTimers     []consoleTimer
++	wakeGeneration uint64
++	// touchTimer runs from a touch to its wake action.
++	touchTimer consoleTimer
 +
 +	rotateTimer      consoleTimer
 +	rotateGeneration uint64
-+	ageTimer         consoleTimer
-+	ageGeneration    uint64
-+	ownerTimer       consoleTimer
++	// homeSeen: the home page was up when the time of the rotation was
++	// started. The rotation goes to the console page only then, so the home
++	// page is up for a whole interval first. Without it a home page that
++	// came up late, as it does after a start and when the native process
++	// starts again, is replaced the moment it appears.
++	homeSeen      bool
++	ageTimer      consoleTimer
++	ageGeneration uint64
++	ownerTimer    consoleTimer
 +
 +	// Tests replace these.
 +	mainScreen func() string
 +	now        func() time.Time
 +	afterFunc  func(time.Duration, func()) consoleTimer
 +	run        func(func())
++	// wake does the wake action. wakeBusy and wakeUnready give the reason
++	// not to do it, empty when there is none.
++	wake        func(consoleWakeAction) error
++	wakeBusy    func() string
++	wakeUnready func(consoleWakeAction) string
 +}
 +
 +func newConsolePage() *consolePageState {
@@ -303,7 +339,11 @@ index 00000000..fab7ffd7
 +		afterFunc: func(d time.Duration, f func()) consoleTimer {
 +			return time.AfterFunc(d, f)
 +		},
-+		run: func(f func()) { go f() },
++		run:         func(f func()) { go f() },
++		wakeAction:  consoleWakeDefault,
++		wake:        performConsoleWake,
++		wakeBusy:    consoleWakeBusy,
++		wakeUnready: consoleWakeUnready,
 +	}
 +}
 +
@@ -391,6 +431,7 @@ index 00000000..fab7ffd7
 +
 +	previous := c.mode
 +	c.mode = mode
++	consoleLogger.Debug().Str("mode", mode).Str("previous", previous).Msg("mode set")
 +	c.stopRotationLocked()
 +	switch mode {
 +	case ConsolePageOff:
@@ -410,7 +451,13 @@ index 00000000..fab7ffd7
 +	if c.mode == ConsolePageOff || nativeInstance.UIGetCurrentScreen() != consoleHomeScreen {
 +		return
 +	}
-+	c.showLocked(c.now())
++	// A person opened the page: the screen of the computer is woken first,
++	// and the stills are taken after that.
++	now := c.now()
++	wake := c.mayWakeLocked(now)
++	if c.showLocked(now, wake) && wake {
++		c.startWakeLocked(now)
++	}
 +	c.armRotationLocked()
 +}
 +
@@ -419,7 +466,10 @@ index 00000000..fab7ffd7
 +func (c *consolePageState) touched() {
 +	c.mu.Lock()
 +	defer c.mu.Unlock()
-+	c.armRotationLocked()
++	// A person is at the display. The interval runs from their last touch,
++	// whatever page that touch leaves up.
++	c.startRotationLocked(true)
++	c.touchWakeLocked()
 +}
 +
 +func (c *consolePageState) backlightChanged() {
@@ -429,15 +479,20 @@ index 00000000..fab7ffd7
 +		return
 +	}
 +	if !consoleDisplayLit.Load() {
++		// The display does not rest on the console page: a dim display
++		// shows the main screen, and when it is lit again it starts there.
++		consoleLogger.Debug().Msg("the backlight is dim or off: no rotation, no still, back to the main screen")
 +		c.stopRotationLocked()
 +		c.endShowingLocked()
++		nativeInstance.SwitchToScreenIf(c.mainScreen(), []string{consoleScreen})
 +		return
 +	}
++	consoleLogger.Debug().Msg("the backlight is lit")
 +	now := c.now()
 +	c.armRotationLocked()
 +	if nativeInstance.UIGetCurrentScreen() == consoleScreen {
 +		c.beginShowingLocked(now)
-+		c.requestStillLocked(now)
++		c.requestStillLocked(now, false)
 +	}
 +}
 +
@@ -475,7 +530,7 @@ index 00000000..fab7ffd7
 +	}
 +	now := c.now()
 +	c.beginShowingLocked(now)
-+	c.requestStillLocked(now)
++	c.requestStillLocked(now, false)
 +}
 +
 +// nativeRestarted: the still was in the native process and is gone with it.
@@ -490,6 +545,9 @@ index 00000000..fab7ffd7
 +	c.stillForShowing = false
 +	c.agePending = false
 +	c.lastWake = time.Time{}
++	// The new process starts on its boot screen. The interval starts again,
++	// and the home page that comes up gets a whole one.
++	c.armRotationLocked()
 +}
 +
 +func (c *consolePageState) stopRotationLocked() {
@@ -501,10 +559,19 @@ index 00000000..fab7ffd7
 +}
 +
 +func (c *consolePageState) armRotationLocked() {
++	c.startRotationLocked(false)
++}
++
++// startRotationLocked starts the time of the page that is up. touched: a
++// touch started it, which is a call for each event of the touch panel, so
++// the display is not asked which screen is up.
++func (c *consolePageState) startRotationLocked(touched bool) {
 +	c.stopRotationLocked()
++	c.homeSeen = false
 +	if c.mode != ConsolePageRotate || !consoleDisplayLit.Load() {
 +		return
 +	}
++	c.homeSeen = touched || nativeInstance.UIGetCurrentScreen() == consoleHomeScreen
 +	generation := c.rotateGeneration
 +	c.rotateTimer = c.afterFunc(consoleRotateInterval, func() { c.rotate(generation) })
 +}
@@ -524,7 +591,8 @@ index 00000000..fab7ffd7
 +}
 +
 +// rotate moves from the home page to the console page or back. On any
-+// other screen it waits for the next interval.
++// other screen it waits for the next interval, and so it does on a home
++// page that was not up when the interval started.
 +func (c *consolePageState) rotate(generation uint64) {
 +	c.mu.Lock()
 +	defer c.mu.Unlock()
@@ -532,12 +600,20 @@ index 00000000..fab7ffd7
 +		return
 +	}
 +	now := c.now()
-+	switch nativeInstance.UIGetCurrentScreen() {
++	switch screen := nativeInstance.UIGetCurrentScreen(); screen {
 +	case consoleHomeScreen:
-+		c.showLocked(now)
++		if c.homeSeen {
++			consoleLogger.Debug().Msg("rotation: to the console page")
++			c.showLocked(now, false)
++		} else {
++			consoleLogger.Debug().Msg("rotation waits: the home page was not up for an interval")
++		}
 +	case consoleScreen:
++		consoleLogger.Debug().Msg("rotation: to the main screen")
 +		c.endShowingLocked()
 +		nativeInstance.SwitchToScreenIf(c.mainScreen(), []string{consoleScreen})
++	default:
++		consoleLogger.Debug().Str("screen", screen).Msg("rotation waits: another screen is up")
 +	}
 +	c.armRotationLocked()
 +}
@@ -555,17 +631,117 @@ index 00000000..fab7ffd7
 +	c.armAgeLocked()
 +}
 +
-+// showLocked brings the page up from the home page. The page has its texts
-+// before the switch; it asks for a still only when the switch has happened.
-+func (c *consolePageState) showLocked(now time.Time) {
++// showLocked brings the page up from the home page and says if it is up.
++// The page has its texts before the switch; it asks for a still only when
++// the switch has happened, and not with stillLater: the caller asks then.
++func (c *consolePageState) showLocked(now time.Time, stillLater bool) bool {
 +	c.beginShowingLocked(now)
 +	nativeInstance.SwitchToScreenIf(consoleScreen, []string{consoleHomeScreen})
-+	if nativeInstance.UIGetCurrentScreen() != consoleScreen {
++	if screen := nativeInstance.UIGetCurrentScreen(); screen != consoleScreen {
 +		// Another screen came up meanwhile and the switch did not happen.
++		consoleLogger.Debug().Str("screen", screen).Msg("the console page did not come up")
 +		c.endShowingLocked()
++		return false
++	}
++	if !stillLater {
++		c.requestStillLocked(now, false)
++	}
++	return true
++}
++
++// mayWakeLocked: the wake action may be done now.
++func (c *consolePageState) mayWakeLocked(now time.Time) bool {
++	if c.wakeAction == consoleWakeNone || c.mode == ConsolePageOff || !consoleDisplayLit.Load() {
++		return false
++	}
++	reason := ""
++	switch {
++	case !c.lastWakeAction.IsZero() && now.Sub(c.lastWakeAction) < consoleWakeActionInterval:
++		reason = "one was done a moment ago"
++	case c.wakeBusy() != "":
++		reason = c.wakeBusy()
++	default:
++		reason = c.wakeUnready(c.wakeAction)
++	}
++	if reason != "" {
++		consoleLogger.Debug().Str("reason", reason).Msg("no wake action")
++		return false
++	}
++	return true
++}
++
++// startWakeLocked does the wake action for the showing that is up, and asks
++// for a still when the screen had time to wake, and for one more after
++// that. Until the first the page keeps its last still, or says that it
++// waits: a still of now would show the blank screen, or no signal.
++func (c *consolePageState) startWakeLocked(now time.Time) {
++	action := c.wakeAction
++	c.lastWakeAction = now
++	consoleLogger.Debug().Uint64("showing", c.showing).Int("action", int(action)).Msg("wake action")
++	c.run(func() {
++		if err := c.wake(action); err != nil {
++			consoleLogger.Warn().Err(err).Int("action", int(action)).Msg("the wake action failed")
++		}
++	})
++
++	if c.view == consoleViewEmpty || c.view == consoleViewNoSignal {
++		c.view = consoleViewWaking
++	}
++	c.wanted = 0
++	c.agePending = false
++	c.renderLocked(now)
++	c.armAgeLocked()
++
++	c.stopWakeLocked()
++	generation, showing := c.wakeGeneration, c.showing
++	for _, wait := range []time.Duration{consoleWakeSettle, consoleWakeSettle + consoleWakeRefresh} {
++		c.wakeTimers = append(c.wakeTimers, c.afterFunc(wait, func() { c.wakeStill(generation, showing) }))
++	}
++}
++
++func (c *consolePageState) stopWakeLocked() {
++	c.wakeGeneration++
++	for _, timer := range c.wakeTimers {
++		timer.Stop()
++	}
++	c.wakeTimers = nil
++}
++
++// wakeStill asks for one of the stills after a wake action, for the showing
++// that the action was done for.
++func (c *consolePageState) wakeStill(generation, showing uint64) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if generation != c.wakeGeneration || showing != c.showing || !c.shownLocked(c.epoch) {
 +		return
 +	}
-+	c.requestStillLocked(now)
++	c.requestStillLocked(c.now(), true)
++}
++
++// touchWakeLocked: the display was touched. When the console page is still
++// up a moment later, the touch was on it and not a swipe away from it, and
++// the screen of the computer is woken. The display is not asked which
++// screen is up here: this runs for each event of the touch panel.
++func (c *consolePageState) touchWakeLocked() {
++	if c.wakeAction == consoleWakeNone || c.mode == ConsolePageOff || c.touchTimer != nil || !consoleDisplayLit.Load() {
++		return
++	}
++	if !c.lastWakeAction.IsZero() && c.now().Sub(c.lastWakeAction) < consoleWakeActionInterval {
++		return
++	}
++	c.touchTimer = c.afterFunc(consoleTouchSettle, c.touchSettled)
++}
++
++func (c *consolePageState) touchSettled() {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.touchTimer = nil
++	if !c.shownLocked(c.epoch) {
++		return
++	}
++	if now := c.now(); c.mayWakeLocked(now) {
++		c.startWakeLocked(now)
++	}
 +}
 +
 +// beginShowingLocked: the page comes up at now, or the backlight has lit it
@@ -577,10 +753,12 @@ index 00000000..fab7ffd7
 +	c.stillForShowing = false
 +	if osServicesOwnsVideo() {
 +		c.view = consoleViewUnavailable
-+	} else if c.view == consoleViewUnavailable {
++	} else if c.view == consoleViewUnavailable || c.view == consoleViewWaking {
 +		c.restoreStillLocked()
 +	}
 +	c.agePending = consoleDisplayLit.Load() && c.view != consoleViewUnavailable
++	consoleLogger.Debug().Uint64("showing", c.showing).Bool("lit", consoleDisplayLit.Load()).
++		Bool("os_services", c.view == consoleViewUnavailable).Msg("showing begins")
 +	c.renderLocked(now)
 +}
 +
@@ -591,16 +769,23 @@ index 00000000..fab7ffd7
 +	c.wanted = 0
 +	c.agePending = false
 +	c.stopAgeLocked()
++	c.stopWakeLocked()
++	if c.view == consoleViewWaking {
++		c.restoreStillLocked()
++	}
 +}
 +
-+// requestStillLocked asks for a still for the showing that is up.
-+func (c *consolePageState) requestStillLocked(now time.Time) {
++// requestStillLocked asks for a still for the showing that is up. forced:
++// it is a still after a wake action.
++func (c *consolePageState) requestStillLocked(now time.Time, forced bool) {
 +	if !consoleDisplayLit.Load() || osServicesOwnsVideo() {
 +		return
 +	}
 +	c.armAgeLocked()
 +	c.wanted = c.showing
 +	c.wantedAt = now
++	c.wantedForced = forced
++	consoleLogger.Debug().Uint64("showing", c.showing).Bool("after_wake_action", forced).Msg("still wanted")
 +	if c.working {
 +		return
 +	}
@@ -627,6 +812,10 @@ index 00000000..fab7ffd7
 +	showing uint64
 +	epoch   uint64
 +	shownAt time.Time
++	// forced: a still after a wake action. A person asked for it, so it
++	// starts the video also inside consoleWakeInterval. The wake action is
++	// done at most once in consoleWakeActionInterval, which bounds these.
++	forced bool
 +}
 +
 +type consoleCapture struct {
@@ -640,8 +829,9 @@ index 00000000..fab7ffd7
 +func (c *consolePageState) work() {
 +	for {
 +		c.mu.Lock()
-+		request := consoleRequest{showing: c.wanted, epoch: c.epoch, shownAt: c.wantedAt}
++		request := consoleRequest{showing: c.wanted, epoch: c.epoch, shownAt: c.wantedAt, forced: c.wantedForced}
 +		c.wanted = 0
++		c.wantedForced = false
 +		if request.showing == 0 {
 +			c.working = false
 +			c.mu.Unlock()
@@ -667,6 +857,7 @@ index 00000000..fab7ffd7
 +	// native process is another one: the result is for nobody. A still
 +	// that was made stays in the native process and never comes up.
 +	if !c.shownLocked(request.epoch) {
++		consoleLogger.Debug().Uint64("showing", request.showing).Msg("the page is not shown any more: the result is dropped")
 +		return
 +	}
 +	now := c.now()
@@ -679,9 +870,12 @@ index 00000000..fab7ffd7
 +	case result.still != nil:
 +		shown, err := nativeInstance.UIConsoleStillShow(result.still.ID)
 +		if err != nil || !shown {
-+			displayLogger.Warn().Err(err).Uint32("id", result.still.ID).Msg("console page: the still is gone")
++			consoleLogger.Warn().Err(err).Uint64("showing", request.showing).Uint32("id", result.still.ID).
++				Msg("the still is gone: a later one replaced it, or the native process started again")
 +			break
 +		}
++		consoleLogger.Debug().Uint64("showing", request.showing).Uint32("id", result.still.ID).Bool("for_this_showing", current).
++			Int("width", result.still.SourceWidth).Int("height", result.still.SourceHeight).Msg("still shown")
 +		c.view = consoleViewStill
 +		c.haveStill = true
 +		c.stillAt = now
@@ -691,9 +885,15 @@ index 00000000..fab7ffd7
 +		// it was not made for the showing that is up.
 +		c.stillForShowing = current
 +	case result.keep:
++		if c.view == consoleViewWaking {
++			// Nothing came of the wait, and nothing is known about the
++			// signal: the page shows what it has.
++			c.restoreStillLocked()
++		}
 +	default:
 +		// The video was started and no picture came. That is news for the
 +		// showing that is up, also when an earlier one asked.
++		consoleLogger.Debug().Uint64("showing", request.showing).Msg("no signal")
 +		c.view = result.view
 +	}
 +	if current {
@@ -706,17 +906,20 @@ index 00000000..fab7ffd7
 +	c.mu.Lock()
 +	current := c.currentLocked(request)
 +	c.mu.Unlock()
++	log := consoleLogger.With().Uint64("showing", request.showing).Logger()
 +	if !current || osServicesOwnsVideo() {
++		log.Debug().Bool("current", current).Msg("no still: the showing ended, or OS Services has the video")
 +		return consoleCapture{keep: true}
 +	}
 +
 +	// This starts nothing: a frame comes only while the video runs.
 +	still, err := nativeInstance.VideoConsoleStill(screenshotFrameTimeout)
 +	if err == nil {
++		log.Debug().Uint32("id", still.ID).Msg("frame taken from the running video, no video start")
 +		return consoleCapture{still: still}
 +	}
 +	if !errors.Is(err, native.ErrSnapshotNoFrame) {
-+		displayLogger.Warn().Err(err).Msg("console page: no still")
++		log.Warn().Err(err).Msg("the native process refused the still")
 +		return consoleCapture{keep: true}
 +	}
 +
@@ -727,18 +930,24 @@ index 00000000..fab7ffd7
 +	c.mu.Lock()
 +	if !c.currentLocked(request) {
 +		c.mu.Unlock()
++		log.Debug().Msg("no video start: the showing ended")
 +		return consoleCapture{keep: true}
 +	}
-+	if !c.lastWake.IsZero() && request.shownAt.Sub(c.lastWake) < consoleWakeInterval {
++	if !request.forced && !c.lastWake.IsZero() && request.shownAt.Sub(c.lastWake) < consoleWakeInterval {
++		since := request.shownAt.Sub(c.lastWake)
 +		c.mu.Unlock()
++		log.Debug().Dur("since_last_start", since).Dur("limit", consoleWakeInterval).
++			Msg("no video start: one start for a still in this time, the page keeps what it shows")
 +		return consoleCapture{keep: true}
 +	}
 +	release, ok := startVideoForStill()
 +	if !ok {
 +		// The video was not started: the next showing may try again.
 +		c.mu.Unlock()
++		log.Info().Msg("no video start: a viewer paused the video, or OS Services has it")
 +		return consoleCapture{keep: true}
 +	}
++	log.Debug().Msg("video started for a still")
 +	c.lastWake = request.shownAt
 +	// The last still stays up with its age while the capture starts.
 +	c.agePending = false
@@ -749,11 +958,13 @@ index 00000000..fab7ffd7
 +	release()
 +	switch {
 +	case err == nil:
++		log.Debug().Uint32("id", still.ID).Msg("frame taken after the video start, video released")
 +		return consoleCapture{still: still}
 +	case errors.Is(err, native.ErrSnapshotNoFrame):
++		log.Debug().Dur("waited", screenshotStartTimeout).Msg("no frame after the video start, video released")
 +		return consoleCapture{view: consoleViewNoSignal}
 +	}
-+	displayLogger.Warn().Err(err).Msg("console page: no still after the video start")
++	log.Warn().Err(err).Msg("the native process refused the still after the video start")
 +	return consoleCapture{keep: true}
 +}
 +
@@ -780,18 +991,19 @@ index 00000000..fab7ffd7
 +
 +func (c *consolePageState) renderLocked(now time.Time) {
 +	n := nativeInstance
-+	message := func(title, text string) {
++	message := func(title string) {
 +		n.UpdateLabelIfChanged("console_message_title", title)
-+		n.UpdateLabelIfChanged("console_message_text", text)
 +		_, _ = n.UIObjHide("console_image")
 +		_, _ = n.UIObjShow("console_message")
 +		n.UpdateLabelIfChanged("console_resolution", "")
 +	}
 +	switch c.view {
 +	case consoleViewNoSignal:
-+		message("No signal", "The computer is sending no picture")
++		message("No signal")
 +	case consoleViewUnavailable:
-+		message("Not available", "OS Services is using the video")
++		message("Not available")
++	case consoleViewWaking:
++		message("Waking...")
 +	case consoleViewStill:
 +		_, _ = n.UIObjHide("console_message")
 +		_, _ = n.UIObjShow("console_image")
@@ -805,10 +1017,10 @@ index 00000000..fab7ffd7
 +}
 diff --git a/console_page_enrollment_test.go b/console_page_enrollment_test.go
 new file mode 100644
-index 00000000..f70455d2
+index 00000000..b602ad3d
 --- /dev/null
 +++ b/console_page_enrollment_test.go
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,192 @@
 +package kvm
 +
 +import (
@@ -972,22 +1184,55 @@ index 00000000..f70455d2
 +	h.expectScreen(consoleScreen)
 +	h.expectEnrollmentCode("")
 +}
++
++// The enrollment ends while its page is up and the home page comes back. The rotation gives
++// that home page a whole interval: the console page does not replace it at once.
++func TestConsolePageGivesTheHomePageAfterAnEnrollmentAWholeInterval(t *testing.T) {
++	h := useConsolePageWithEnrollment(t, ConsolePageRotate)
++	h.native.running = true
++
++	h.advance(consoleRotateInterval - 2*time.Second)
++	h.startEnrollment()
++	h.expectScreen(cloudEnrollmentPage)
++
++	// The interval ends on the page of the code, and the next one starts there.
++	h.advance(2 * time.Second)
++	h.expectScreen(cloudEnrollmentPage)
++	h.advance(consoleRotateInterval - time.Second)
++	h.endEnrollment()
++	// The test has no network: the main screen is the page without one. The home page
++	// comes up right after it.
++	h.expectScreen("no_network_screen")
++	h.native.setScreen(consoleHomeScreen)
++
++	h.advance(time.Second)
++	h.expectScreen(consoleHomeScreen)
++	h.advance(consoleRotateInterval - time.Second)
++	h.expectScreen(consoleHomeScreen)
++	h.advance(time.Second)
++	h.expectScreen(consoleScreen)
++	h.expectCounts(1, 0, 0)
++}
 diff --git a/console_page_test.go b/console_page_test.go
 new file mode 100644
-index 00000000..a8691268
+index 00000000..c4854601
 --- /dev/null
 +++ b/console_page_test.go
-@@ -0,0 +1,1289 @@
+@@ -0,0 +1,1521 @@
 +package kvm
 +
 +import (
++	"bytes"
++	"errors"
 +	"path/filepath"
 +	"slices"
++	"strings"
 +	"sync"
 +	"testing"
 +	"time"
 +
 +	"github.com/jetkvm/kvm/internal/native"
++	"github.com/rs/zerolog"
 +)
 +
 +// consoleNative is the display and the capture as the console page sees
@@ -1014,6 +1259,8 @@ index 00000000..a8691268
 +	// it was told to.
 +	sleepSupported bool
 +	sleeps         int
++	// stillErr: the native process refuses the still with this error.
++	stillErr error
 +
 +	// The hooks run without the lock of this type, where the real calls
 +	// take time: a test changes the mode, the backlight, the screen or
@@ -1094,6 +1341,10 @@ index 00000000..a8691268
 +	}
 +
 +	n.mu.Lock()
++	if n.stillErr != nil {
++		defer n.mu.Unlock()
++		return nil, n.stillErr
++	}
 +	var still *native.ConsoleStill
 +	if n.running && n.signal {
 +		n.stills++
@@ -1343,10 +1594,9 @@ index 00000000..a8691268
 +	}
 +}
 +
-+func (h *consoleTest) expectMessage(title, text string) {
++func (h *consoleTest) expectMessage(title string) {
 +	h.t.Helper()
 +	h.expectLabel("console_message_title", title)
-+	h.expectLabel("console_message_text", text)
 +	h.expectLabel("console_resolution", "")
 +	h.expectLabel("console_age", "")
 +	h.native.mu.Lock()
@@ -1439,18 +1689,74 @@ index 00000000..a8691268
 +			h.expectScreen(consoleScreen)
 +			h.expectCounts(1, 0, 0)
 +
-+			// On the console page nothing is captured either.
++			// The display does not rest on the console page: it goes back
++			// to the home page, and nothing is captured.
++			h.advance(5 * time.Second)
 +			h.backlight(level)
++			h.expectScreen(consoleHomeScreen)
 +			h.advance(10 * time.Minute)
-+			h.expectScreen(consoleScreen)
++			h.expectScreen(consoleHomeScreen)
 +			h.expectCounts(1, 0, 0)
 +
-+			// The page is lit again: it takes a fresh still.
++			// Lit again it starts on the home page, with a whole interval.
 +			h.backlight(64)
++			h.expectScreen(consoleHomeScreen)
++			h.expectCounts(1, 0, 0)
++			h.advance(consoleRotateInterval - time.Second)
++			h.expectScreen(consoleHomeScreen)
++			h.advance(time.Second)
++			h.expectScreen(consoleScreen)
 +			h.expectCounts(2, 0, 0)
 +			h.expectLabel("console_age", "")
 +		})
 +	}
++}
++
++// In swipe mode too a display that dims leaves the console page, and it
++// stays on the home page when it is lit again.
++func TestConsolePageOpenedByASwipeGoesHomeWhenTheBacklightDims(t *testing.T) {
++	for name, level := range map[string]int{"dim": 32, "off": 0} {
++		t.Run(name, func(t *testing.T) {
++			h := useConsolePage(t, ConsolePageSwipe)
++			h.native.running = true
++			h.swipeRight()
++			h.expectScreen(consoleScreen)
++			h.expectCounts(1, 0, 0)
++
++			h.advance(time.Minute)
++			h.backlight(level)
++			h.expectScreen(consoleHomeScreen)
++
++			h.backlight(64)
++			h.advance(10 * time.Minute)
++			h.expectScreen(consoleHomeScreen)
++			h.expectCounts(1, 0, 0)
++
++			// The next swipe is a new showing with a new still.
++			h.swipeRight()
++			h.expectScreen(consoleScreen)
++			h.expectCounts(2, 0, 0)
++			h.expectLabel("console_age", "")
++		})
++	}
++}
++
++// The main screen is the page without a network when the network is down.
++func TestConsolePageGoesToTheMainScreenWhenTheBacklightDims(t *testing.T) {
++	h := useConsolePage(t, ConsolePageSwipe)
++	h.native.running = true
++	h.swipeRight()
++	h.page.mainScreen = func() string { return "no_network_screen" }
++	h.backlight(32)
++	h.expectScreen("no_network_screen")
++}
++
++// Another screen is left alone when the backlight dims.
++func TestConsolePageLeavesOtherScreensAloneWhenTheBacklightDims(t *testing.T) {
++	h := useConsolePage(t, ConsolePageRotate)
++	h.native.setScreen("menu_screen")
++	h.backlight(32)
++	h.expectScreen("menu_screen")
 +}
 +
 +func TestConsolePageDoesNothingOnADimDisplay(t *testing.T) {
@@ -1600,7 +1906,7 @@ index 00000000..a8691268
 +
 +	h.swipeRight()
 +	h.expectScreen(consoleScreen)
-+	h.expectMessage("No signal", "The computer is sending no picture")
++	h.expectMessage("No signal")
 +	// The video was started for the try and is released.
 +	h.expectCounts(0, 1, 1)
 +
@@ -1609,7 +1915,7 @@ index 00000000..a8691268
 +	h.advance(10 * time.Second)
 +	h.swipeRight()
 +	h.expectCounts(0, 1, 1)
-+	h.expectMessage("No signal", "The computer is sending no picture")
++	h.expectMessage("No signal")
 +
 +	// The picture is back.
 +	h.native.signal = true
@@ -1633,7 +1939,7 @@ index 00000000..a8691268
 +	osServices.video.owned.Store(true)
 +	h.swipeRight()
 +	h.expectScreen(consoleScreen)
-+	h.expectMessage("Not available", "OS Services is using the video")
++	h.expectMessage("Not available")
 +	// It asks the capture for nothing meanwhile.
 +	h.expectCounts(1, 0, 0)
 +	if len(h.native.asks) != 1 {
@@ -1746,7 +2052,7 @@ index 00000000..a8691268
 +	h.advance(time.Second)
 +	h.swipeRight()
 +	h.expectCounts(1, 2, 2)
-+	h.expectMessage("No signal", "The computer is sending no picture")
++	h.expectMessage("No signal")
 +}
 +
 +func TestConsolePageSetting(t *testing.T) {
@@ -1937,7 +2243,9 @@ index 00000000..a8691268
 +	}
 +}
 +
-+func TestConsolePageTakesAStillWhenTheBacklightLightsItAgain(t *testing.T) {
++// The backlight dims while the frame is on its way: the page is left, and
++// the frame comes into no picture, also when the display is lit again.
++func TestConsolePageDropsTheStillWhenTheBacklightDimsDuringTheCapture(t *testing.T) {
 +	h := useConsolePage(t, ConsolePageSwipe)
 +	h.native.running = true
 +	h.native.duringStill = func(call int) {
@@ -1947,9 +2255,30 @@ index 00000000..a8691268
 +	}
 +	h.swipeRight()
 +	h.expectShown(0)
++	h.expectScreen(consoleHomeScreen)
 +
 +	h.backlight(64)
-+	h.expectCounts(2, 0, 0)
++	h.advance(time.Minute)
++	h.expectShown(0)
++	h.expectScreen(consoleHomeScreen)
++	if asks := h.asks(); asks != 1 {
++		t.Fatalf("the page asked for %d stills, want 1", asks)
++	}
++}
++
++// A page that is up on a display that is lit again takes a still. The page
++// leaves when the display dims, so this is a page that came up while dim.
++func TestConsolePageTakesAStillWhenTheBacklightLightsItAgain(t *testing.T) {
++	h := useConsolePage(t, ConsolePageSwipe)
++	h.native.running = true
++	h.backlight(32)
++	h.page.open()
++	h.drain()
++	h.expectScreen(consoleScreen)
++	h.expectShown(0)
++
++	h.backlight(64)
++	h.expectCounts(1, 0, 0)
 +	h.expectShown(1)
 +	h.expectPicture()
 +	h.expectLabel("console_age", "")
@@ -2044,9 +2373,9 @@ index 00000000..a8691268
 +
 +	// OS Services takes the video while the picture is up.
 +	h.ownVideo(true)
-+	h.expectMessage("Not available", "OS Services is using the video")
++	h.expectMessage("Not available")
 +	h.advance(time.Minute)
-+	h.expectMessage("Not available", "OS Services is using the video")
++	h.expectMessage("Not available")
 +	h.expectCounts(1, 0, 0)
 +
 +	// It gives the video back: the last still is up with its age, and a
@@ -2067,7 +2396,7 @@ index 00000000..a8691268
 +	h.native.running = true
 +	h.ownVideo(true)
 +	h.swipeRight()
-+	h.expectMessage("Not available", "OS Services is using the video")
++	h.expectMessage("Not available")
 +
 +	h.ownVideo(false)
 +	h.advance(hardwareCaptureRestartDelay)
@@ -2080,7 +2409,7 @@ index 00000000..a8691268
 +	h.ownVideo(true)
 +	h.advance(time.Minute)
 +	h.expectCounts(1, 0, 0)
-+	h.expectMessage("Not available", "OS Services is using the video")
++	h.expectMessage("Not available")
 +}
 +
 +func TestConsolePageADeniedVideoStartUsesNoWakeInterval(t *testing.T) {
@@ -2267,6 +2596,811 @@ index 00000000..a8691268
 +		t.Fatalf("a sleep is due at %v after a still, with the sleep turned off", at)
 +	}
 +}
++
++// After a start the display is on the boot screen, and the home page comes
++// up when the network does. The rotation must not replace a home page that
++// has just appeared: the console page was seen before the home page.
++func TestConsolePageRotationGivesALateHomePageAWholeInterval(t *testing.T) {
++	h := useConsolePage(t, ConsolePageOff)
++	h.native.running = true
++	h.native.setScreen("boot_screen")
++	h.backlight(0)
++
++	// The start: the mode of the config, then the backlight.
++	h.page.setMode(ConsolePageRotate)
++	h.backlight(64)
++
++	// The home page comes up a second before the first interval ends.
++	h.advance(consoleRotateInterval - time.Second)
++	h.native.setScreen(consoleHomeScreen)
++	h.advance(time.Second)
++	h.expectScreen(consoleHomeScreen)
++	h.expectCounts(0, 0, 0)
++
++	// It has a whole interval, then the rotation is as always.
++	h.advance(consoleRotateInterval - time.Second)
++	h.expectScreen(consoleHomeScreen)
++	h.advance(time.Second)
++	h.expectScreen(consoleScreen)
++	h.advance(consoleRotateInterval)
++	h.expectScreen(consoleHomeScreen)
++	h.advance(consoleRotateInterval)
++	h.expectScreen(consoleScreen)
++}
++
++// A native process that starts again shows its boot screen, then the home
++// page. The time of the rotation that ran before must not bring the console
++// page up on that new home page at once.
++func TestConsolePageRotationStartsAgainWhenTheNativeProcessRestarts(t *testing.T) {
++	h := useConsolePage(t, ConsolePageRotate)
++	h.native.running = true
++
++	h.advance(10 * time.Second)
++	h.native.setScreen("boot_screen")
++	h.page.nativeRestarted()
++	h.advance(4 * time.Second)
++	h.native.setScreen(consoleHomeScreen)
++
++	// The old interval would end here.
++	h.advance(time.Second)
++	h.expectScreen(consoleHomeScreen)
++
++	// The new one ends on a home page that was not up when it started.
++	h.advance(10 * time.Second)
++	h.expectScreen(consoleHomeScreen)
++	h.advance(consoleRotateInterval - time.Second)
++	h.expectScreen(consoleHomeScreen)
++	h.advance(time.Second)
++	h.expectScreen(consoleScreen)
++}
++
++// A touch that leaves the home page up starts a whole interval for it.
++func TestConsolePageRotationAfterATouchWaitsOneInterval(t *testing.T) {
++	h := useConsolePage(t, ConsolePageRotate)
++	h.native.running = true
++	h.native.setScreen("menu_screen")
++
++	h.advance(20 * time.Second)
++	// The swipe back to the home page: the touch comes first.
++	h.page.touched()
++	h.native.setScreen(consoleHomeScreen)
++	h.advance(consoleRotateInterval - time.Second)
++	h.expectScreen(consoleHomeScreen)
++	h.advance(time.Second)
++	h.expectScreen(consoleScreen)
++}
++
++// consoleLog takes the log of the console page for a test.
++func consoleLog(t *testing.T) *bytes.Buffer {
++	t.Helper()
++	var out bytes.Buffer
++	original := consoleLogger
++	logger := zerolog.New(&out)
++	consoleLogger = &logger
++	t.Cleanup(func() { consoleLogger = original })
++	return &out
++}
++
++func expectLogged(t *testing.T, out *bytes.Buffer, want ...string) {
++	t.Helper()
++	for _, line := range want {
++		if !strings.Contains(out.String(), line) {
++			t.Fatalf("the log has no %q:\n%s", line, out.String())
++		}
++	}
++}
++
++// A tester reads from the log what the page did: one video start in the
++// interval, and none against a viewer that paused the video.
++func TestConsolePageLogsItsVideoStarts(t *testing.T) {
++	out := consoleLog(t)
++	h := useConsolePage(t, ConsolePageSwipe)
++
++	h.swipeRight()
++	h.expectCounts(1, 1, 1)
++	expectLogged(t, out,
++		`"level":"debug","showing":1,"lit":true,"os_services":false,"message":"showing begins"`,
++		`"level":"debug","showing":1,"message":"video started for a still"`,
++		`"message":"frame taken after the video start, video released"`,
++		`"for_this_showing":true,"width":1920,"height":1080,"message":"still shown"`)
++
++	out.Reset()
++	h.swipeLeft()
++	h.advance(20 * time.Second)
++	h.swipeRight()
++	h.expectCounts(1, 1, 1)
++	expectLogged(t, out, `"since_last_start":20000,"limit":30000,"message":"no video start: one start for a still in this time, the page keeps what it shows"`)
++	if strings.Contains(out.String(), "video started for a still") {
++		t.Fatalf("the log says that the video was started inside the interval:\n%s", out.String())
++	}
++
++	out.Reset()
++	h.swipeLeft()
++	videoPauseMu.Lock()
++	videoPausedBy, videoPauseForHiddenTab = &Session{}, false
++	videoPauseMu.Unlock()
++	t.Cleanup(func() {
++		videoPauseMu.Lock()
++		videoPausedBy = nil
++		videoPauseMu.Unlock()
++	})
++	h.advance(time.Minute)
++	h.swipeRight()
++	h.expectCounts(1, 1, 1)
++	expectLogged(t, out, `"level":"info","showing":3,"message":"no video start: a viewer paused the video, or OS Services has it"`)
++}
++
++func TestConsolePageLogsARefusedStillAsAWarning(t *testing.T) {
++	out := consoleLog(t)
++	h := useConsolePage(t, ConsolePageSwipe)
++	h.native.running = true
++	h.native.stillErr = errors.New("the frame has no usable size")
++
++	h.swipeRight()
++	h.expectShown(0)
++	expectLogged(t, out, `"level":"warn","showing":1,"error":"the frame has no usable size","message":"the native process refused the still"`)
++}
+diff --git a/console_page_wake.go b/console_page_wake.go
+new file mode 100644
+index 00000000..c7cf78e3
+--- /dev/null
++++ b/console_page_wake.go
+@@ -0,0 +1,146 @@
++package kvm
++
++import (
++	"errors"
++	"time"
++
++	"github.com/jetkvm/kvm/internal/usbgadget"
++)
++
++// A computer that has blanked its screen sends a black picture or none, and
++// a still of that says nothing. When a person opens the console page, or
++// touches it, the page does one small thing to wake the screen and takes
++// its stills after that. The rotation never does.
++
++// consoleWakeAction is what the page does to wake the screen.
++type consoleWakeAction int
++
++const (
++	consoleWakeNone consoleWakeAction = iota
++	// consoleWakeMouse moves the pointer a little and back.
++	consoleWakeMouse
++	// consoleWakeKey presses and releases the Escape key.
++	consoleWakeKey
++)
++
++// consoleWakeDefault is the action in use. There is no setting for it.
++const consoleWakeDefault = consoleWakeKey
++
++const (
++	// consoleWakeKeyCode is the Escape key in the USB HID keyboard page.
++	consoleWakeKeyCode byte = 0x29
++	// consoleWakeKeyHold is the time between the press and the release.
++	consoleWakeKeyHold = 50 * time.Millisecond
++	// consoleWakeReleaseTries: a release that failed is sent again.
++	consoleWakeReleaseTries = 3
++	// consoleWakeMouseStep is how far the pointer moves, and moves back.
++	consoleWakeMouseStep int8 = 2
++
++	// consoleWakeSettle is the time from the wake action to the first
++	// still: a monitor that wakes needs a moment to have a picture.
++	consoleWakeSettle = 1500 * time.Millisecond
++	// consoleWakeRefresh is the time from the first still to the second,
++	// for a screen that was not ready at the first.
++	consoleWakeRefresh = 2 * time.Second
++	// consoleWakeActionInterval: at most one wake action in this time, so
++	// touches do not fill the computer with input, and at most two video
++	// starts in this time come from it.
++	consoleWakeActionInterval = 10 * time.Second
++	// consoleTouchSettle is the time from a touch on the page to its wake
++	// action. A swipe that leaves the page is a touch on it too, and by
++	// then the page is gone.
++	consoleTouchSettle = 500 * time.Millisecond
++)
++
++// Tests replace these.
++var (
++	// consoleWakeKeypress is the path of a key press of a web session.
++	consoleWakeKeypress  = rpcKeypressReport
++	consoleWakeMoveMouse = moveMouse
++	consoleWakeSleep     = time.Sleep
++	consoleVNCViewers    = vncViewers
++)
++
++// performConsoleWake is the one place that does the wake action.
++func performConsoleWake(action consoleWakeAction) error {
++	switch action {
++	case consoleWakeMouse:
++		// The way back is made also when the way out failed.
++		out := consoleWakeMoveMouse(consoleWakeMouseStep, consoleWakeMouseStep)
++		back := consoleWakeMoveMouse(-consoleWakeMouseStep, -consoleWakeMouseStep)
++		return errors.Join(out, back)
++	case consoleWakeKey:
++		return consoleWakeTapKey(consoleWakeKeyCode)
++	}
++	return nil
++}
++
++// consoleWakeTapKey presses the key and releases it. The release is sent
++// whatever happened to the press, and again when it failed, so the key is
++// not left down. The USB gadget releases a key by itself as well when no
++// report for it follows in 100 ms.
++func consoleWakeTapKey(key byte) (err error) {
++	defer func() {
++		var released error
++		for range consoleWakeReleaseTries {
++			if released = consoleWakeKeypress(key, false); released == nil {
++				break
++			}
++		}
++		err = errors.Join(err, released)
++	}()
++	if err := consoleWakeKeypress(key, true); err != nil {
++		return err
++	}
++	consoleWakeSleep(consoleWakeKeyHold)
++	return nil
++}
++
++// consoleWakeBusy says why the computer must be left alone: someone works
++// on it through this device, and input under their hands is not wanted.
++// Empty means nobody does.
++func consoleWakeBusy() string {
++	switch {
++	case getActiveSessions() > 0 || currentSession != nil:
++		return "a session is connected"
++	case consoleVNCViewers() > 0:
++		return "a VNC viewer is connected"
++	case osServicesOwnsVideo():
++		return "OS Services has the video"
++	}
++	return ""
++}
++
++// consoleWakeUSB is the USB side of the wake action.
++type consoleWakeUSB interface {
++	GetUsbState() string
++	IsBusSuspended() bool
++	HasKeyboard() bool
++}
++
++// consoleWakeUnready says why the action cannot reach the computer. Empty
++// means it can.
++func consoleWakeUnready(action consoleWakeAction) string {
++	if gadget == nil {
++		return "no USB gadget"
++	}
++	mouse := config != nil && config.UsbDevices != nil && (config.UsbDevices.RelativeMouse || config.UsbDevices.AbsoluteMouse)
++	return consoleWakeUnreadyOn(gadget, action, mouse)
++}
++
++func consoleWakeUnreadyOn(usb consoleWakeUSB, action consoleWakeAction, mouse bool) string {
++	switch {
++	case usb.GetUsbState() != usbgadget.USBStateConfigured:
++		// Not attached, or the computer has not set the device up yet.
++		return "USB is not configured by the computer"
++	case usb.IsBusSuspended():
++		// A report would time out, or wake a computer that sleeps. The
++		// page wakes a screen, not a computer.
++		return "the computer has suspended the USB bus"
++	case action == consoleWakeKey && !usb.HasKeyboard():
++		return "the USB keyboard is turned off"
++	case action == consoleWakeMouse && !mouse:
++		return "the USB mouse is turned off"
++	}
++	return ""
++}
+diff --git a/console_page_wake_test.go b/console_page_wake_test.go
+new file mode 100644
+index 00000000..9db95e15
+--- /dev/null
++++ b/console_page_wake_test.go
+@@ -0,0 +1,503 @@
++package kvm
++
++import (
++	"errors"
++	"fmt"
++	"slices"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/jetkvm/kvm/internal/usbgadget"
++)
++
++// consoleWakeTest lets the page wake the screen of the computer, and counts
++// how often it does.
++type consoleWakeTest struct {
++	*consoleTest
++	actions []consoleWakeAction
++	busy    string
++	unready string
++}
++
++func useConsoleWake(t *testing.T, mode string) *consoleWakeTest {
++	t.Helper()
++	w := &consoleWakeTest{consoleTest: useConsolePage(t, mode)}
++	w.page.wake = func(action consoleWakeAction) error {
++		w.actions = append(w.actions, action)
++		return nil
++	}
++	w.page.wakeBusy = func() string { return w.busy }
++	w.page.wakeUnready = func(consoleWakeAction) string { return w.unready }
++	return w
++}
++
++func (w *consoleWakeTest) expectActions(want int) {
++	w.t.Helper()
++	w.drain()
++	if len(w.actions) != want {
++		w.t.Fatalf("%d wake actions, want %d", len(w.actions), want)
++	}
++	for _, action := range w.actions {
++		if action != consoleWakeKey {
++			w.t.Fatalf("the wake action was %d, want the key", action)
++		}
++	}
++}
++
++// touch is a touch on the page that is up.
++func (w *consoleWakeTest) touch() {
++	w.page.touched()
++	w.drain()
++}
++
++func TestConsolePageWakesTheScreenWhenAPersonOpensIt(t *testing.T) {
++	w := useConsoleWake(t, ConsolePageSwipe)
++
++	w.swipeRight()
++	w.expectScreen(consoleScreen)
++	w.expectActions(1)
++	// No still of the screen that is still blank, and no "No signal".
++	if asks := w.asks(); asks != 0 {
++		t.Fatalf("the page asked for %d stills before the screen had time to wake", asks)
++	}
++	w.expectMessage("Waking...")
++
++	// The first still when the screen had time to wake.
++	w.advance(consoleWakeSettle - time.Millisecond)
++	w.expectCounts(0, 0, 0)
++	w.advance(time.Millisecond)
++	w.expectCounts(1, 1, 1)
++	w.expectPicture()
++	w.expectLabel("console_age", "")
++
++	// One more, for a screen that was not ready at the first.
++	w.advance(consoleWakeRefresh - time.Millisecond)
++	w.expectCounts(1, 1, 1)
++	w.advance(time.Millisecond)
++	w.expectCounts(2, 2, 2)
++	w.expectPicture()
++
++	// And no third.
++	w.advance(time.Minute)
++	w.expectCounts(2, 2, 2)
++	w.expectActions(1)
++}
++
++func TestConsolePageWakesTheScreenWhenAPersonTouchesIt(t *testing.T) {
++	w := useConsoleWake(t, ConsolePageSwipe)
++	w.native.running = true
++	w.swipeRight()
++	w.advance(2 * time.Minute)
++	w.expectActions(1)
++	w.expectCounts(2, 0, 0)
++
++	// The touch is on the page when the page is still up a moment later.
++	w.touch()
++	w.expectActions(1)
++	w.advance(consoleTouchSettle)
++	w.expectActions(2)
++	// The last still stays up, with its age, until the new one.
++	w.expectPicture()
++	w.expectLabel("console_age", "1 min ago")
++	w.expectCounts(2, 0, 0)
++
++	w.advance(consoleWakeSettle)
++	w.expectCounts(3, 0, 0)
++	w.advance(consoleWakeRefresh)
++	w.expectCounts(4, 0, 0)
++	w.advance(time.Minute)
++	w.expectCounts(4, 0, 0)
++	w.expectActions(2)
++}
++
++func TestConsolePageASwipeAwayWakesNothing(t *testing.T) {
++	w := useConsoleWake(t, ConsolePageSwipe)
++	w.native.running = true
++	w.swipeRight()
++	w.advance(time.Minute)
++	w.expectActions(1)
++
++	// The swipe to the left is a touch on the page, and then it is gone.
++	w.swipeLeft()
++	w.advance(time.Minute)
++	w.expectActions(1)
++	w.expectCounts(2, 0, 0)
++
++	// A touch on the home page wakes nothing either.
++	w.touch()
++	w.advance(time.Minute)
++	w.expectActions(1)
++}
++
++func TestConsolePageRotationNeverWakesTheScreen(t *testing.T) {
++	w := useConsoleWake(t, ConsolePageRotate)
++
++	for range 6 {
++		w.advance(consoleRotateInterval)
++	}
++	w.expectScreen(consoleHomeScreen)
++	w.expectActions(0)
++	// The rotation took its stills as always, one video start for each.
++	w.expectCounts(3, 3, 3)
++}
++
++// Without the wake action the page does what it did before: its still at
++// once.
++func TestConsolePageWakesNoScreenItMustLeaveAlone(t *testing.T) {
++	for name, set := range map[string]func(w *consoleWakeTest){
++		"a session is connected":       func(w *consoleWakeTest) { w.busy = "a session is connected" },
++		"USB is not configured":        func(w *consoleWakeTest) { w.unready = "USB is not configured by the computer" },
++		"the action is none":           func(w *consoleWakeTest) { w.page.wakeAction = consoleWakeNone },
++		"the backlight is not lit yet": func(w *consoleWakeTest) { consoleDisplayLit.Store(false) },
++	} {
++		t.Run(name, func(t *testing.T) {
++			w := useConsoleWake(t, ConsolePageSwipe)
++			w.native.running = true
++			set(w)
++
++			w.swipeRight()
++			w.expectScreen(consoleScreen)
++			w.expectActions(0)
++			consoleDisplayLit.Store(true)
++			w.touch()
++			w.advance(consoleTouchSettle)
++			if name != "the backlight is not lit yet" {
++				w.expectActions(0)
++				w.expectCounts(1, 0, 0)
++				w.expectPicture()
++			}
++		})
++	}
++}
++
++func TestConsolePageOffWakesNothing(t *testing.T) {
++	w := useConsoleWake(t, ConsolePageOff)
++	w.swipeRight()
++	w.touch()
++	// The page is up against the mode, as if the display were asked from
++	// elsewhere: a touch still wakes nothing.
++	w.native.setScreen(consoleScreen)
++	w.touch()
++	w.advance(time.Minute)
++	w.expectActions(0)
++	w.expectCounts(0, 0, 0)
++}
++
++func TestConsolePageWakesTheScreenAtMostOnceInTheInterval(t *testing.T) {
++	w := useConsoleWake(t, ConsolePageSwipe)
++	w.native.running = true
++	w.swipeRight()
++	w.expectActions(1)
++
++	// Touches, and a swipe away and back, inside the interval.
++	for range 20 {
++		w.advance(400 * time.Millisecond)
++		w.touch()
++	}
++	w.swipeLeft()
++	w.swipeRight()
++	w.expectActions(1)
++
++	// The page that was opened again without the action has its still at
++	// once, as a page always had.
++	w.expectScreen(consoleScreen)
++	w.expectPicture()
++
++	w.advance(consoleWakeActionInterval)
++	w.touch()
++	w.advance(consoleTouchSettle)
++	w.expectActions(2)
++}
++
++// A person asked: the two stills are taken also when a showing of the
++// rotation has just used the one video start of its interval. The wake
++// action is done at most once in its own interval, which bounds them.
++func TestConsolePageStillsAfterAWakeActionAreNotHeldBackByTheWakeLimit(t *testing.T) {
++	w := useConsoleWake(t, ConsolePageRotate)
++
++	w.advance(consoleRotateInterval)
++	w.expectScreen(consoleScreen)
++	w.expectCounts(1, 1, 1)
++
++	w.advance(5 * time.Second)
++	w.touch()
++	w.advance(consoleTouchSettle)
++	w.expectActions(1)
++	w.advance(consoleWakeSettle)
++	w.expectCounts(2, 2, 2)
++	w.advance(consoleWakeRefresh)
++	w.expectCounts(3, 3, 3)
++
++	// More touches inside the interval of the action start nothing.
++	for range 10 {
++		w.advance(500 * time.Millisecond)
++		w.touch()
++	}
++	w.expectActions(1)
++	w.expectCounts(3, 3, 3)
++}
++
++func TestConsolePageShowsNoSignalOnlyAfterTheWait(t *testing.T) {
++	w := useConsoleWake(t, ConsolePageSwipe)
++	w.native.signal = false
++
++	w.swipeRight()
++	w.expectMessage("Waking...")
++	w.advance(consoleWakeSettle - time.Millisecond)
++	w.expectMessage("Waking...")
++	w.advance(time.Millisecond)
++	w.expectMessage("No signal")
++
++	// The screen wakes late: the second still has it.
++	w.native.signal = true
++	w.advance(consoleWakeRefresh)
++	w.expectPicture()
++
++	// A touch on a page that says "No signal" does not say it again
++	// before the wait is over.
++	w.native.signal = false
++	w.swipeLeft()
++	w.advance(time.Minute)
++	w.swipeRight()
++	w.advance(consoleWakeSettle + consoleWakeRefresh)
++	w.expectMessage("No signal")
++	w.advance(time.Minute)
++	w.touch()
++	w.advance(consoleTouchSettle)
++	w.expectMessage("Waking...")
++}
++
++// The stills after the wake action are for the showing that it was done
++// for, on a lit display.
++func TestConsolePageStillsAfterAWakeActionKeepTheRulesOfTheShowing(t *testing.T) {
++	for name, leave := range map[string]func(w *consoleWakeTest){
++		"the page was left":   func(w *consoleWakeTest) { w.swipeLeft() },
++		"the backlight dims":  func(w *consoleWakeTest) { w.backlight(32) },
++		"the mode goes off":   func(w *consoleWakeTest) { w.page.setMode(ConsolePageOff) },
++		"the native restarts": func(w *consoleWakeTest) { w.page.nativeRestarted() },
++	} {
++		t.Run(name, func(t *testing.T) {
++			w := useConsoleWake(t, ConsolePageSwipe)
++			w.swipeRight()
++			w.expectActions(1)
++			w.advance(time.Second)
++			leave(w)
++			w.advance(time.Minute)
++			w.expectCounts(0, 0, 0)
++			if asks := w.asks(); asks != 0 {
++				t.Fatalf("the page asked for %d stills", asks)
++			}
++		})
++	}
++}
++
++// A video start that is refused leaves the page with what it had, not with
++// the text of the wait.
++func TestConsolePageStopsWaitingWhenTheVideoIsNotStarted(t *testing.T) {
++	w := useConsoleWake(t, ConsolePageSwipe)
++	videoPauseMu.Lock()
++	videoPausedBy, videoPauseForHiddenTab = &Session{}, false
++	videoPauseMu.Unlock()
++	t.Cleanup(func() {
++		videoPauseMu.Lock()
++		videoPausedBy = nil
++		videoPauseMu.Unlock()
++	})
++
++	w.swipeRight()
++	w.expectMessage("Waking...")
++	w.advance(consoleWakeSettle)
++	w.expectCounts(0, 0, 0)
++	w.native.mu.Lock()
++	defer w.native.mu.Unlock()
++	if !w.native.hidden["console_message"] {
++		t.Fatal("the page still says that it waits")
++	}
++}
++
++func useConsoleWakeKeys(t *testing.T, report func(key byte, press bool) error) *[]string {
++	t.Helper()
++	var events []string
++	originalKey, originalMouse, originalSleep := consoleWakeKeypress, consoleWakeMoveMouse, consoleWakeSleep
++	consoleWakeKeypress = func(key byte, press bool) error {
++		events = append(events, fmt.Sprintf("key %#x %v", key, press))
++		return report(key, press)
++	}
++	consoleWakeMoveMouse = func(dx, dy int8) error {
++		events = append(events, fmt.Sprintf("mouse %d %d", dx, dy))
++		return nil
++	}
++	consoleWakeSleep = func(d time.Duration) { events = append(events, "hold "+d.String()) }
++	t.Cleanup(func() {
++		consoleWakeKeypress, consoleWakeMoveMouse, consoleWakeSleep = originalKey, originalMouse, originalSleep
++	})
++	return &events
++}
++
++func TestConsoleWakeActionIsOneEscapePressAndRelease(t *testing.T) {
++	events := useConsoleWakeKeys(t, func(byte, bool) error { return nil })
++	if consoleWakeDefault != consoleWakeKey {
++		t.Fatalf("the wake action in use is %d, want the key", consoleWakeDefault)
++	}
++	if err := performConsoleWake(consoleWakeDefault); err != nil {
++		t.Fatal(err)
++	}
++	if want := []string{"key 0x29 true", "hold 50ms", "key 0x29 false"}; !slices.Equal(*events, want) {
++		t.Fatalf("the wake action did %v, want %v", *events, want)
++	}
++}
++
++func TestConsoleWakeActionNoneDoesNothingAndMouseSendsNoKey(t *testing.T) {
++	events := useConsoleWakeKeys(t, func(byte, bool) error { return nil })
++	if err := performConsoleWake(consoleWakeNone); err != nil || len(*events) != 0 {
++		t.Fatalf("no action did %v (%v)", *events, err)
++	}
++	if err := performConsoleWake(consoleWakeMouse); err != nil {
++		t.Fatal(err)
++	}
++	if want := []string{"mouse 2 2", "mouse -2 -2"}; !slices.Equal(*events, want) {
++		t.Fatalf("the mouse action did %v, want %v", *events, want)
++	}
++}
++
++// Whatever fails, the release is sent: the key is not left down.
++func TestConsoleWakeKeyIsReleasedWhateverFails(t *testing.T) {
++	t.Run("the press fails", func(t *testing.T) {
++		events := useConsoleWakeKeys(t, func(_ byte, press bool) error {
++			if press {
++				return errors.New("write failed")
++			}
++			return nil
++		})
++		if err := performConsoleWake(consoleWakeKey); err == nil {
++			t.Fatal("no error for a press that failed")
++		}
++		if want := []string{"key 0x29 true", "key 0x29 false"}; !slices.Equal(*events, want) {
++			t.Fatalf("the wake action did %v, want %v", *events, want)
++		}
++	})
++	t.Run("the release fails twice", func(t *testing.T) {
++		releases := 0
++		events := useConsoleWakeKeys(t, func(_ byte, press bool) error {
++			if press {
++				return nil
++			}
++			releases++
++			if releases < 3 {
++				return errors.New("write failed")
++			}
++			return nil
++		})
++		if err := performConsoleWake(consoleWakeKey); err != nil {
++			t.Fatalf("the release went through at the third try: %v", err)
++		}
++		if want := []string{"key 0x29 true", "hold 50ms", "key 0x29 false", "key 0x29 false", "key 0x29 false"}; !slices.Equal(*events, want) {
++			t.Fatalf("the wake action did %v, want %v", *events, want)
++		}
++	})
++	t.Run("the release always fails", func(t *testing.T) {
++		events := useConsoleWakeKeys(t, func(_ byte, press bool) error {
++			if press {
++				return nil
++			}
++			return errors.New("write failed")
++		})
++		if err := performConsoleWake(consoleWakeKey); err == nil {
++			t.Fatal("no error for a release that failed")
++		}
++		if got := strings.Count(strings.Join(*events, ";"), "key 0x29 false"); got != consoleWakeReleaseTries {
++			t.Fatalf("%d releases were sent, want %d", got, consoleWakeReleaseTries)
++		}
++	})
++	t.Run("the hold panics", func(t *testing.T) {
++		events := useConsoleWakeKeys(t, func(byte, bool) error { return nil })
++		consoleWakeSleep = func(time.Duration) { panic("stopped") }
++		func() {
++			defer func() { _ = recover() }()
++			_ = performConsoleWake(consoleWakeKey)
++		}()
++		if want := []string{"key 0x29 true", "key 0x29 false"}; !slices.Equal(*events, want) {
++			t.Fatalf("the wake action did %v, want %v", *events, want)
++		}
++	})
++}
++
++type consoleWakeUSBState struct {
++	state     string
++	suspended bool
++	keyboard  bool
++}
++
++func (u consoleWakeUSBState) GetUsbState() string  { return u.state }
++func (u consoleWakeUSBState) IsBusSuspended() bool { return u.suspended }
++func (u consoleWakeUSBState) HasKeyboard() bool    { return u.keyboard }
++
++func TestConsoleWakeActionNeedsAConfiguredUSBDevice(t *testing.T) {
++	ready := consoleWakeUSBState{state: usbgadget.USBStateConfigured, keyboard: true}
++	for name, tc := range map[string]struct {
++		usb    consoleWakeUSBState
++		action consoleWakeAction
++		mouse  bool
++		ready  bool
++	}{
++		"configured, keyboard on":          {usb: ready, action: consoleWakeKey, ready: true},
++		"not attached":                     {usb: consoleWakeUSBState{state: usbgadget.USBStateNotAttached, keyboard: true}, action: consoleWakeKey},
++		"the computer has not set it up":   {usb: consoleWakeUSBState{state: usbgadget.USBStateDefault, keyboard: true}, action: consoleWakeKey},
++		"the bus is suspended":             {usb: consoleWakeUSBState{state: usbgadget.USBStateConfigured, suspended: true, keyboard: true}, action: consoleWakeKey},
++		"the keyboard is turned off":       {usb: consoleWakeUSBState{state: usbgadget.USBStateConfigured}, action: consoleWakeKey},
++		"mouse action, mouse turned off":   {usb: ready, action: consoleWakeMouse},
++		"mouse action, mouse turned on":    {usb: ready, action: consoleWakeMouse, mouse: true, ready: true},
++		"mouse action needs no keyboard":   {usb: consoleWakeUSBState{state: usbgadget.USBStateConfigured}, action: consoleWakeMouse, mouse: true, ready: true},
++		"key action needs no mouse":        {usb: ready, action: consoleWakeKey, mouse: false, ready: true},
++		"unknown state":                    {usb: consoleWakeUSBState{state: usbgadget.USBStateUnknown, keyboard: true}, action: consoleWakeKey},
++		"suspended and keyboard off":       {usb: consoleWakeUSBState{state: usbgadget.USBStateConfigured, suspended: true}, action: consoleWakeKey},
++		"not attached with mouse action":   {usb: consoleWakeUSBState{state: usbgadget.USBStateNotAttached, keyboard: true}, action: consoleWakeMouse, mouse: true},
++		"addressed but not yet configured": {usb: consoleWakeUSBState{state: "addressed", keyboard: true}, action: consoleWakeKey},
++	} {
++		t.Run(name, func(t *testing.T) {
++			reason := consoleWakeUnreadyOn(tc.usb, tc.action, tc.mouse)
++			if (reason == "") != tc.ready {
++				t.Fatalf("the reason is %q, want ready %v", reason, tc.ready)
++			}
++		})
++	}
++}
++
++func TestConsoleWakeActionLeavesAComputerAloneThatSomeoneWorksOn(t *testing.T) {
++	originalVNC, originalSession, originalServices := consoleVNCViewers, currentSession, osServices
++	viewers := 0
++	consoleVNCViewers = func() int { return viewers }
++	currentSession, osServices = nil, nil
++	t.Cleanup(func() {
++		consoleVNCViewers, currentSession, osServices = originalVNC, originalSession, originalServices
++	})
++
++	if reason := consoleWakeBusy(); reason != "" {
++		t.Fatalf("nobody is connected, the reason is %q", reason)
++	}
++
++	viewers = 1
++	if reason := consoleWakeBusy(); reason != "a VNC viewer is connected" {
++		t.Fatalf("a VNC viewer is connected, the reason is %q", reason)
++	}
++	viewers = 0
++
++	currentSession = &Session{}
++	if reason := consoleWakeBusy(); reason != "a session is connected" {
++		t.Fatalf("a session is connected, the reason is %q", reason)
++	}
++	currentSession = nil
++
++	activeSessionsMutex.Lock()
++	actionSessions++
++	activeSessionsMutex.Unlock()
++	t.Cleanup(func() {
++		activeSessionsMutex.Lock()
++		actionSessions--
++		activeSessionsMutex.Unlock()
++	})
++	if reason := consoleWakeBusy(); reason != "a session is connected" {
++		t.Fatalf("a cloud session is counted, the reason is %q", reason)
++	}
++}
 diff --git a/display.go b/display.go
 index 2bc562ce..712040ff 100644
 --- a/display.go
@@ -2295,6 +3429,18 @@ index 2bc562ce..712040ff 100644
  		startBacklight()
  		requestDisplayUpdate(true, "init_display")
  	}()
+diff --git a/internal/native/cgo.go b/internal/native/cgo.go
+index d67eb1ec..74ce58fe 100644
+--- a/internal/native/cgo.go
++++ b/internal/native/cgo.go
+@@ -4,6 +4,7 @@ var (
+ 	_ func() error                       = setUpNativeHandlers
+ 	_ func()                             = crash
+ 	_ func(uint16)                       = uiInit
++	_ func() (uint32, uint32)            = uiMemory
+ 	_ func() uint32                      = uiTick
+ 	_ func(string, string)               = uiSetVar
+ 	_ func(string) string                = uiGetVar
 diff --git a/internal/native/cgo/console_still.c b/internal/native/cgo/console_still.c
 new file mode 100644
 index 00000000..e5a06ee8
@@ -2600,7 +3746,7 @@ index 00000000..7b0b7b8a
 +
 +#endif // CONSOLE_STILL_H
 diff --git a/internal/native/cgo/ctrl.c b/internal/native/cgo/ctrl.c
-index dfa8c683..f340c87d 100644
+index dfa8c683..f8f75e45 100644
 --- a/internal/native/cgo/ctrl.c
 +++ b/internal/native/cgo/ctrl.c
 @@ -9,6 +9,7 @@
@@ -2611,7 +3757,7 @@ index dfa8c683..f340c87d 100644
  #include "screen.h"
  #include "edid.h"
  #include "ctrl.h"
-@@ -451,6 +452,16 @@ int jetkvm_video_snapshot(const jetkvm_video_snapshot_request_t *request, jetkvm
+@@ -451,6 +452,20 @@ int jetkvm_video_snapshot(const jetkvm_video_snapshot_request_t *request, jetkvm
      return video_snapshot(request, result);
  }
  
@@ -2625,14 +3771,18 @@ index dfa8c683..f340c87d 100644
 +    return lvgl_console_still_show(id) ? 0 : -1;
 +}
 +
++void jetkvm_ui_memory(uint32_t *free_bytes, uint32_t *total_bytes) {
++    lvgl_memory(free_bytes, total_bytes);
++}
++
  void jetkvm_video_set_jpeg_stream(bool enabled, uint32_t fps, uint32_t quality) {
      video_set_jpeg_stream(enabled, fps, quality);
  }
 diff --git a/internal/native/cgo/ctrl.h b/internal/native/cgo/ctrl.h
-index 254d939e..52a80c77 100644
+index 254d939e..d618c1f7 100644
 --- a/internal/native/cgo/ctrl.h
 +++ b/internal/native/cgo/ctrl.h
-@@ -95,6 +95,16 @@ typedef struct
+@@ -95,6 +95,18 @@ typedef struct
  
  int jetkvm_video_snapshot(const jetkvm_video_snapshot_request_t *request, jetkvm_video_snapshot_result_t *result);
  
@@ -2645,6 +3795,8 @@ index 254d939e..52a80c77 100644
 +// Puts the still with this number into the picture of the console page.
 +// Returns 0, or -1 when a later still has replaced it.
 +int jetkvm_ui_console_still_show(uint32_t id);
++// How much of the memory pool of the display library is free, in bytes.
++void jetkvm_ui_memory(uint32_t *free_bytes, uint32_t *total_bytes);
 +
  #define JETKVM_VIDEO_JPEG_MAX_BYTES (1920 * 1080)
  
@@ -2660,7 +3812,7 @@ index 753309b9..99d3a94a 100644
  CONFIG_LV_USE_OBJ_NAME=y
  CONFIG_LV_USE_OBJ_ID_BUILTIN=y
 diff --git a/internal/native/cgo/screen.c b/internal/native/cgo/screen.c
-index 3b3f6769..d2fbfa46 100644
+index 3b3f6769..028ab4b8 100644
 --- a/internal/native/cgo/screen.c
 +++ b/internal/native/cgo/screen.c
 @@ -10,6 +10,7 @@
@@ -2693,36 +3845,29 @@ index 3b3f6769..d2fbfa46 100644
  static void evdev_discovery_cb(lv_indev_t *indev, lv_evdev_type_t type, void *user_data) {
      LV_UNUSED(user_data);
  
-@@ -76,6 +92,23 @@ static void evdev_discovery_cb(lv_indev_t *indev, lv_evdev_type_t type, void *us
+@@ -76,6 +92,17 @@ static void evdev_discovery_cb(lv_indev_t *indev, lv_evdev_type_t type, void *us
      log_info("[C-UI-INIT] touchscreen configured successfully");
  }
  
 +// Every screen is built at the start and stays, in a pool of a fixed size
 +// (CONFIG_LV_MEM_SIZE_KILOBYTES in lvgl_defconfig). Drawing takes more from it
-+// for a moment. When the pool is empty LVGL halts in a silent loop, so say
-+// here how much is left.
-+#define LVGL_POOL_LOW_BYTES (16 * 1024)
-+
-+static void log_lvgl_pool(void) {
++// for a moment. When the pool is empty LVGL halts in a silent loop, so the
++// native process says at its start how much is left.
++void lvgl_memory(uint32_t *free_bytes, uint32_t *total_bytes) {
 +    lv_mem_monitor_t mon;
 +    lv_mem_monitor(&mon);
-+    log_info("lvgl memory after the screens: %u of %u bytes free",
-+             (unsigned)mon.free_size, (unsigned)mon.total_size);
-+    if (mon.free_size < LVGL_POOL_LOW_BYTES) {
-+        log_warn("lvgl memory is low: %u bytes free, raise CONFIG_LV_MEM_SIZE_KILOBYTES",
-+                 (unsigned)mon.free_size);
-+    }
++    *free_bytes = (uint32_t)mon.free_size;
++    *total_bytes = (uint32_t)mon.total_size;
 +}
 +
  void lvgl_init(u_int16_t rotation) {
      log_trace("initalizing lvgl");
  
-@@ -100,12 +133,38 @@ void lvgl_init(u_int16_t rotation) {
+@@ -100,12 +127,37 @@ void lvgl_init(u_int16_t rotation) {
      log_trace("initalizing ui");
  
      ui_init();
 +    apply_console_page_padding();
-+    log_lvgl_pool();
  
      ui_set_rpc_handler((jetkvm_rpc_handler_t *)jetkvm_call_rpc_handler);
  
@@ -2756,7 +3901,7 @@ index 3b3f6769..d2fbfa46 100644
  uint32_t lvgl_tick(void) {
      uint32_t wait_ms = lv_timer_handler();
      ui_tick();
-@@ -131,6 +190,7 @@ void lvgl_set_rotation(lv_display_t *disp_ref, u_int16_t rotation) {
+@@ -131,6 +183,7 @@ void lvgl_set_rotation(lv_display_t *disp_ref, u_int16_t rotation) {
  
      current_rotation = rotation;
      apply_touch_calibration();
@@ -2765,10 +3910,10 @@ index 3b3f6769..d2fbfa46 100644
      lv_style_t *flex_screen_style = ui_get_style("flex_screen");
      if (flex_screen_style == NULL) {
 diff --git a/internal/native/cgo/screen.h b/internal/native/cgo/screen.h
-index 7152ca79..7d1728df 100644
+index 7152ca79..d0925db5 100644
 --- a/internal/native/cgo/screen.h
 +++ b/internal/native/cgo/screen.h
-@@ -10,6 +10,14 @@ void lvgl_set_indev_handler(indev_handler_t *handler);
+@@ -10,6 +10,15 @@ void lvgl_set_indev_handler(indev_handler_t *handler);
  void lvgl_init(u_int16_t rotation);
  uint32_t lvgl_tick(void);
  
@@ -2779,6 +3924,7 @@ index 7152ca79..7d1728df 100644
 + * @return true if the picture holds the still; false if a later still has replaced it
 + */
 +bool lvgl_console_still_show(uint32_t id);
++void lvgl_memory(uint32_t *free_bytes, uint32_t *total_bytes);
 +
  void lvgl_set_rotation(lv_display_t *disp, u_int16_t rotation);
  
@@ -2849,10 +3995,27 @@ index caca3327..e8521bd2 100644
              if (ioctl(video_dev_fd, VIDIOC_QBUF, &buf) < 0)
                  log_error("failure VIDIOC_QBUF: %s", strerror(errno));
 diff --git a/internal/native/cgo_linux_arm.go b/internal/native/cgo_linux_arm.go
-index 242ac4c8..e7eb18a2 100644
+index 242ac4c8..e435b9ba 100644
 --- a/internal/native/cgo_linux_arm.go
 +++ b/internal/native/cgo_linux_arm.go
-@@ -254,6 +254,21 @@ func videoSnapshot(opts SnapshotOptions) (*Snapshot, error) {
+@@ -150,6 +150,16 @@ func uiInit(rotation uint16) {
+ 	C.jetkvm_ui_init(cRotation)
+ }
+ 
++// uiMemory is how much of the memory pool of the display library is free.
++func uiMemory() (free uint32, total uint32) {
++	cgoLock.Lock()
++	defer cgoLock.Unlock()
++
++	var freeC, totalC C.uint32_t
++	C.jetkvm_ui_memory(&freeC, &totalC)
++	return uint32(freeC), uint32(totalC)
++}
++
+ func uiTick() uint32 {
+ 	cgoLock.Lock()
+ 	defer cgoLock.Unlock()
+@@ -254,6 +264,21 @@ func videoSnapshot(opts SnapshotOptions) (*Snapshot, error) {
  	return snapshot, nil
  }
  
@@ -2875,7 +4038,7 @@ index 242ac4c8..e7eb18a2 100644
  	C.jetkvm_video_set_jpeg_stream(C.bool(stream.Enabled), C.uint32_t(stream.FPS), C.uint32_t(stream.Quality))
  }
 diff --git a/internal/native/cgo_other.go b/internal/native/cgo_other.go
-index f463e8e1..481a3be0 100644
+index f463e8e1..313fab51 100644
 --- a/internal/native/cgo_other.go
 +++ b/internal/native/cgo_other.go
 @@ -4,6 +4,7 @@ package native
@@ -2886,7 +4049,18 @@ index f463e8e1..481a3be0 100644
  )
  
  var errNotSupported = errors.New("native: the C bridge is available only on linux/arm")
-@@ -116,6 +117,14 @@ func videoSnapshot(opts SnapshotOptions) (*Snapshot, error) {
+@@ -18,6 +19,10 @@ func crash() {
+ 
+ func uiInit(rotation uint16) {}
+ 
++func uiMemory() (free uint32, total uint32) {
++	return 0, 0
++}
++
+ func uiTick() uint32 {
+ 	return 33
+ }
+@@ -116,6 +121,14 @@ func videoSnapshot(opts SnapshotOptions) (*Snapshot, error) {
  	return nil, errNotSupported
  }
  
@@ -2902,10 +4076,53 @@ index f463e8e1..481a3be0 100644
  
  func videoLogStatus() string {
 diff --git a/internal/native/display.go b/internal/native/display.go
-index 7b540cbf..4c36643a 100644
+index 7b540cbf..aee3247e 100644
 --- a/internal/native/display.go
 +++ b/internal/native/display.go
-@@ -178,6 +178,17 @@ func (n *Native) SwitchToScreenIf(screenName string, shouldSwitch []string) {
+@@ -4,6 +4,8 @@ import (
+ 	"slices"
+ 	"sync"
+ 	"time"
++
++	"github.com/rs/zerolog"
+ )
+ 
+ // UIVarCurrentScreen is a read-only variable that is not in the UI project: the name of
+@@ -17,9 +19,33 @@ func (n *Native) setUIVars() {
+ 
+ func (n *Native) initUI() {
+ 	uiInit(n.displayRotation)
++	logUIMemory(diagnosticsLogger, uiMemory)
+ 	n.setUIVars()
+ }
+ 
++// uiMemoryLow: the display library halts in a silent loop when its memory
++// pool is empty, and drawing takes a few KiB more for a moment. Less than
++// this free after the screens are built is a warning.
++const uiMemoryLow = 16 * 1024
++
++// logUIMemory says how much of the memory pool of the display library is
++// free after the screens are built. The size of the pool is
++// CONFIG_LV_MEM_SIZE_KILOBYTES in lvgl_defconfig.
++func logUIMemory(logger *zerolog.Logger, memory func() (free uint32, total uint32)) {
++	free, total := memory()
++	if total == 0 {
++		// Not the device.
++		return
++	}
++	event := logger.Info()
++	message := "lvgl memory after the screens"
++	if free < uiMemoryLow {
++		event = logger.Warn()
++		message = "lvgl memory after the screens is low, raise CONFIG_LV_MEM_SIZE_KILOBYTES"
++	}
++	event.Uint32("free", free).Uint32("total", total).Msg(message)
++}
++
+ func (n *Native) tickUI() {
+ 	const (
+ 		minWait = 5 * time.Millisecond
+@@ -178,6 +204,17 @@ func (n *Native) SwitchToScreenIf(screenName string, shouldSwitch []string) {
  	}
  }
  
@@ -2923,8 +4140,60 @@ index 7b540cbf..4c36643a 100644
  // SwitchToScreenIfDifferent switches to the screen if the screen name is different from the current screen
  func (n *Native) SwitchToScreenIfDifferent(screenName string) {
  	n.SwitchToScreenIf(screenName, []string{})
+diff --git a/internal/native/display_memory_test.go b/internal/native/display_memory_test.go
+new file mode 100644
+index 00000000..0a98044d
+--- /dev/null
++++ b/internal/native/display_memory_test.go
+@@ -0,0 +1,46 @@
++package native
++
++import (
++	"bytes"
++	"strings"
++	"testing"
++
++	"github.com/rs/zerolog"
++)
++
++func TestUIMemoryIsLoggedAtInfoAndLowMemoryAsAWarning(t *testing.T) {
++	for name, tc := range map[string]struct {
++		free, total uint32
++		want        string
++	}{
++		"enough":         {free: 66428, total: 123648, want: `"level":"info","free":66428,"total":123648,"message":"lvgl memory after the screens"`},
++		"low":            {free: 1024, total: 58244, want: `"level":"warn","free":1024,"total":58244,"message":"lvgl memory after the screens is low`},
++		"not the device": {free: 0, total: 0, want: ""},
++	} {
++		t.Run(name, func(t *testing.T) {
++			var out bytes.Buffer
++			logger := zerolog.New(&out)
++			logUIMemory(&logger, func() (uint32, uint32) { return tc.free, tc.total })
++			if tc.want == "" {
++				if out.Len() != 0 {
++					t.Fatalf("logged %q, want nothing", out.String())
++				}
++				return
++			}
++			if !strings.Contains(out.String(), tc.want) {
++				t.Fatalf("logged %q, want it to contain %q", out.String(), tc.want)
++			}
++		})
++	}
++}
++
++// The line has to be in the log of a start with the default level, in the
++// native process too, where the default is ERROR.
++func TestUIMemoryLoggerLogsAtTheDefaultLevel(t *testing.T) {
++	if level := diagnosticsLogger.GetLevel(); level > zerolog.InfoLevel {
++		t.Fatalf("the logger of the memory line has the level %s, want info or lower", level)
++	}
++	if level := nativeLogger.GetLevel(); level <= zerolog.InfoLevel {
++		t.Skipf("the native logger has the level %s here: the log level is set by the environment", level)
++	}
++}
 diff --git a/internal/native/eez/jetkvm.eez-project b/internal/native/eez/jetkvm.eez-project
-index c73e8d37..f34f3835 100644
+index c73e8d37..7f4ed28c 100644
 --- a/internal/native/eez/jetkvm.eez-project
 +++ b/internal/native/eez/jetkvm.eez-project
 @@ -48,7 +48,7 @@
@@ -3273,7 +4542,7 @@ index c73e8d37..f34f3835 100644
 +                    }
 +                  },
 +                  "groupIndex": 0,
-+                  "text": "The computer is sending no picture",
++                  "text": "",
 +                  "textType": "literal",
 +                  "longMode": "WRAP",
 +                  "recolor": false
@@ -3482,7 +4751,7 @@ index 58737d71..54acefa4 100644
  extern void action_reset_config_screen_gesture(lv_event_t * e);
  extern void action_about_screen_gesture(lv_event_t * e);
 diff --git a/internal/native/eez/src/ui/screens.c b/internal/native/eez/src/ui/screens.c
-index 6d8a310f..2c34563c 100644
+index 6d8a310f..c615a1a2 100644
 --- a/internal/native/eez/src/ui/screens.c
 +++ b/internal/native/eez/src/ui/screens.c
 @@ -2779,6 +2779,136 @@ void create_screen_cloud_enrollment_screen() {
@@ -3578,7 +4847,7 @@ index 6d8a310f..2c34563c 100644
 +                    lv_obj_set_size(obj, LV_PCT(100), LV_SIZE_CONTENT);
 +                    add_style_label_font16(obj);
 +                    lv_obj_set_style_text_color(obj, lv_color_hex(0xff94a3b8), LV_PART_MAIN | LV_STATE_DEFAULT);
-+                    lv_label_set_text(obj, "The computer is sending no picture");
++                    lv_label_set_text(obj, "");
 +                }
 +            }
 +        }
@@ -3851,6 +5120,22 @@ index fda371e7..1703bc16 100644
 +	UIGetCurrentScreen() string
  	DoNotUseThisIsForCrashTestingOnly()
  }
+diff --git a/internal/native/log.go b/internal/native/log.go
+index 41ae4df9..ae42c886 100644
+--- a/internal/native/log.go
++++ b/internal/native/log.go
+@@ -8,6 +8,11 @@ import (
+ var nativeLogger = logging.GetSubsystemLogger("native")
+ var displayLogger = logging.GetSubsystemLogger("display")
+ 
++// diagnosticsLogger logs at info level whatever the default level is. The
++// native process has the level ERROR by default, so a line that has to be in
++// the log of every start goes here.
++var diagnosticsLogger = logging.GetSubsystemLogger("diagnostics")
++
+ type nativeLogMessage struct {
+ 	Level    zerolog.Level
+ 	Message  string
 diff --git a/internal/native/proto/native.pb.go b/internal/native/proto/native.pb.go
 index 599fd3e6..d3de519a 100644
 --- a/internal/native/proto/native.pb.go
@@ -6221,6 +7506,20 @@ index b992677a..d91371f0 100644
  	"setAudioConfig":             {Func: rpcSetAudioConfig, Params: []string{"params"}},
  	"getAudioConfig":             {Func: rpcGetAudioConfig},
  	"getDCPowerState":            {Func: rpcGetDCPowerState, Role: APIRoleView},
+diff --git a/log.go b/log.go
+index 58542257..1807a21d 100644
+--- a/log.go
++++ b/log.go
+@@ -28,6 +28,9 @@ var (
+ 	terminalLogger  = logging.GetSubsystemLogger("terminal")
+ 	cdcACMLogger    = logging.GetSubsystemLogger("cdcacm")
+ 	displayLogger   = logging.GetSubsystemLogger("display")
++	// consoleLogger: the console page of the display. Each showing, each
++	// still and each video start for a still is a line at debug level.
++	consoleLogger   = logging.GetSubsystemLogger("console_page")
+ 	audioLogger     = logging.GetSubsystemLogger("audio")
+ 	cameraLogger    = logging.GetSubsystemLogger("camera")
+ 	micLogger       = logging.GetSubsystemLogger("microphone")
 diff --git a/native.go b/native.go
 index 1fe86e3d..c9474ece 100644
 --- a/native.go
@@ -6376,7 +7675,7 @@ index 4a068638..4e2d784d 100644
          ["getStreamQualityFactor", "setStreamQualityFactor", "factor"],
          ["getKeyboardLayout", "setKeyboardLayout", "layout"],
 diff --git a/ui/localization/messages/cy.json b/ui/localization/messages/cy.json
-index fdff34b6..e9e751f7 100644
+index fdff34b6..b4d780be 100644
 --- a/ui/localization/messages/cy.json
 +++ b/ui/localization/messages/cy.json
 @@ -707,6 +707,15 @@
@@ -6385,18 +7684,18 @@ index fdff34b6..e9e751f7 100644
      "hardware_backlight_settings_success": "Gosodiadau golau cefn wedi'u diweddaru'n llwyddiannus",
 +    "hardware_console_page_error": "Methwyd gosod y dudalen consol: {error}",
 +    "hardware_console_page_off": "Diffodd",
-+    "hardware_console_page_off_description": "Nid yw'r sgrin yn dangos llun o'r cyfrifiadur cysylltiedig.",
++    "hardware_console_page_off_description": "Dim llun llonydd ar y sgrin.",
 +    "hardware_console_page_rotate": "Cylchdroi gyda'r dudalen gartref",
-+    "hardware_console_page_rotate_description": "Mae'r sgrin yn newid rhwng y dudalen gartref a llun llonydd o sgrin y cyfrifiadur cysylltiedig tra bydd wedi'i goleuo. Gall unrhyw un wrth y ddyfais ei weld heb fewngofnodi.",
++    "hardware_console_page_rotate_description": "Yn newid rhwng y dudalen gartref a llun llonydd o'r cyfrifiadur cysylltiedig. Mae ei gyffwrdd yn anfon Escape i ddeffro'r sgrin.",
 +    "hardware_console_page_success": "Tudalen consol wedi'i diweddaru'n llwyddiannus",
 +    "hardware_console_page_swipe": "Dangos wrth sweipio",
-+    "hardware_console_page_swipe_description": "Sweipiwch i'r dde ar y dudalen gartref i weld llun llonydd o sgrin y cyfrifiadur cysylltiedig. Gall unrhyw un wrth y ddyfais ei weld heb fewngofnodi.",
++    "hardware_console_page_swipe_description": "Sweipiwch i'r dde ar y dudalen gartref i weld llun llonydd o'r cyfrifiadur cysylltiedig. Mae ei gyffwrdd yn anfon Escape i ddeffro'r sgrin.",
 +    "hardware_console_page_title": "Tudalen consol",
      "hardware_dim_display_after_title": "Pylu ar ôl",
      "hardware_display_brightness_high": "Uchel",
      "hardware_display_brightness_low": "Isel",
 diff --git a/ui/localization/messages/da.json b/ui/localization/messages/da.json
-index 6ec59d23..02f70070 100644
+index 6ec59d23..d0e9e019 100644
 --- a/ui/localization/messages/da.json
 +++ b/ui/localization/messages/da.json
 @@ -707,6 +707,15 @@
@@ -6405,18 +7704,18 @@ index 6ec59d23..02f70070 100644
      "hardware_backlight_settings_success": "Baggrundsbelysningsindstillingerne er blevet opdateret",
 +    "hardware_console_page_error": "Kunne ikke indstille konsolsiden: {error}",
 +    "hardware_console_page_off": "Slukket",
-+    "hardware_console_page_off_description": "Skærmen viser intet billede af den tilsluttede computer.",
++    "hardware_console_page_off_description": "Intet stillbillede på skærmen.",
 +    "hardware_console_page_rotate": "Skift med startsiden",
-+    "hardware_console_page_rotate_description": "Skærmen skifter mellem startsiden og et stillbillede af den tilsluttede computers skærm, så længe den lyser. Alle, der står ved enheden, kan se det uden at logge ind.",
++    "hardware_console_page_rotate_description": "Skifter mellem startsiden og et stillbillede af den tilsluttede computer. Et tryk på det sender Escape for at vække skærmen.",
 +    "hardware_console_page_success": "Konsolsiden er blevet opdateret",
 +    "hardware_console_page_swipe": "Vis ved swipe",
-+    "hardware_console_page_swipe_description": "Swipe til højre på startsiden for at se et stillbillede af den tilsluttede computers skærm. Alle, der står ved enheden, kan se det uden at logge ind.",
++    "hardware_console_page_swipe_description": "Swipe til højre på startsiden for at se et stillbillede af den tilsluttede computer. Et tryk på det sender Escape for at vække skærmen.",
 +    "hardware_console_page_title": "Konsolside",
      "hardware_dim_display_after_title": "Dæmp efter",
      "hardware_display_brightness_high": "Høj",
      "hardware_display_brightness_low": "Lav",
 diff --git a/ui/localization/messages/de.json b/ui/localization/messages/de.json
-index 155babb1..b01500c3 100644
+index 155babb1..1a9a0501 100644
 --- a/ui/localization/messages/de.json
 +++ b/ui/localization/messages/de.json
 @@ -707,6 +707,15 @@
@@ -6425,18 +7724,18 @@ index 155babb1..b01500c3 100644
      "hardware_backlight_settings_success": "Hintergrundbeleuchtungseinstellungen erfolgreich aktualisiert",
 +    "hardware_console_page_error": "Fehler beim Festlegen der Konsolenseite: {error}",
 +    "hardware_console_page_off": "Aus",
-+    "hardware_console_page_off_description": "Das Display zeigt kein Bild des angeschlossenen Computers.",
++    "hardware_console_page_off_description": "Kein Standbild auf dem Display.",
 +    "hardware_console_page_rotate": "Mit der Startseite wechseln",
-+    "hardware_console_page_rotate_description": "Das Display wechselt zwischen der Startseite und einem Standbild vom Bildschirm des angeschlossenen Computers, solange es leuchtet. Jeder am Gerät kann es ohne Anmeldung sehen.",
++    "hardware_console_page_rotate_description": "Wechselt zwischen der Startseite und einem Standbild des angeschlossenen Computers. Eine Berührung sendet Escape, um den Bildschirm zu wecken.",
 +    "hardware_console_page_success": "Konsolenseite erfolgreich aktualisiert",
 +    "hardware_console_page_swipe": "Beim Wischen anzeigen",
-+    "hardware_console_page_swipe_description": "Wischen Sie auf der Startseite nach rechts, um ein Standbild vom Bildschirm des angeschlossenen Computers zu sehen. Jeder am Gerät kann es ohne Anmeldung sehen.",
++    "hardware_console_page_swipe_description": "Auf der Startseite nach rechts wischen zeigt ein Standbild des angeschlossenen Computers. Eine Berührung sendet Escape, um den Bildschirm zu wecken.",
 +    "hardware_console_page_title": "Konsolenseite",
      "hardware_dim_display_after_title": "Dimmen nach",
      "hardware_display_brightness_high": "Hoch",
      "hardware_display_brightness_low": "Niedrig",
 diff --git a/ui/localization/messages/en.json b/ui/localization/messages/en.json
-index 01a8227a..edb6bb41 100644
+index 01a8227a..6cf2e1a7 100644
 --- a/ui/localization/messages/en.json
 +++ b/ui/localization/messages/en.json
 @@ -707,6 +707,15 @@
@@ -6445,18 +7744,18 @@ index 01a8227a..edb6bb41 100644
      "hardware_backlight_settings_success": "Backlight settings updated successfully",
 +    "hardware_console_page_error": "Failed to set the console page: {error}",
 +    "hardware_console_page_off": "Off",
-+    "hardware_console_page_off_description": "The display shows no picture of the connected computer.",
++    "hardware_console_page_off_description": "No still on the display.",
 +    "hardware_console_page_rotate": "Rotate with the home page",
-+    "hardware_console_page_rotate_description": "The display alternates between the home page and a still of the connected computer's screen while it is lit. Anyone at the device can see it without signing in.",
++    "hardware_console_page_rotate_description": "Alternates the home page with a still of the connected computer. Touching it sends Escape to wake the screen.",
 +    "hardware_console_page_success": "Console page updated successfully",
 +    "hardware_console_page_swipe": "Show on swipe",
-+    "hardware_console_page_swipe_description": "Swipe right on the home page to see a still of the connected computer's screen. Anyone at the device can see it without signing in.",
++    "hardware_console_page_swipe_description": "Swipe right on the home page for a still of the connected computer. Touching it sends Escape to wake the screen.",
 +    "hardware_console_page_title": "Console page",
      "hardware_dim_display_after_title": "Dim after",
      "hardware_display_brightness_high": "High",
      "hardware_display_brightness_low": "Low",
 diff --git a/ui/localization/messages/es.json b/ui/localization/messages/es.json
-index 43c72611..441efd3c 100644
+index 43c72611..3ff11802 100644
 --- a/ui/localization/messages/es.json
 +++ b/ui/localization/messages/es.json
 @@ -707,6 +707,15 @@
@@ -6465,18 +7764,18 @@ index 43c72611..441efd3c 100644
      "hardware_backlight_settings_success": "La configuración de la luz de fondo se actualizó correctamente",
 +    "hardware_console_page_error": "No se pudo configurar la página de consola: {error}",
 +    "hardware_console_page_off": "Apagado",
-+    "hardware_console_page_off_description": "La pantalla no muestra ninguna imagen del equipo conectado.",
++    "hardware_console_page_off_description": "Sin imagen fija en la pantalla.",
 +    "hardware_console_page_rotate": "Alternar con la página de inicio",
-+    "hardware_console_page_rotate_description": "La pantalla alterna entre la página de inicio y una imagen fija de la pantalla del equipo conectado mientras está encendida. Cualquier persona junto al dispositivo puede verla sin iniciar sesión.",
++    "hardware_console_page_rotate_description": "Alterna la página de inicio con una imagen fija del equipo conectado. Al tocarla se envía Escape para activar la pantalla.",
 +    "hardware_console_page_success": "La página de consola se actualizó correctamente",
 +    "hardware_console_page_swipe": "Mostrar al deslizar",
-+    "hardware_console_page_swipe_description": "Deslice hacia la derecha en la página de inicio para ver una imagen fija de la pantalla del equipo conectado. Cualquier persona junto al dispositivo puede verla sin iniciar sesión.",
++    "hardware_console_page_swipe_description": "Deslice hacia la derecha en la página de inicio para ver una imagen fija del equipo conectado. Al tocarla se envía Escape para activar la pantalla.",
 +    "hardware_console_page_title": "Página de consola",
      "hardware_dim_display_after_title": "Atenuar después de",
      "hardware_display_brightness_high": "Alto",
      "hardware_display_brightness_low": "Bajo",
 diff --git a/ui/localization/messages/fr.json b/ui/localization/messages/fr.json
-index 0fbe389b..910bdaad 100644
+index 0fbe389b..8a5e91b6 100644
 --- a/ui/localization/messages/fr.json
 +++ b/ui/localization/messages/fr.json
 @@ -707,6 +707,15 @@
@@ -6485,18 +7784,18 @@ index 0fbe389b..910bdaad 100644
      "hardware_backlight_settings_success": "Les paramètres de rétroéclairage ont été mis à jour avec succès",
 +    "hardware_console_page_error": "Échec de la définition de la page console : {error}",
 +    "hardware_console_page_off": "Désactivé",
-+    "hardware_console_page_off_description": "L'écran n'affiche aucune image de l'ordinateur connecté.",
++    "hardware_console_page_off_description": "Aucune image fixe à l'écran.",
 +    "hardware_console_page_rotate": "Alterner avec la page d'accueil",
-+    "hardware_console_page_rotate_description": "L'écran alterne entre la page d'accueil et une image fixe de l'écran de l'ordinateur connecté tant qu'il est allumé. Toute personne près de l'appareil peut la voir sans se connecter.",
++    "hardware_console_page_rotate_description": "Alterne la page d'accueil et une image fixe de l'ordinateur connecté. La toucher envoie Échap pour réveiller l'écran.",
 +    "hardware_console_page_success": "La page console a été mise à jour avec succès",
 +    "hardware_console_page_swipe": "Afficher par balayage",
-+    "hardware_console_page_swipe_description": "Balayez vers la droite sur la page d'accueil pour voir une image fixe de l'écran de l'ordinateur connecté. Toute personne près de l'appareil peut la voir sans se connecter.",
++    "hardware_console_page_swipe_description": "Balayez vers la droite sur la page d'accueil pour voir une image fixe de l'ordinateur connecté. La toucher envoie Échap pour réveiller l'écran.",
 +    "hardware_console_page_title": "Page console",
      "hardware_dim_display_after_title": "Atténuer après",
      "hardware_display_brightness_high": "Haut",
      "hardware_display_brightness_low": "Faible",
 diff --git a/ui/localization/messages/it.json b/ui/localization/messages/it.json
-index a8df981c..2c4469fd 100644
+index a8df981c..a2a11789 100644
 --- a/ui/localization/messages/it.json
 +++ b/ui/localization/messages/it.json
 @@ -707,6 +707,15 @@
@@ -6505,18 +7804,18 @@ index a8df981c..2c4469fd 100644
      "hardware_backlight_settings_success": "Impostazioni di retroilluminazione aggiornate correttamente",
 +    "hardware_console_page_error": "Impossibile impostare la pagina console: {error}",
 +    "hardware_console_page_off": "Spento",
-+    "hardware_console_page_off_description": "Lo schermo non mostra alcuna immagine del computer collegato.",
++    "hardware_console_page_off_description": "Nessun fermo immagine sullo schermo.",
 +    "hardware_console_page_rotate": "Alterna con la pagina iniziale",
-+    "hardware_console_page_rotate_description": "Lo schermo alterna la pagina iniziale e un fermo immagine dello schermo del computer collegato finché è acceso. Chiunque si trovi davanti al dispositivo può vederlo senza accedere.",
++    "hardware_console_page_rotate_description": "Alterna la pagina iniziale e un fermo immagine del computer collegato. Toccandolo si invia Esc per riattivare lo schermo.",
 +    "hardware_console_page_success": "Pagina console aggiornata correttamente",
 +    "hardware_console_page_swipe": "Mostra con uno scorrimento",
-+    "hardware_console_page_swipe_description": "Scorri verso destra nella pagina iniziale per vedere un fermo immagine dello schermo del computer collegato. Chiunque si trovi davanti al dispositivo può vederlo senza accedere.",
++    "hardware_console_page_swipe_description": "Scorri verso destra nella pagina iniziale per vedere un fermo immagine del computer collegato. Toccandolo si invia Esc per riattivare lo schermo.",
 +    "hardware_console_page_title": "Pagina console",
      "hardware_dim_display_after_title": "Attenua dopo",
      "hardware_display_brightness_high": "Alta",
      "hardware_display_brightness_low": "Bassa",
 diff --git a/ui/localization/messages/ja.json b/ui/localization/messages/ja.json
-index 3dfa83a6..308fdadd 100644
+index 3dfa83a6..7ea11825 100644
 --- a/ui/localization/messages/ja.json
 +++ b/ui/localization/messages/ja.json
 @@ -707,6 +707,15 @@
@@ -6525,18 +7824,18 @@ index 3dfa83a6..308fdadd 100644
      "hardware_backlight_settings_success": "バックライト設定が更新されました",
 +    "hardware_console_page_error": "コンソールページの設定に失敗しました: {error}",
 +    "hardware_console_page_off": "オフ",
-+    "hardware_console_page_off_description": "画面には接続先コンピューターの映像を表示しません。",
++    "hardware_console_page_off_description": "画面に静止画を表示しません。",
 +    "hardware_console_page_rotate": "ホームページと交互に表示",
-+    "hardware_console_page_rotate_description": "画面が点灯している間、ホームページと接続先コンピューターの画面の静止画を交互に表示します。デバイスの前にいる人は誰でも、サインインせずに見ることができます。",
++    "hardware_console_page_rotate_description": "ホームページと接続先コンピューターの静止画を交互に表示します。タッチすると Escape を送信して画面を復帰させます。",
 +    "hardware_console_page_success": "コンソールページが更新されました",
 +    "hardware_console_page_swipe": "スワイプで表示",
-+    "hardware_console_page_swipe_description": "ホームページで右にスワイプすると、接続先コンピューターの画面の静止画を表示します。デバイスの前にいる人は誰でも、サインインせずに見ることができます。",
++    "hardware_console_page_swipe_description": "ホームページで右にスワイプすると、接続先コンピューターの静止画を表示します。タッチすると Escape を送信して画面を復帰させます。",
 +    "hardware_console_page_title": "コンソールページ",
      "hardware_dim_display_after_title": "減光までの時間",
      "hardware_display_brightness_high": "高",
      "hardware_display_brightness_low": "低",
 diff --git a/ui/localization/messages/ko.json b/ui/localization/messages/ko.json
-index c43f6789..70d1ca7a 100644
+index c43f6789..cdb8fe47 100644
 --- a/ui/localization/messages/ko.json
 +++ b/ui/localization/messages/ko.json
 @@ -707,6 +707,15 @@
@@ -6545,18 +7844,18 @@ index c43f6789..70d1ca7a 100644
      "hardware_backlight_settings_success": "하드웨어 backlight 설정 성공",
 +    "hardware_console_page_error": "콘솔 페이지를 설정하지 못했습니다: {error}",
 +    "hardware_console_page_off": "꺼짐",
-+    "hardware_console_page_off_description": "화면에 연결된 컴퓨터의 영상을 표시하지 않습니다.",
++    "hardware_console_page_off_description": "화면에 정지 화면을 표시하지 않습니다.",
 +    "hardware_console_page_rotate": "홈 페이지와 번갈아 표시",
-+    "hardware_console_page_rotate_description": "화면이 켜져 있는 동안 홈 페이지와 연결된 컴퓨터 화면의 정지 화면을 번갈아 표시합니다. 장치 앞에 있는 사람은 누구나 로그인하지 않고 볼 수 있습니다.",
++    "hardware_console_page_rotate_description": "홈 페이지와 연결된 컴퓨터의 정지 화면을 번갈아 표시합니다. 터치하면 Escape를 보내 화면을 깨웁니다.",
 +    "hardware_console_page_success": "콘솔 페이지가 업데이트되었습니다",
 +    "hardware_console_page_swipe": "스와이프하면 표시",
-+    "hardware_console_page_swipe_description": "홈 페이지에서 오른쪽으로 스와이프하면 연결된 컴퓨터 화면의 정지 화면을 볼 수 있습니다. 장치 앞에 있는 사람은 누구나 로그인하지 않고 볼 수 있습니다.",
++    "hardware_console_page_swipe_description": "홈 페이지에서 오른쪽으로 스와이프하면 연결된 컴퓨터의 정지 화면을 표시합니다. 터치하면 Escape를 보내 화면을 깨웁니다.",
 +    "hardware_console_page_title": "콘솔 페이지",
      "hardware_dim_display_after_title": "어둡게 하기까지",
      "hardware_display_brightness_high": "높음",
      "hardware_display_brightness_low": "낮음",
 diff --git a/ui/localization/messages/nb.json b/ui/localization/messages/nb.json
-index 95c23197..293cd0eb 100644
+index 95c23197..b8b97086 100644
 --- a/ui/localization/messages/nb.json
 +++ b/ui/localization/messages/nb.json
 @@ -707,6 +707,15 @@
@@ -6565,18 +7864,18 @@ index 95c23197..293cd0eb 100644
      "hardware_backlight_settings_success": "Bakgrunnsbelysningsinnstillingene er oppdatert",
 +    "hardware_console_page_error": "Kunne ikke angi konsollsiden: {error}",
 +    "hardware_console_page_off": "Av",
-+    "hardware_console_page_off_description": "Skjermen viser ikke noe bilde av den tilkoblede datamaskinen.",
++    "hardware_console_page_off_description": "Ikke noe stillbilde på skjermen.",
 +    "hardware_console_page_rotate": "Veksle med startsiden",
-+    "hardware_console_page_rotate_description": "Skjermen veksler mellom startsiden og et stillbilde av skjermen til den tilkoblede datamaskinen så lenge den lyser. Alle som står ved enheten, kan se det uten å logge inn.",
++    "hardware_console_page_rotate_description": "Veksler mellom startsiden og et stillbilde av den tilkoblede datamaskinen. Et trykk på det sender Escape for å vekke skjermen.",
 +    "hardware_console_page_success": "Konsollsiden er oppdatert",
 +    "hardware_console_page_swipe": "Vis ved sveip",
-+    "hardware_console_page_swipe_description": "Sveip til høyre på startsiden for å se et stillbilde av skjermen til den tilkoblede datamaskinen. Alle som står ved enheten, kan se det uten å logge inn.",
++    "hardware_console_page_swipe_description": "Sveip til høyre på startsiden for å se et stillbilde av den tilkoblede datamaskinen. Et trykk på det sender Escape for å vekke skjermen.",
 +    "hardware_console_page_title": "Konsollside",
      "hardware_dim_display_after_title": "Demp etter",
      "hardware_display_brightness_high": "Høy",
      "hardware_display_brightness_low": "Lav",
 diff --git a/ui/localization/messages/pt.json b/ui/localization/messages/pt.json
-index 98e79f23..4632293e 100644
+index 98e79f23..38b1b7bf 100644
 --- a/ui/localization/messages/pt.json
 +++ b/ui/localization/messages/pt.json
 @@ -707,6 +707,15 @@
@@ -6585,18 +7884,18 @@ index 98e79f23..4632293e 100644
      "hardware_backlight_settings_success": "Configurações de luz de fundo atualizadas com sucesso",
 +    "hardware_console_page_error": "Falha ao definir a página da consola: {error}",
 +    "hardware_console_page_off": "Desligado",
-+    "hardware_console_page_off_description": "O ecrã não mostra nenhuma imagem do computador ligado.",
++    "hardware_console_page_off_description": "Sem imagem fixa no ecrã.",
 +    "hardware_console_page_rotate": "Alternar com a página inicial",
-+    "hardware_console_page_rotate_description": "O ecrã alterna entre a página inicial e uma imagem fixa do ecrã do computador ligado enquanto está aceso. Qualquer pessoa junto do dispositivo pode vê-la sem iniciar sessão.",
++    "hardware_console_page_rotate_description": "Alterna a página inicial com uma imagem fixa do computador ligado. Tocar nela envia Escape para reativar o ecrã.",
 +    "hardware_console_page_success": "Página da consola atualizada com sucesso",
 +    "hardware_console_page_swipe": "Mostrar ao deslizar",
-+    "hardware_console_page_swipe_description": "Deslize para a direita na página inicial para ver uma imagem fixa do ecrã do computador ligado. Qualquer pessoa junto do dispositivo pode vê-la sem iniciar sessão.",
++    "hardware_console_page_swipe_description": "Deslize para a direita na página inicial para ver uma imagem fixa do computador ligado. Tocar nela envia Escape para reativar o ecrã.",
 +    "hardware_console_page_title": "Página da consola",
      "hardware_dim_display_after_title": "Escurecer após",
      "hardware_display_brightness_high": "Alto",
      "hardware_display_brightness_low": "Baixo",
 diff --git a/ui/localization/messages/ru.json b/ui/localization/messages/ru.json
-index 890c91c1..aaa39022 100644
+index 890c91c1..f3f68d4f 100644
 --- a/ui/localization/messages/ru.json
 +++ b/ui/localization/messages/ru.json
 @@ -707,6 +707,15 @@
@@ -6605,18 +7904,18 @@ index 890c91c1..aaa39022 100644
      "hardware_backlight_settings_success": "Настройки подсветки успешно обновлены",
 +    "hardware_console_page_error": "Не удалось установить страницу консоли: {error}",
 +    "hardware_console_page_off": "Выкл.",
-+    "hardware_console_page_off_description": "Экран не показывает изображение подключённого компьютера.",
++    "hardware_console_page_off_description": "На экране нет снимка.",
 +    "hardware_console_page_rotate": "Чередовать с главной страницей",
-+    "hardware_console_page_rotate_description": "Пока экран светится, на нём чередуются главная страница и снимок экрана подключённого компьютера. Любой, кто находится у устройства, может увидеть его без входа в систему.",
++    "hardware_console_page_rotate_description": "Чередует главную страницу и снимок экрана подключённого компьютера. Касание отправляет Escape, чтобы разбудить экран.",
 +    "hardware_console_page_success": "Страница консоли успешно обновлена",
 +    "hardware_console_page_swipe": "Показывать по свайпу",
-+    "hardware_console_page_swipe_description": "Проведите вправо на главной странице, чтобы увидеть снимок экрана подключённого компьютера. Любой, кто находится у устройства, может увидеть его без входа в систему.",
++    "hardware_console_page_swipe_description": "Проведите вправо на главной странице, чтобы увидеть снимок экрана подключённого компьютера. Касание отправляет Escape, чтобы разбудить экран.",
 +    "hardware_console_page_title": "Страница консоли",
      "hardware_dim_display_after_title": "Затемнять через",
      "hardware_display_brightness_high": "Высокая",
      "hardware_display_brightness_low": "Низкая",
 diff --git a/ui/localization/messages/sk.json b/ui/localization/messages/sk.json
-index 96fdd615..83b4d78c 100644
+index 96fdd615..e0d79175 100644
 --- a/ui/localization/messages/sk.json
 +++ b/ui/localization/messages/sk.json
 @@ -707,6 +707,15 @@
@@ -6625,18 +7924,18 @@ index 96fdd615..83b4d78c 100644
      "hardware_backlight_settings_success": "Nastavenia podsvietenia úspešne aktualizované",
 +    "hardware_console_page_error": "Nepodarilo sa nastaviť stránku konzoly: {error}",
 +    "hardware_console_page_off": "Vypnutá",
-+    "hardware_console_page_off_description": "Obrazovka nezobrazuje žiadny obraz pripojeného počítača.",
++    "hardware_console_page_off_description": "Na obrazovke nie je statický obraz.",
 +    "hardware_console_page_rotate": "Striedať s domovskou stránkou",
-+    "hardware_console_page_rotate_description": "Obrazovka strieda domovskú stránku a statický obraz obrazovky pripojeného počítača, kým svieti. Ktokoľvek pri zariadení ho môže vidieť bez prihlásenia.",
++    "hardware_console_page_rotate_description": "Strieda domovskú stránku a statický obraz pripojeného počítača. Dotyk odošle Escape, aby sa obrazovka prebudila.",
 +    "hardware_console_page_success": "Stránka konzoly úspešne aktualizovaná",
 +    "hardware_console_page_swipe": "Zobraziť potiahnutím",
-+    "hardware_console_page_swipe_description": "Potiahnutím doprava na domovskej stránke zobrazíte statický obraz obrazovky pripojeného počítača. Ktokoľvek pri zariadení ho môže vidieť bez prihlásenia.",
++    "hardware_console_page_swipe_description": "Potiahnutím doprava na domovskej stránke zobrazíte statický obraz pripojeného počítača. Dotyk odošle Escape, aby sa obrazovka prebudila.",
 +    "hardware_console_page_title": "Stránka konzoly",
      "hardware_dim_display_after_title": "Stlmiť po",
      "hardware_display_brightness_high": "Vysoký",
      "hardware_display_brightness_low": "Nízky",
 diff --git a/ui/localization/messages/sv.json b/ui/localization/messages/sv.json
-index d8480b7d..650bcce7 100644
+index d8480b7d..30ece892 100644
 --- a/ui/localization/messages/sv.json
 +++ b/ui/localization/messages/sv.json
 @@ -707,6 +707,15 @@
@@ -6645,18 +7944,18 @@ index d8480b7d..650bcce7 100644
      "hardware_backlight_settings_success": "Bakgrundsbelysningsinställningarna har uppdaterats",
 +    "hardware_console_page_error": "Misslyckades med att ställa in konsolsidan: {error}",
 +    "hardware_console_page_off": "Av",
-+    "hardware_console_page_off_description": "Skärmen visar ingen bild av den anslutna datorn.",
++    "hardware_console_page_off_description": "Ingen stillbild på skärmen.",
 +    "hardware_console_page_rotate": "Växla med startsidan",
-+    "hardware_console_page_rotate_description": "Skärmen växlar mellan startsidan och en stillbild av den anslutna datorns skärm så länge den lyser. Alla som står vid enheten kan se den utan att logga in.",
++    "hardware_console_page_rotate_description": "Växlar mellan startsidan och en stillbild av den anslutna datorn. En tryckning på den skickar Escape för att väcka skärmen.",
 +    "hardware_console_page_success": "Konsolsidan har uppdaterats",
 +    "hardware_console_page_swipe": "Visa vid svepning",
-+    "hardware_console_page_swipe_description": "Svep åt höger på startsidan för att se en stillbild av den anslutna datorns skärm. Alla som står vid enheten kan se den utan att logga in.",
++    "hardware_console_page_swipe_description": "Svep åt höger på startsidan för att se en stillbild av den anslutna datorn. En tryckning på den skickar Escape för att väcka skärmen.",
 +    "hardware_console_page_title": "Konsolsida",
      "hardware_dim_display_after_title": "Dämpa efter",
      "hardware_display_brightness_high": "Hög",
      "hardware_display_brightness_low": "Låg",
 diff --git a/ui/localization/messages/tr.json b/ui/localization/messages/tr.json
-index 9045a200..c5ada828 100644
+index 9045a200..9be3bb75 100644
 --- a/ui/localization/messages/tr.json
 +++ b/ui/localization/messages/tr.json
 @@ -707,6 +707,15 @@
@@ -6665,18 +7964,18 @@ index 9045a200..c5ada828 100644
      "hardware_backlight_settings_success": "Arka ışık ayarları başarıyla güncellendi",
 +    "hardware_console_page_error": "Konsol sayfası ayarlanamadı: {error}",
 +    "hardware_console_page_off": "Kapalı",
-+    "hardware_console_page_off_description": "Ekran, bağlı bilgisayarın görüntüsünü göstermez.",
++    "hardware_console_page_off_description": "Ekranda sabit görüntü yok.",
 +    "hardware_console_page_rotate": "Ana sayfayla dönüşümlü göster",
-+    "hardware_console_page_rotate_description": "Ekran, açık olduğu sürece ana sayfa ile bağlı bilgisayarın ekranının sabit bir görüntüsü arasında geçiş yapar. Cihazın başındaki herkes oturum açmadan görebilir.",
++    "hardware_console_page_rotate_description": "Ana sayfa ile bağlı bilgisayarın sabit görüntüsü arasında geçiş yapar. Dokunmak, ekranı uyandırmak için Escape gönderir.",
 +    "hardware_console_page_success": "Konsol sayfası başarıyla güncellendi",
 +    "hardware_console_page_swipe": "Kaydırınca göster",
-+    "hardware_console_page_swipe_description": "Bağlı bilgisayarın ekranının sabit bir görüntüsünü görmek için ana sayfada sağa kaydırın. Cihazın başındaki herkes oturum açmadan görebilir.",
++    "hardware_console_page_swipe_description": "Bağlı bilgisayarın sabit görüntüsü için ana sayfada sağa kaydırın. Dokunmak, ekranı uyandırmak için Escape gönderir.",
 +    "hardware_console_page_title": "Konsol sayfası",
      "hardware_dim_display_after_title": "Karartma süresi",
      "hardware_display_brightness_high": "Yüksek",
      "hardware_display_brightness_low": "Düşük",
 diff --git a/ui/localization/messages/uk.json b/ui/localization/messages/uk.json
-index fd361c61..5fa00525 100644
+index fd361c61..e1b53352 100644
 --- a/ui/localization/messages/uk.json
 +++ b/ui/localization/messages/uk.json
 @@ -707,6 +707,15 @@
@@ -6685,18 +7984,18 @@ index fd361c61..5fa00525 100644
      "hardware_backlight_settings_success": "Налаштування підсвічування успішно оновлено",
 +    "hardware_console_page_error": "Не вдалося змінити сторінку консолі: {error}",
 +    "hardware_console_page_off": "Вимк.",
-+    "hardware_console_page_off_description": "Дисплей не показує зображення під'єднаного комп'ютера.",
++    "hardware_console_page_off_description": "На дисплеї немає знімка.",
 +    "hardware_console_page_rotate": "Чергувати з головною сторінкою",
-+    "hardware_console_page_rotate_description": "Поки дисплей світиться, на ньому чергуються головна сторінка та знімок екрана під'єднаного комп'ютера. Будь-хто біля пристрою може побачити його без входу.",
++    "hardware_console_page_rotate_description": "Чергує головну сторінку та знімок екрана під'єднаного комп'ютера. Дотик надсилає Escape, щоб розбудити екран.",
 +    "hardware_console_page_success": "Сторінку консолі успішно оновлено",
 +    "hardware_console_page_swipe": "Показувати після проведення",
-+    "hardware_console_page_swipe_description": "Проведіть праворуч на головній сторінці, щоб побачити знімок екрана під'єднаного комп'ютера. Будь-хто біля пристрою може побачити його без входу.",
++    "hardware_console_page_swipe_description": "Проведіть праворуч на головній сторінці, щоб побачити знімок екрана під'єднаного комп'ютера. Дотик надсилає Escape, щоб розбудити екран.",
 +    "hardware_console_page_title": "Сторінка консолі",
      "hardware_dim_display_after_title": "Притемнювати через",
      "hardware_display_brightness_high": "Висока",
      "hardware_display_brightness_low": "Низька",
 diff --git a/ui/localization/messages/zh-tw.json b/ui/localization/messages/zh-tw.json
-index ff430cb0..6248ce40 100644
+index ff430cb0..3a6e753c 100644
 --- a/ui/localization/messages/zh-tw.json
 +++ b/ui/localization/messages/zh-tw.json
 @@ -707,6 +707,15 @@
@@ -6705,18 +8004,18 @@ index ff430cb0..6248ce40 100644
      "hardware_backlight_settings_success": "背光設定已成功更新",
 +    "hardware_console_page_error": "設定主控台頁面失敗：{error}",
 +    "hardware_console_page_off": "關閉",
-+    "hardware_console_page_off_description": "螢幕不顯示所連接電腦的畫面。",
++    "hardware_console_page_off_description": "螢幕不顯示靜態畫面。",
 +    "hardware_console_page_rotate": "與首頁輪流顯示",
-+    "hardware_console_page_rotate_description": "螢幕亮起時，在首頁與所連接電腦螢幕的靜態畫面之間輪流顯示。裝置旁的任何人無需登入即可看到。",
++    "hardware_console_page_rotate_description": "在首頁與所連接電腦的靜態畫面之間輪流顯示。觸碰它會傳送 Escape 以喚醒螢幕。",
 +    "hardware_console_page_success": "主控台頁面已成功更新",
 +    "hardware_console_page_swipe": "滑動時顯示",
-+    "hardware_console_page_swipe_description": "在首頁向右滑動，即可查看所連接電腦螢幕的靜態畫面。裝置旁的任何人無需登入即可看到。",
++    "hardware_console_page_swipe_description": "在首頁向右滑動，即可查看所連接電腦的靜態畫面。觸碰它會傳送 Escape 以喚醒螢幕。",
 +    "hardware_console_page_title": "主控台頁面",
      "hardware_dim_display_after_title": "變暗時間",
      "hardware_display_brightness_high": "高",
      "hardware_display_brightness_low": "低",
 diff --git a/ui/localization/messages/zh.json b/ui/localization/messages/zh.json
-index 899553fc..b6cbd737 100644
+index 899553fc..b09db66c 100644
 --- a/ui/localization/messages/zh.json
 +++ b/ui/localization/messages/zh.json
 @@ -707,6 +707,15 @@
@@ -6725,12 +8024,12 @@ index 899553fc..b6cbd737 100644
      "hardware_backlight_settings_success": "背光设置更新成功。",
 +    "hardware_console_page_error": "设置控制台页面失败：{error}",
 +    "hardware_console_page_off": "关闭",
-+    "hardware_console_page_off_description": "屏幕不显示所连接计算机的画面。",
++    "hardware_console_page_off_description": "屏幕不显示静态画面。",
 +    "hardware_console_page_rotate": "与主页轮流显示",
-+    "hardware_console_page_rotate_description": "屏幕亮起时，在主页和所连接计算机屏幕的静态画面之间轮流显示。设备旁的任何人无需登录即可看到。",
++    "hardware_console_page_rotate_description": "在主页和所连接计算机的静态画面之间轮流显示。触摸它会发送 Escape 以唤醒屏幕。",
 +    "hardware_console_page_success": "控制台页面更新成功。",
 +    "hardware_console_page_swipe": "滑动时显示",
-+    "hardware_console_page_swipe_description": "在主页上向右滑动，可查看所连接计算机屏幕的静态画面。设备旁的任何人无需登录即可看到。",
++    "hardware_console_page_swipe_description": "在主页上向右滑动，可查看所连接计算机的静态画面。触摸它会发送 Escape 以唤醒屏幕。",
 +    "hardware_console_page_title": "控制台页面",
      "hardware_dim_display_after_title": "变暗时间",
      "hardware_display_brightness_high": "高",

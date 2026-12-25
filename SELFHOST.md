@@ -161,8 +161,12 @@ other display settings (`getConsolePage`, `setConsolePage`, stored as
 "Show on swipe" a swipe to the right on the home page opens it and a swipe to
 the left returns. With "Rotate with the home page" the display alternates
 between the two, 15 seconds each, only while the backlight is at its full
-level; the rotation waits on every other screen and does not keep the
-backlight awake. Anyone at the device sees the picture without signing in.
+level; the rotation waits on every other screen, does not keep the backlight
+awake, and goes to the console page only from a home page that was up for a
+whole interval, so after a start the home page is seen first. When the
+backlight dims or goes off the display returns to the main screen, in both
+modes. Anyone at the device sees the picture without signing in; the web UI
+does not say so.
 The page takes one still each time it comes up and does not follow the screen
 while it stays up. With a viewer connected that is a frame of the running
 video. With nobody connected the page starts the video as a screenshot does,
@@ -170,29 +174,45 @@ takes one frame and stops it again, at most once in 30 seconds; in between it
 shows the last still with its age. It does not start the video while a
 browser has paused it or while OS Services owns it, and it leaves the HDMI
 sleep due when it was due. It says "No signal" when no picture comes and "Not
-available" while OS Services has the video. The enrollment page of `0005`
-takes the display from the console page when an enrollment starts, and while
-the code shows nothing rotates and no still is taken; when the enrollment
-ends the display returns to the main screen. The page is part of the native
-display code, written by hand in the form of the generated files and not
-built with EEZ Studio, and it adds three calls to the native process, so it
-needs the native library rebuilt, which the release build does. Known cost:
-the native process holds about 0.3 MiB more for the still. The patch also
-raises the memory pool of the display library from 64 KiB to 128 KiB
-(`CONFIG_LV_MEM_SIZE_KILOBYTES` in `lvgl_defconfig`): every screen lives in
-that pool, the enrollment page of `0005` and this page together left about
-1 KiB of the old one, and the first draw of the home screen then emptied it,
-which halts the display on the boot screen with one thread of the native
-process at full load. The native process now logs at start how much of the
-pool is free and warns under 16 KiB; a later patch that adds a screen should
-check that line. It was tested with
-Go tests against a fake native interface and a fake clock (also changes
-during a capture, and the enrollment page in both directions), tests of the
-sampler on the build machine, and UI unit tests. It has not run on a device:
-nobody has seen the page, and the still is 300 pixels wide where the other
-pages suggest that about 20 pixels of the panel's long side are hidden. It
-needs `0005` for the enrollment page it yields to, and `0003` and `0004`,
-whose code and tests it changes next to.
+available" while OS Services has the video.
+When a person swipes to the page, or touches it while it is up, the device
+sends one Escape key press and release to the connected computer, to wake a
+screen that has blanked, and takes the still 1.5 seconds later and one more
+2 seconds after that; until the first it keeps the last still or says
+"Waking...". This is input to the computer that nobody at a keyboard typed:
+Escape can close a dialog or leave a full-screen view there. It is not sent
+by the rotation, not with the mode off, not while a session or a VNC viewer
+is connected or OS Services has the video, not while USB is not configured
+by the computer or its bus is suspended, not with the USB keyboard turned
+off, and at most once in 10 seconds. The two stills may start the video
+inside the limit of one start in 30 seconds. There is no setting for it; the
+action is one constant in `console_page_wake.go` (none, mouse or key).
+The enrollment page of `0005` takes the display from the console page when
+an enrollment starts, and while the code shows nothing rotates and no still
+is taken; when the enrollment ends the display returns to the main screen.
+The page is part of the native display code, written by hand in the form of
+the generated files and not built with EEZ Studio, and it adds calls to the
+native process, so it needs the native library rebuilt, which the release
+build does. Known cost: the native process holds about 0.3 MiB more for the
+still. The patch also raises the memory pool of the display library from
+64 KiB to 128 KiB (`CONFIG_LV_MEM_SIZE_KILOBYTES` in `lvgl_defconfig`): every
+screen lives in that pool, the enrollment page of `0005` and this page
+together left about 1 KiB of the old one, and the first draw of the home
+screen then emptied it, which halts the display on the boot screen with one
+thread of the native process at full load. The native process logs at each
+start how much of the pool is free (`lvgl memory after the screens`, scope
+`diagnostics`, in the app log at the default level) and warns under 16 KiB; a
+later patch that adds a screen should check that line. The page logs what it
+does under the scope `console_page`: `JETKVM_LOG_DEBUG=console_page` in the
+environment of the app shows each showing, still and video start.
+It was tested with Go tests against a fake native interface and a fake clock
+(also changes during a capture, the enrollment page in both directions and
+each rule of the key press), tests of the sampler on the build machine, and
+UI unit tests. An earlier build of it ran on one device in rotate mode; the
+changes after that (the return to the main screen on a dim display, the
+rotation rule after a start, the key press and the log lines) have not run
+on a device. It needs `0005` for the enrollment page it yields to, and `0003`
+and `0004`, whose code and tests it changes next to.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the
