@@ -405,7 +405,7 @@ export const scenarios: Record<string, (state: DeviceState) => void> = {
     dcFirmwareUpdate(state, {
       phase: "failed",
       bytesSent: 96000,
-      error: "the extension stopped answering at byte 96000 of 262144, after 4 attempts",
+      error: "the extension stopped answering at byte 96000 of 262144",
     }),
   "serial-console": state => extension(state, "serial-console"),
   "serial-buttons": state =>

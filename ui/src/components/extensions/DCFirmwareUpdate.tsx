@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 
-import { JsonRpcResponse, useJsonRpc } from "@/hooks/useJsonRpc";
+import { useJsonRpc } from "@/hooks/useJsonRpc";
 import {
   canCancelUpdate,
   DCFirmwareState,
+  firmwareChecksum,
   firmwareFileProblem,
   firmwarePieces,
+  firmwareSizeLimit,
+  rpcCall,
   isUpdateRunning,
   updatePercent,
 } from "@/utils/dcFirmware";
@@ -17,6 +20,7 @@ import { SettingsSection } from "@components/SettingsSection";
 import { m } from "@localizations/messages.js";
 
 const kilobytes = (bytes: number) => Math.round(bytes / 1024);
+const replyLimitMs = 10_000;
 
 export function DCFirmwareUpdate({
   firmware,
@@ -47,42 +51,37 @@ export function DCFirmwareUpdate({
   }, [running, refresh]);
 
   const call = (method: string, params: Record<string, unknown>) =>
-    new Promise<void>((resolve, reject) => {
-      send(method, params, (resp: JsonRpcResponse) => {
-        if ("error" in resp) {
-          reject(new Error(resp.error.data || resp.error.message || m.unknown_error()));
-          return;
-        }
-        resolve();
-      });
-    });
+    rpcCall(send, method, params, replyLimitMs, m.dc_firmware_no_reply());
 
   const start = async () => {
     setConfirming(false);
     if (!file) return;
     setError(null);
+    if (file.size > firmwareSizeLimit(firmware.maxSize)) {
+      setError(m.dc_firmware_file_too_large());
+      return;
+    }
     setUploading(true);
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const problem = firmwareFileProblem(bytes, firmware.maxSize);
-      if (problem) {
-        setError(
-          problem === "too-large"
-            ? m.dc_firmware_file_too_large()
-            : m.dc_firmware_not_a_firmware_file(),
-        );
+      if (firmwareFileProblem(bytes)) {
+        setError(m.dc_firmware_not_a_firmware_file());
         return;
       }
       for (const piece of firmwarePieces(bytes)) {
         await call("uploadDCFirmwareChunk", piece);
       }
-      await call("startDCFirmwareUpdate", {});
+      await call("startDCFirmwareUpdate", {
+        size: bytes.length,
+        crc32: firmwareChecksum(bytes),
+      });
       setFile(null);
-      refresh();
     } catch (cause) {
       setError(m.dc_firmware_start_error({ error: (cause as Error).message }));
     } finally {
       setUploading(false);
+      // Also after a failure: a start whose reply was lost may be running.
+      refresh();
     }
   };
 
@@ -209,10 +208,12 @@ export function DCFirmwareUpdate({
           data-testid="dc-firmware-result"
           className="text-[13px] leading-5 text-ink"
         >
-          {m.dc_firmware_done({
-            oldVersion: version(update.oldVersion),
-            newVersion: version(update.newVersion),
-          })}
+          {update.newVersion && update.newVersion === update.oldVersion
+            ? m.dc_firmware_done_same_version({ version: update.newVersion })
+            : m.dc_firmware_done({
+                oldVersion: version(update.oldVersion),
+                newVersion: version(update.newVersion),
+              })}
         </p>
       )}
       {!busy && update?.phase === "failed" && (
@@ -225,13 +226,10 @@ export function DCFirmwareUpdate({
       <ConfirmDialog
         open={confirming}
         onClose={() => setConfirming(false)}
-        variant="warning"
-        title={m.dc_firmware_confirm_title()}
-        description={
-          <>
-            <p>{m.dc_firmware_confirm_power_stays()}</p>
-            <p>{m.dc_firmware_confirm_try_first()}</p>
-          </>
+        title={
+          firmware.version
+            ? m.dc_firmware_confirm_title({ version: firmware.version })
+            : m.dc_firmware_confirm_title_unknown()
         }
         confirmText={m.dc_firmware_update_button()}
         onConfirm={start}

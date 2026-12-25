@@ -6,11 +6,14 @@ import { test } from "node:test";
 const source = readFileSync(new URL("../src/utils/dcFirmware.ts", import.meta.url), "utf8");
 const {
   canCancelUpdate,
+  firmwareChecksum,
   firmwareFileLimit,
   firmwareFileProblem,
   firmwarePieceSize,
   firmwarePieces,
+  firmwareSizeLimit,
   isUpdateRunning,
+  rpcCall,
   updatePercent,
 } = await import(
   `data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(source)).toString("base64")}`
@@ -58,23 +61,67 @@ test("a file that is exactly one piece gives one piece, an empty file none", () 
 });
 
 test("a file without the firmware header is refused before the upload", () => {
-  assert.equal(firmwareFileProblem(new Uint8Array(400), 409600), "not-firmware");
-  assert.equal(firmwareFileProblem(image(8), 409600), "not-firmware");
-  assert.equal(
-    firmwareFileProblem(new TextEncoder().encode("JKDX".padEnd(64)), 409600),
-    "not-firmware",
-  );
-  assert.equal(firmwareFileProblem(image(400), 409600), null);
+  assert.equal(firmwareFileProblem(new Uint8Array(400)), "not-firmware");
+  assert.equal(firmwareFileProblem(image(8)), "not-firmware");
+  assert.equal(firmwareFileProblem(new TextEncoder().encode("JKDX".padEnd(64))), "not-firmware");
+  assert.equal(firmwareFileProblem(image(400)), null);
 });
 
-test("a file larger than the extension or the KVM takes is refused", () => {
-  assert.equal(firmwareFileProblem(image(409601), 409600), "too-large");
-  assert.equal(firmwareFileProblem(image(409600), 409600), null);
-  assert.equal(firmwareFileProblem(image(firmwareFileLimit + 1), 0), "too-large");
-  assert.equal(
-    firmwareFileProblem(image(firmwareFileLimit + 1), 8 * firmwareFileLimit),
-    "too-large",
+test("the size limit is the smaller of what the extension and the KVM take", () => {
+  assert.equal(firmwareSizeLimit(409600), 409600);
+  assert.equal(firmwareSizeLimit(0), firmwareFileLimit);
+  assert.equal(firmwareSizeLimit(8 * firmwareFileLimit), firmwareFileLimit);
+});
+
+test("the checksum is the CRC-32 the KVM computes, as 8 hex digits", () => {
+  assert.equal(firmwareChecksum(new TextEncoder().encode("123456789")), "cbf43926");
+  assert.equal(firmwareChecksum(new Uint8Array(0)), "00000000");
+  // A value with a leading zero keeps its 8 digits.
+  assert.equal(firmwareChecksum(new TextEncoder().encode("33")), "0a6216d9");
+  assert.match(firmwareChecksum(image(5000)), /^[0-9a-f]{8}$/);
+});
+
+const noReply = "The KVM did not answer.";
+
+test("a call ends with the reply", async () => {
+  const send = async (method, params, callback) => {
+    setTimeout(() => callback({ result: null }), 1);
+    return true;
+  };
+  await rpcCall(send, "startDCFirmwareUpdate", {}, 1000, noReply);
+});
+
+test("a call ends with the error of the reply", async () => {
+  const send = async (method, params, callback) => {
+    callback({ error: { message: "Internal error", data: "the update was cancelled" } });
+    return true;
+  };
+  await assert.rejects(rpcCall(send, "x", {}, 1000, noReply), /the update was cancelled/);
+});
+
+test("a call that cannot be sent ends at once", async () => {
+  const started = Date.now();
+  await assert.rejects(
+    rpcCall(async () => false, "x", {}, 5000, noReply),
+    /The KVM did not answer/,
   );
+  await assert.rejects(
+    rpcCall(() => Promise.reject(new Error("closed")), "x", {}, 5000, noReply),
+    /The KVM did not answer/,
+  );
+  assert.ok(Date.now() - started < 1000);
+});
+
+test("a call without a reply ends after the limit, and a late reply changes nothing", async () => {
+  let late;
+  const send = async (method, params, callback) => {
+    late = callback;
+    return true;
+  };
+  const started = Date.now();
+  await assert.rejects(rpcCall(send, "x", {}, 30, noReply), /The KVM did not answer/);
+  assert.ok(Date.now() - started >= 25);
+  late({ result: null });
 });
 
 test("an update runs until it is done or failed", () => {

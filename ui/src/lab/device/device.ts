@@ -167,11 +167,7 @@ export function createLabDevice(scenario: string) {
       window.clearInterval(dcFirmwareTimer);
       const { update } = values.getDCFirmwareState as { update: Params };
       merge("getDCFirmwareState", {
-        update: {
-          ...update,
-          phase: "failed",
-          error: "the update was cancelled; the extension keeps its current firmware",
-        },
+        update: { ...update, phase: "failed", error: "the update was cancelled" },
       });
     },
     setWakeOnLanDevices: ({ params }) => {

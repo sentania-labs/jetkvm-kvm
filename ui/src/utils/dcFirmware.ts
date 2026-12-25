@@ -23,15 +23,80 @@ export const firmwareFileLimit = 1024 * 1024;
 
 const firmwareMagic = [0x4a, 0x4b, 0x44, 0x43]; // "JKDC"
 
-export function firmwareFileProblem(
-  bytes: Uint8Array,
-  maxSize: number,
-): "not-firmware" | "too-large" | null {
+// The size is known before the file is read, so a file that is too large is
+// never loaded into memory.
+export function firmwareSizeLimit(maxSize: number) {
+  return maxSize > 0 ? Math.min(maxSize, firmwareFileLimit) : firmwareFileLimit;
+}
+
+export function firmwareFileProblem(bytes: Uint8Array): "not-firmware" | null {
   if (bytes.length < 16 || firmwareMagic.some((byte, index) => bytes[index] !== byte)) {
     return "not-firmware";
   }
-  const limit = maxSize > 0 ? Math.min(maxSize, firmwareFileLimit) : firmwareFileLimit;
-  return bytes.length > limit ? "too-large" : null;
+  return null;
+}
+
+let crcTable: Uint32Array | null = null;
+
+// CRC-32 (IEEE 802.3, as zlib) of the file, as the 8 hex digits the KVM
+// compares with what it received.
+export function firmwareChecksum(bytes: Uint8Array) {
+  if (!crcTable) {
+    crcTable = new Uint32Array(256);
+    for (let index = 0; index < 256; index++) {
+      let value = index;
+      for (let bit = 0; bit < 8; bit++) {
+        value = value & 1 ? (value >>> 1) ^ 0xedb88320 : value >>> 1;
+      }
+      crcTable[index] = value >>> 0;
+    }
+  }
+  let crc = 0xffffffff;
+  for (const byte of bytes) crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  return ((crc ^ 0xffffffff) >>> 0).toString(16).padStart(8, "0");
+}
+
+interface RpcReply {
+  result?: unknown;
+  error?: { data?: unknown; message: string };
+}
+
+type RpcSend = (
+  method: string,
+  params: unknown,
+  callback: (reply: RpcReply) => void,
+) => Promise<boolean>;
+
+// One RPC call that always ends: with the reply, or with an error when the
+// request cannot be sent or no reply arrives in time.
+export function rpcCall(
+  send: RpcSend,
+  method: string,
+  params: unknown,
+  limitMs: number,
+  noReply: string,
+) {
+  return new Promise<void>((resolve, reject) => {
+    let ended = false;
+    const end = (error?: string) => {
+      if (ended) return;
+      ended = true;
+      clearTimeout(timer);
+      if (error === undefined) resolve();
+      else reject(new Error(error));
+    };
+    const timer = setTimeout(() => end(noReply), limitMs);
+    send(method, params, reply => {
+      const { error } = reply;
+      if (!error) end();
+      else end((typeof error.data === "string" && error.data) || error.message || noReply);
+    }).then(
+      sent => {
+        if (!sent) end(noReply);
+      },
+      () => end(noReply),
+    );
+  });
 }
 
 export function firmwarePieces(bytes: Uint8Array, pieceSize = firmwarePieceSize) {
