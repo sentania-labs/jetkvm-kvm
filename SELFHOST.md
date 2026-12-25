@@ -29,14 +29,14 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are nine: `0001` to `0007`, `0011` and `0012`. The numbers `0008`
+Today there are ten: `0001` to `0007`, `0011`, `0012` and `0015`. The numbers `0008`
 to `0010` were three USB reconnect patches, taken out again until there is
 more data on the fault they were written for; the numbers are not reused.
 `0002` needs `0001`, `0003` needs PR 1944 from `overlay-prs.txt`, `0004`
 needs `0003`, `0005` needs `0003` and `0004`, `0006` needs `0002`, `0003` and
 `0004`, `0007` needs `0006`, `0011` needs `0003`, `0004` and `0005`, and
-`0012` needs `0003`, `0004` and `0005`; apart from that each is droppable on
-its own.
+`0012` needs `0003`, `0004` and `0005`, and `0015` needs `0012`; apart
+from that each is droppable on its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -213,6 +213,20 @@ return to the main screen on a dim display held, and the key press woke the
 computer's screen. The removal of the age text after that has not run on a
 device. It needs `0005` for the enrollment page it yields to, and `0003`
 and `0004`, whose code and tests it changes next to.
+
+`0015` adds the RPC `getDisplayScreen` and an end-to-end spec for the console
+page of `0012`. The RPC returns the name of the screen that the built-in
+display shows (`home_screen`, `console_screen` and so on, empty while the
+display has not started). It reads only, has no UI and no setting, and has
+the access of the other display getters. `ui/e2e/console-page.spec.ts` uses
+it: the setting and its three modes, kept over a reload and a reboot; rotate
+shows each page for its 15 seconds and off takes the console page away; a
+viewer's video keeps playing while the console page is up. The spec does not
+change how the device is protected and uses no shell on it: with a password
+on the device it signs in with `JETKVM_PASSWORD`, and skips when that does
+not open it. Each test puts back the settings it changed and fails, naming
+them, when it could not. The RPC has a Go test. The spec passes the static
+checks; in this form it has not run on a device. It needs `0012`.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the
