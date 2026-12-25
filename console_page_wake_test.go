@@ -69,7 +69,6 @@ func TestConsolePageWakesTheScreenWhenAPersonOpensIt(t *testing.T) {
 	w.advance(time.Millisecond)
 	w.expectCounts(1, 1, 1)
 	w.expectPicture()
-	w.expectLabel("console_age", "")
 
 	// One more, for a screen that was not ready at the first.
 	w.advance(consoleWakeRefresh - time.Millisecond)
@@ -97,9 +96,8 @@ func TestConsolePageWakesTheScreenWhenAPersonTouchesIt(t *testing.T) {
 	w.expectActions(1)
 	w.advance(consoleTouchSettle)
 	w.expectActions(2)
-	// The last still stays up, with its age, until the new one.
+	// The last still stays up until the new one.
 	w.expectPicture()
-	w.expectLabel("console_age", "1 min ago")
 	w.expectCounts(2, 0, 0)
 
 	w.advance(consoleWakeSettle)

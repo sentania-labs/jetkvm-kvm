@@ -121,7 +121,6 @@ typedef struct _objects_t {
     lv_obj_t *local_access_button;
     lv_obj_t *obj3;
     lv_obj_t *console_header;
-    lv_obj_t *console_age;
     lv_obj_t *console_image;
     lv_obj_t *console_message;
     lv_obj_t *console_message_title;

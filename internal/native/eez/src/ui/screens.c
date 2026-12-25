@@ -2673,16 +2673,6 @@ void create_screen_console_screen() {
                     add_style_label_font16(obj);
                     lv_label_set_text(obj, "Console");
                 }
-                {
-                    // ConsoleAge
-                    lv_obj_t *obj = lv_label_create(parent_obj);
-                    objects.console_age = obj;
-                    lv_obj_set_pos(obj, 0, 0);
-                    lv_obj_set_size(obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-                    add_style_label_font16(obj);
-                    lv_obj_set_style_text_color(obj, lv_color_hex(0xff94a3b8), LV_PART_MAIN | LV_STATE_DEFAULT);
-                    lv_label_set_text(obj, "");
-                }
             }
         }
         {

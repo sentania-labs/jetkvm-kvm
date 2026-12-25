@@ -377,7 +377,6 @@ func (h *consoleTest) expectMessage(title string) {
 	h.t.Helper()
 	h.expectLabel("console_message_title", title)
 	h.expectLabel("console_resolution", "")
-	h.expectLabel("console_age", "")
 	h.native.mu.Lock()
 	defer h.native.mu.Unlock()
 	if !h.native.hidden["console_image"] || h.native.hidden["console_message"] {
@@ -411,7 +410,6 @@ func TestConsolePageOpensOnSwipeAndStaysUp(t *testing.T) {
 	h.expectCounts(1, 0, 0)
 	h.expectPicture()
 	h.expectLabel("console_resolution", "1920 x 1080")
-	h.expectLabel("console_age", "")
 
 	// It is a still: the page takes no other frame while it stays up.
 	h.advance(5 * time.Minute)
@@ -438,7 +436,6 @@ func TestConsolePageRotatesWithTheHomePage(t *testing.T) {
 	// A viewer is connected: each showing has a fresh frame, and the video
 	// is neither started nor stopped for it.
 	h.expectCounts(2, 0, 0)
-	h.expectLabel("console_age", "")
 
 	// Rotation is no activity: it does not keep the backlight awake.
 	backlightLock.Lock()
@@ -486,7 +483,6 @@ func TestConsolePageStopsWhileTheBacklightIsDimOrOff(t *testing.T) {
 			h.advance(time.Second)
 			h.expectScreen(consoleScreen)
 			h.expectCounts(2, 0, 0)
-			h.expectLabel("console_age", "")
 		})
 	}
 }
@@ -515,7 +511,6 @@ func TestConsolePageOpenedByASwipeGoesHomeWhenTheBacklightDims(t *testing.T) {
 			h.swipeRight()
 			h.expectScreen(consoleScreen)
 			h.expectCounts(2, 0, 0)
-			h.expectLabel("console_age", "")
 		})
 	}
 }
@@ -624,33 +619,25 @@ func TestConsolePageWakesAStoppedCaptureOncePerInterval(t *testing.T) {
 		t.Fatalf("the page waited %v for a frame, want %v", h.native.asks, want)
 	}
 	h.expectPicture()
-	h.expectLabel("console_age", "")
 
-	// Within the interval the last still comes up again, with its age.
+	// Within the interval the last still comes up again.
 	h.swipeLeft()
 	h.advance(20 * time.Second)
 	h.swipeRight()
 	h.expectCounts(1, 1, 1)
 	h.expectPicture()
-	h.expectLabel("console_age", "20 s ago")
 	h.expectLabel("console_resolution", "1920 x 1080")
 
-	// The age follows the clock while the page is up.
-	h.advance(consoleAgeInterval)
-	h.expectLabel("console_age", "25 s ago")
-
 	h.swipeLeft()
-	h.advance(consoleWakeInterval - 25*time.Second - time.Nanosecond)
+	h.advance(consoleWakeInterval - 20*time.Second - time.Nanosecond)
 	h.swipeRight()
 	h.expectCounts(1, 1, 1)
-	h.expectLabel("console_age", "29 s ago")
 
 	// Exactly one interval after the showing that woke the capture.
 	h.swipeLeft()
 	h.advance(time.Nanosecond)
 	h.swipeRight()
 	h.expectCounts(2, 2, 2)
-	h.expectLabel("console_age", "")
 }
 
 func TestConsolePageRotationGetsAFreshStillEachTimeWithNobodyConnected(t *testing.T) {
@@ -660,7 +647,6 @@ func TestConsolePageRotationGetsAFreshStillEachTimeWithNobodyConnected(t *testin
 		h.advance(consoleRotateInterval)
 		h.expectScreen(consoleScreen)
 		h.expectCounts(showing, showing, showing)
-		h.expectLabel("console_age", "")
 		h.advance(consoleRotateInterval)
 		h.expectScreen(consoleHomeScreen)
 	}
@@ -673,7 +659,6 @@ func TestConsolePageTakesAFreshFrameEachTimeWhileAViewerIsConnected(t *testing.T
 	for showing := 1; showing <= 3; showing++ {
 		h.swipeRight()
 		h.expectCounts(showing, 0, 0)
-		h.expectLabel("console_age", "")
 		h.swipeLeft()
 		h.advance(2 * time.Second)
 	}
@@ -731,7 +716,6 @@ func TestConsolePageIsNotAvailableWhileOSServicesOwnsTheVideo(t *testing.T) {
 	h.swipeRight()
 	h.expectCounts(2, 0, 0)
 	h.expectPicture()
-	h.expectLabel("console_age", "")
 }
 
 func TestConsolePageKeepsItsStillWhileAPersonPausedTheVideo(t *testing.T) {
@@ -754,45 +738,22 @@ func TestConsolePageKeepsItsStillWhileAPersonPausedTheVideo(t *testing.T) {
 	// The video is not started against the pause.
 	h.expectCounts(1, 1, 1)
 	h.expectPicture()
-	h.expectLabel("console_age", "1 min ago")
 }
 
-func TestConsolePageShowsTheAgeOfAStillThatStaysUp(t *testing.T) {
+func TestConsolePageRunsNoTimerWhenItIsGone(t *testing.T) {
 	h := useConsolePage(t, ConsolePageSwipe)
 	h.native.running = true
 
+	// The page does not follow the screen while it stays up.
 	h.swipeRight()
-	h.advance(consoleStillFresh - time.Second)
-	h.expectLabel("console_age", "")
-	h.advance(consoleAgeInterval)
-	h.expectLabel("console_age", "1 min ago")
 	h.advance(2 * time.Hour)
-	h.expectLabel("console_age", "2 h ago")
 	h.expectCounts(1, 0, 0)
 
-	// Nothing follows the clock when the page is gone.
 	h.swipeLeft()
 	h.advance(time.Hour)
-	h.expectLabel("console_age", "2 h ago")
 	for _, timer := range h.timers {
 		if !timer.stopped && !timer.fired {
 			t.Fatal("a timer runs while the page is not up")
-		}
-	}
-}
-
-func TestConsolePageAgeText(t *testing.T) {
-	for age, want := range map[time.Duration]string{
-		0:                       "1 s ago",
-		20 * time.Second:        "20 s ago",
-		59*time.Second + 999999: "59 s ago",
-		time.Minute:             "1 min ago",
-		59 * time.Minute:        "59 min ago",
-		time.Hour:               "1 h ago",
-		49 * time.Hour:          "49 h ago",
-	} {
-		if got := consoleAgeText(age); got != want {
-			t.Errorf("a still of %v is %q, want %q", age, got, want)
 		}
 	}
 }
@@ -1004,7 +965,6 @@ func TestConsolePageShowsNoStillOfAShowingThatEnded(t *testing.T) {
 			h.expectCounts(1, 0, 0)
 			h.expectShown(0)
 			h.expectLabel("console_resolution", "")
-			h.expectLabel("console_age", "")
 		})
 		t.Run(name+" while the video starts", func(t *testing.T) {
 			h := useConsolePage(t, ConsolePageSwipe)
@@ -1060,7 +1020,6 @@ func TestConsolePageTakesAStillWhenTheBacklightLightsItAgain(t *testing.T) {
 	h.expectCounts(1, 0, 0)
 	h.expectShown(1)
 	h.expectPicture()
-	h.expectLabel("console_age", "")
 }
 
 func TestConsolePageAsksNothingWhenAnotherScreenComesUpFirst(t *testing.T) {
@@ -1085,7 +1044,7 @@ func TestConsolePageAsksNothingWhenAnotherScreenComesUpFirst(t *testing.T) {
 	}
 }
 
-func TestConsolePageAStillOfAnEarlierShowingIsNotFresh(t *testing.T) {
+func TestConsolePageKeepsTheStillOfAnEarlierShowingWhenTheNextGetsNone(t *testing.T) {
 	h := useConsolePage(t, ConsolePageSwipe)
 	h.native.running = true
 	pause := func(paused bool) {
@@ -1117,14 +1076,13 @@ func TestConsolePageAStillOfAnEarlierShowingIsNotFresh(t *testing.T) {
 	h.expectScreen(consoleScreen)
 
 	// The second showing asked for itself, and the still of the first
-	// showing is up as the last still, with its age.
+	// showing is up as the last still.
 	if asks := h.asks(); asks != 2 {
 		t.Fatalf("the page asked the capture %d times, want once for each showing", asks)
 	}
 	h.expectCounts(1, 0, 0)
 	h.expectShown(1)
 	h.expectPicture()
-	h.expectLabel("console_age", "1 s ago")
 }
 
 func TestConsolePageEachShowingGetsItsOwnStill(t *testing.T) {
@@ -1140,7 +1098,6 @@ func TestConsolePageEachShowingGetsItsOwnStill(t *testing.T) {
 	h.expectCounts(2, 0, 0)
 	h.expectShown(2)
 	h.expectPicture()
-	h.expectLabel("console_age", "")
 }
 
 func TestConsolePageFollowsTheOwnerOfTheVideoWhileItIsUp(t *testing.T) {
@@ -1157,17 +1114,15 @@ func TestConsolePageFollowsTheOwnerOfTheVideoWhileItIsUp(t *testing.T) {
 	h.expectMessage("Not available")
 	h.expectCounts(1, 0, 0)
 
-	// It gives the video back: the last still is up with its age, and a
+	// It gives the video back: the last still is up, and a
 	// new one comes when the computer has had its time.
 	h.ownVideo(false)
 	h.expectPicture()
-	h.expectLabel("console_age", "1 min ago")
 	h.expectCounts(1, 0, 0)
 	h.advance(hardwareCaptureRestartDelay)
 	h.expectCounts(2, 0, 0)
 	h.expectShown(2)
 	h.expectPicture()
-	h.expectLabel("console_age", "")
 }
 
 func TestConsolePageThatCameUpWithoutTheVideoGetsItsStillLater(t *testing.T) {
@@ -1215,7 +1170,6 @@ func TestConsolePageADeniedVideoStartUsesNoWakeInterval(t *testing.T) {
 	h.swipeRight()
 	h.expectCounts(1, 1, 1)
 	h.expectPicture()
-	h.expectLabel("console_age", "")
 }
 
 func TestConsolePageSettingIsSavedAndAppliedInOneStep(t *testing.T) {
