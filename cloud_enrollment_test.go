@@ -23,9 +23,11 @@ type fakeEnrollmentCloud struct {
 
 	mu          sync.Mutex
 	startStatus int
-	userCode    string
-	interval    int
-	lifetime    time.Duration
+	// retryAfter is the header of every 429.
+	retryAfter string
+	userCode   string
+	interval   int
+	lifetime   time.Duration
 	// answers are given to the polls in order. The last one repeats.
 	answers     []fakeEnrollmentAnswer
 	starts      []map[string]string
@@ -85,6 +87,9 @@ func setupCloudEnrollmentTest(t *testing.T) *fakeEnrollmentCloud {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
+		if f.retryAfter != "" {
+			w.Header().Set("Retry-After", f.retryAfter)
+		}
 		if f.redirectTo != "" {
 			http.Redirect(w, r, f.redirectTo, http.StatusTemporaryRedirect)
 			return

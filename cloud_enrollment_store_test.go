@@ -446,6 +446,15 @@ func TestCloudEnrollmentPollsSlowerWhenItIsNotNew(t *testing.T) {
 			t.Fatalf("the poll after the refusal came %s later", gap)
 		}
 	})
+	t.Run("told how long to wait", func(t *testing.T) {
+		f := setup(t)
+		f.retryAfter = "120"
+		f.answers = []fakeEnrollmentAnswer{{http.StatusTooManyRequests, nil}, {http.StatusOK, map[string]any{"status": "pending"}}}
+		startStoredEnrollment(t)
+		if gap := gaps(f, 0); gap < 120*unit-unit {
+			t.Fatalf("the poll after the refusal came %s later", gap)
+		}
+	})
 	t.Run("the cloud asked for a longer interval", func(t *testing.T) {
 		if got := cloudEnrollmentSlow(300 * cloudEnrollmentIntervalUnit); got != 300*cloudEnrollmentIntervalUnit {
 			t.Fatalf("the interval is %s", got)
@@ -554,4 +563,52 @@ func TestCloudEnrollmentCancelAfterARestart(t *testing.T) {
 	}
 	expectNoStoredEnrollment(t)
 	expectOneWithdrawal(t, f)
+}
+
+func TestCloudEnrollmentStartWaitsAsLongAsTheCloudSays(t *testing.T) {
+	f := setupCloudEnrollmentTest(t)
+	cloudEnrollmentIntervalUnit = time.Millisecond
+	f.startStatus, f.retryAfter = http.StatusTooManyRequests, "500"
+	starts := func() int {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return len(f.starts)
+	}
+	for range 3 {
+		if _, err := rpcStartCloudEnrollment(nil); err == nil || !strings.Contains(err.Error(), "status 429, try again in 1 min") {
+			t.Fatalf("the refused start gave %v", err)
+		}
+	}
+	if got := starts(); got != 1 {
+		t.Fatalf("the cloud was asked %d times", got)
+	}
+
+	f.mu.Lock()
+	f.startStatus = http.StatusCreated
+	f.mu.Unlock()
+	// Another cloud has not refused anything.
+	config.CloudURL = f.server.URL + "/."
+	if _, err := rpcStartCloudEnrollment(nil); err == nil || strings.Contains(err.Error(), "429") {
+		t.Fatalf("another cloud gave %v", err)
+	}
+	config.CloudURL = f.server.URL
+	time.Sleep(550 * time.Millisecond)
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+		t.Fatalf("the start after the wait gave %v", err)
+	}
+}
+
+func TestCloudEnrollmentRetryAfter(t *testing.T) {
+	for header, want := range map[string]time.Duration{
+		"": 0, "junk": 0, "-5": 0, "0": 0, "90": 90, "604800": cloudEnrollmentMaxRetryAfter, "99999999999999999999": 0,
+	} {
+		resp := &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {header}}}
+		if got := cloudEnrollmentRetryAfter(resp); got != want*cloudEnrollmentIntervalUnit {
+			t.Errorf("%q is %s", header, got)
+		}
+		resp.StatusCode = http.StatusOK
+		if got := cloudEnrollmentRetryAfter(resp); got != 0 {
+			t.Errorf("%q without a refusal is %s", header, got)
+		}
+	}
 }
