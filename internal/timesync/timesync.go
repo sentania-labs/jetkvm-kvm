@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sync/atomic"
 	"time"
 
 	"github.com/jetkvm/kvm/internal/network/types"
@@ -38,7 +39,8 @@ type TimeSync struct {
 	rtcDevice     *os.File //nolint:unused
 	rtcLock       *sync.Mutex
 
-	syncSuccess bool
+	// Read from other goroutines while the sync loop runs.
+	syncSuccess atomic.Bool
 	timer       *time.Timer
 
 	clockHook     ClockHook
@@ -201,8 +203,7 @@ func (t *TimeSync) timeSyncLoop() {
 			continue
 		}
 
-		isInitialSync := !t.syncSuccess
-		t.syncSuccess = true
+		isInitialSync := !t.syncSuccess.Swap(true)
 
 		t.l.Info().Str("now", time.Now().Format(time.RFC3339)).
 			Str("time_taken", time.Since(start).String()).
@@ -337,7 +338,7 @@ func (t *TimeSync) Sync() error {
 
 // IsSyncSuccess returns true if the system time is synchronized
 func (t *TimeSync) IsSyncSuccess() bool {
-	return t.syncSuccess
+	return t.syncSuccess.Load()
 }
 
 // Start starts the time sync
