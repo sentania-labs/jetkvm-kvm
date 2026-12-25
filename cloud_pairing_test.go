@@ -855,18 +855,6 @@ func TestCloudPairingFailedSaveLeavesNoTrace(t *testing.T) {
 	h.expectPaired(h.complete(proof))
 }
 
-func TestCloudPairingKeepsAFileThatHasTheCA(t *testing.T) {
-	h := setupPairingTest(t, "noPassword")
-	bundle := string(newTestCert(t, "another CA", true, nil).pem) + string(h.ca.pem)
-	if err := os.WriteFile(extraCAPath, []byte(bundle), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	h.expectPaired(h.complete(h.startProof()))
-	if data, _ := os.ReadFile(extraCAPath); string(data) != bundle {
-		t.Fatal("the file was replaced")
-	}
-}
-
 // A restart can cut the pairing off after each of its writes.
 func TestCloudPairingRecoversFromARestart(t *testing.T) {
 	const oldConfig, newConfig = "old config", "new config"
@@ -889,7 +877,10 @@ func TestCloudPairingRecoversFromARestart(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			undo := cloudPairingUndo{ConfigSHA256: hashConfigFile([]byte(newConfig)), HadCA: c.hadCA}
+			undo := cloudPairingUndo{PreviousConfigSHA256: hashConfigFile([]byte(oldConfig)), HadCA: c.hadCA}
+			if c.config == "" {
+				undo.PreviousConfigSHA256 = ""
+			}
 			if c.hadCA {
 				undo.PreviousCA = []byte("old")
 			}

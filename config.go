@@ -2,7 +2,6 @@ package kvm
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -450,34 +449,6 @@ func saveConfig(path string) error {
 	}
 
 	logger.Info().Str("path", path).Msg("config saved")
-	return nil
-}
-
-// replaceConfigFile writes the config in one step: the file has the old content or the new
-// one, whatever happens. before gets the new content, and the file is not touched when it
-// fails; after runs once the file is replaced. No other save comes between the three.
-func replaceConfigFile(before func(data []byte) error, after func()) error {
-	configLock.Lock()
-	defer configLock.Unlock()
-
-	data, err := json.MarshalIndent(config, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to encode config: %w", err)
-	}
-	data = append(data, '\n')
-	if err := before(data); err != nil {
-		return err
-	}
-	err = writeFileAtomic(configPath, data, 0o644)
-	var notDurable *notDurableError
-	if err != nil && !errors.As(err, &notDurable) {
-		return fmt.Errorf("failed to replace config file: %w", err)
-	}
-	if notDurable != nil {
-		logger.Error().Err(notDurable).Msg("config saved but not flushed")
-	}
-	after()
-	logger.Info().Str("path", configPath).Msg("config saved")
 	return nil
 }
 

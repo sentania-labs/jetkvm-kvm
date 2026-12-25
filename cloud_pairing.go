@@ -269,8 +269,8 @@ func (p *cloudPairingManager) getState() CloudPairingState {
 	return CloudPairingState{Status: "pending", Code: session.code, AskedBy: session.askedBy, ExpiresAt: &expiresAt}
 }
 
-// cancel ends the pairing. A request that is at work stores nothing after this, unless it
-// has stored everything already.
+// cancel ends the pairing. A request that is at work stores nothing after this, unless its
+// save has begun: that one goes on to its end.
 func (p *cloudPairingManager) cancel() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -594,7 +594,7 @@ type cloudPairingChange struct {
 	operation *cloudPairingOperation
 	apiURL    string
 	appURL    string
-	ca        []byte // the canonical PEM, nil when the cloud sent none
+	ca        []byte // the certificates to add, as canonical PEM, nil when the cloud sent none
 	roots     *x509.CertPool
 	// newHash is the password that sets the device up, "" for none.
 	newHash string
@@ -621,8 +621,18 @@ func newCloudPairingChange(operation *cloudPairingOperation, request CloudPairin
 			return invalid(cloudPairingErrInvalidCA, candidate.check.Error)
 		}
 		change.ca = candidate.pem
+		_, merged, _, err := extraCAFileWith(candidate.pem)
+		if errors.Is(err, errExtraCAUnusable) {
+			return invalid(cloudPairingErrInvalidCA, extraCAErrTooLarge)
+		} else if err != nil {
+			cloudLogger.Error().Err(err).Msg("cloud pairing cannot be stored")
+			return nil, &cloudPairingRefusal{status: http.StatusInternalServerError, code: cloudPairingErrSaveFailed}
+		}
+		// The roots the device has once the pairing is stored.
 		change.roots = rootcerts.ServerCertPool().Clone()
-		change.roots.AppendCertsFromPEM(candidate.pem)
+		for _, cert := range usableExtraCAs(merged) {
+			change.roots.AddCert(cert)
+		}
 	}
 	if operation.authMode != "" && request.SetLocalPassword != nil {
 		return nil, &cloudPairingRefusal{
@@ -648,6 +658,18 @@ func newCloudPairingChange(operation *cloudPairingOperation, request CloudPairin
 	return change, nil
 }
 
+// applyTo puts the change into a config.
+func (change *cloudPairingChange) applyTo(c *Config) {
+	c.CloudURL, c.CloudAppURL = change.apiURL, change.appURL
+	if change.operation.authMode != "" {
+		return
+	}
+	c.LocalAuthMode = "noPassword"
+	if change.newHash != "" {
+		c.LocalAuthMode, c.HashedPassword = "password", change.newHash
+	}
+}
+
 // commit stores the change, all of it or nothing. The caller holds localAccessMu.
 func (change *cloudPairingChange) commit() error {
 	if config.CloudToken != "" {
@@ -658,16 +680,10 @@ func (change *cloudPairingChange) commit() error {
 		return errCloudEnrollmentCancelled
 	}
 
-	apiURL, appURL, authMode, hash := config.CloudURL, config.CloudAppURL, config.LocalAuthMode, config.HashedPassword
-	config.CloudURL, config.CloudAppURL = change.apiURL, change.appURL
-	if change.operation.authMode == "" {
-		config.LocalAuthMode = "noPassword"
-		if change.newHash != "" {
-			config.LocalAuthMode, config.HashedPassword = "password", change.newHash
+	if err := change.save(); err != nil {
+		if errors.Is(err, errCloudEnrollmentCancelled) {
+			return err
 		}
-	}
-	if err := saveConfigWithExtraCA(change.ca); err != nil {
-		config.CloudURL, config.CloudAppURL, config.LocalAuthMode, config.HashedPassword = apiURL, appURL, authMode, hash
 		return &cloudPairingSaveError{err}
 	}
 	if change.ca != nil {
