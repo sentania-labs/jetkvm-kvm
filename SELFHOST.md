@@ -29,15 +29,15 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are ten: `0001` to `0007` and `0011` to `0013`. The numbers `0008`
+Today there are eleven: `0001` to `0007` and `0011` to `0014`. The numbers `0008`
 to `0010` were three USB reconnect patches, taken out again until there is
 more data on the fault they were written for; the numbers are not reused.
 `0002` needs `0001`, `0003` needs PR 1944 from `overlay-prs.txt`, `0004`
 needs `0003`, `0005` needs `0003` and `0004`, `0006` needs `0002`, `0003` and
 `0004`, `0007` needs `0006`, `0011` needs `0003`, `0004` and `0005`,
-`0012` needs `0003`, `0004` and `0005`, and `0013` needs `0002` and `0006`
-(only because they change the same UI lab files); apart from that each is
-droppable on its own.
+`0012` needs `0003`, `0004` and `0005`, `0013` needs `0002` and `0006`
+(only because they change the same UI lab files), and `0014` needs `0012`
+and `0005`; apart from that each is droppable on its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -241,6 +241,28 @@ running version by a hand script, with no ping to the powered host lost, and
 the spec with 6 of 6 passing. One change is newer than those runs and is
 covered by Go tests only: unloading the extension now waits for a reading
 that is being published.
+
+`0014` lets a person read the console page of `0012`. A double tap on the
+picture zooms in at that place: the picture then shows a 300 by 168 pixel part
+of the captured frame, one pixel of the frame for each pixel of the display
+(about 6.4 times at 1080p), sampled from the frame and not scaled up from the
+still. A drag moves the part and the new still is taken when the finger
+lifts. A second double tap goes back to the whole screen. While zoomed a swipe
+does not leave the page and the rotation waits; the zoom ends when the display
+dims, when the page is left or another screen takes the display, and when no
+zoomed still comes. One tap still sends Escape, now half a second later, so
+that a double tap sends nothing. A zoom, a move and the way back each take a
+still at once and start the video at most once a second; a zoomed page that
+nobody touches takes none. It changes the native display code and the call
+between the app and the native process, so it needs the native library
+rebuilt, which the release build does. There is no setting and no new text.
+It has no end-to-end spec: nothing in the test suite can touch the display.
+It was tested with Go tests against a fake native interface and a fake clock,
+tests of the sampler on the build machine, and the display code run on the
+build machine with a pipe as the touch panel. The check on a device is by
+hand or with a script that writes touch events to the panel's input device.
+It has not run on a device. It needs `0012` for the page, and `0005` for the
+enrollment page that its tests let take the display from a zoomed page.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the
