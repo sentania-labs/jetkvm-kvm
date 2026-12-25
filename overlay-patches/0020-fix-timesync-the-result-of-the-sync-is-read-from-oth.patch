@@ -1,0 +1,105 @@
+From b291f7f29b2bd0e5cdb8f3777785ed0a3e1fa1d6 Mon Sep 17 00:00:00 2001
+From: overlay-build <overlay-build@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:42:40 -0600
+Subject: [PATCH] fix(timesync): the result of the sync is read from other
+ goroutines
+
+---
+ internal/timesync/syncsuccess_test.go | 43 +++++++++++++++++++++++++++
+ internal/timesync/timesync.go         |  9 +++---
+ 2 files changed, 48 insertions(+), 4 deletions(-)
+ create mode 100644 internal/timesync/syncsuccess_test.go
+
+diff --git a/internal/timesync/syncsuccess_test.go b/internal/timesync/syncsuccess_test.go
+new file mode 100644
+index 00000000..dcb41581
+--- /dev/null
++++ b/internal/timesync/syncsuccess_test.go
+@@ -0,0 +1,43 @@
++package timesync
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/rs/zerolog"
++
++	"github.com/jetkvm/kvm/internal/network/types"
++)
++
++// Others ask for the result while the loop writes it; the race detector sees
++// it when that is not synchronized.
++func TestSyncSuccessIsReadWhileTheLoopRuns(t *testing.T) {
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		w.Header().Set("Date", time.Now().UTC().Format(http.TimeFormat))
++		w.WriteHeader(http.StatusNoContent)
++	}))
++	defer server.Close()
++
++	nop := zerolog.Nop()
++	ts := NewTimeSync(&TimeSyncOptions{
++		Logger: &nop,
++		NetworkConfig: &types.NetworkConfig{
++			TimeSyncOrdering: []string{"http_user_provided"},
++			TimeSyncHTTPUrls: []string{server.URL},
++		},
++		PreCheckFunc: func() (bool, error) { return true, nil },
++	})
++	ts.setClock = func(time.Time) error { return nil }
++	ts.timer = time.NewTimer(0)
++	ts.Start()
++
++	deadline := time.Now().Add(10 * time.Second)
++	for !ts.IsSyncSuccess() {
++		if time.Now().After(deadline) {
++			t.Fatal("no time sync")
++		}
++		time.Sleep(time.Millisecond)
++	}
++}
+diff --git a/internal/timesync/timesync.go b/internal/timesync/timesync.go
+index f0c5bdde..831e7ce9 100644
+--- a/internal/timesync/timesync.go
++++ b/internal/timesync/timesync.go
+@@ -4,6 +4,7 @@ import (
+ 	"fmt"
+ 	"os"
+ 	"os/exec"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/jetkvm/kvm/internal/network/types"
+@@ -38,7 +39,8 @@ type TimeSync struct {
+ 	rtcDevice     *os.File //nolint:unused
+ 	rtcLock       *sync.Mutex
+ 
+-	syncSuccess bool
++	// Read from other goroutines while the sync loop runs.
++	syncSuccess atomic.Bool
+ 	timer       *time.Timer
+ 
+ 	clockHook     ClockHook
+@@ -201,8 +203,7 @@ func (t *TimeSync) timeSyncLoop() {
+ 			continue
+ 		}
+ 
+-		isInitialSync := !t.syncSuccess
+-		t.syncSuccess = true
++		isInitialSync := !t.syncSuccess.Swap(true)
+ 
+ 		t.l.Info().Str("now", time.Now().Format(time.RFC3339)).
+ 			Str("time_taken", time.Since(start).String()).
+@@ -337,7 +338,7 @@ func (t *TimeSync) Sync() error {
+ 
+ // IsSyncSuccess returns true if the system time is synchronized
+ func (t *TimeSync) IsSyncSuccess() bool {
+-	return t.syncSuccess
++	return t.syncSuccess.Load()
+ }
+ 
+ // Start starts the time sync
+-- 
+2.53.0
+
