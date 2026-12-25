@@ -1,0 +1,3363 @@
+From 15e2f6bc9f23bf72e74978483671c06efae67d60 Mon Sep 17 00:00:00 2001
+From: overlay-build <overlay-build@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:28:20 -0600
+Subject: [PATCH] feat(display): switch the DC power extension from the display
+
+With the DC power extension active, the display's menu has one item that
+switches the computer's power: "Power off" while the output is on, "Power
+on" while it is off. It has to be held for 5 seconds, like the reboot item.
+
+- Nothing is sent unless one press stayed on the button for the whole
+  time: sliding off, a lift and a new press, a second finger, lost touch
+  events, a rotation, a page or text change and a dimmed display each give
+  the hold up. A press that wakes a dimmed display does not arm.
+- The command goes only to the link the person saw, in the state they saw:
+  the page reports the start of the hold, and at its end the same link
+  must have sent a newer reading with the same state.
+- The answer is a reading of that link with the new state. Without one
+  the page says that the extension did not answer, on a label of its own.
+- No item without the extension, during a firmware install, or before a
+  first reading.
+
+LVGL's evdev reader gets a count of lifts, new contacts, slot changes and
+lost events (cgo/lvgl-evdev-contacts.patch, applied at configure time).
+What the reader reports is unchanged; only the power item reads the count.
+---
+ display.go                                    |   3 +
+ display_power.go                              | 424 +++++++++
+ display_power_test.go                         | 477 ++++++++++
+ internal/native/cgo/CMakeLists.txt            |  14 +
+ internal/native/cgo/ctrl.c                    |   4 +-
+ internal/native/cgo/lvgl-evdev-contacts.patch |  59 ++
+ internal/native/cgo/power_hold.c              |  38 +
+ internal/native/cgo/power_hold.h              |  73 ++
+ internal/native/cgo/screen.c                  |  18 +
+ internal/native/cgo/screen.h                  |   4 +
+ internal/native/eez/jetkvm.eez-project        | 827 ++++++++++++++++++
+ internal/native/eez/src/ui/actions.c          |  87 ++
+ internal/native/eez/src/ui/actions.h          |   4 +
+ internal/native/eez/src/ui/screens.c          | 222 +++++
+ internal/native/eez/src/ui/screens.h          |  16 +
+ internal/native/powerholdtest/hold.go         |  56 ++
+ internal/native/powerholdtest/hold_test.go    | 143 +++
+ internal/native/powerholdtest/power_hold.c    |   1 +
+ .../native/powerscreentest/screen_test.go     | 281 ++++++
+ .../native/powerscreentest/testdata/harness.c | 232 +++++
+ native.go                                     |   2 +-
+ serial.go                                     |  11 +-
+ 22 files changed, 2989 insertions(+), 7 deletions(-)
+ create mode 100644 display_power.go
+ create mode 100644 display_power_test.go
+ create mode 100644 internal/native/cgo/lvgl-evdev-contacts.patch
+ create mode 100644 internal/native/cgo/power_hold.c
+ create mode 100644 internal/native/cgo/power_hold.h
+ create mode 100644 internal/native/powerholdtest/hold.go
+ create mode 100644 internal/native/powerholdtest/hold_test.go
+ create mode 120000 internal/native/powerholdtest/power_hold.c
+ create mode 100644 internal/native/powerscreentest/screen_test.go
+ create mode 100644 internal/native/powerscreentest/testdata/harness.c
+
+diff --git a/display.go b/display.go
+index 712040ff..2806aeb3 100644
+--- a/display.go
++++ b/display.go
+@@ -255,6 +255,7 @@ func updateStaticContents() {
+ func configureDisplayOnNativeRestart() {
+ 	displayLogger.Info().Msg("native restarted, configuring display")
+ 	consolePage.nativeRestarted()
++	displayPower.nativeRestarted()
+ 	updateStaticContents()
+ 	requestDisplayUpdate(true, "native_restart")
+ }
+@@ -306,6 +307,7 @@ func updateBacklightLocked(now time.Time, reason string) {
+ 	inDim, inOff := backlightWindowsNow(now)
+ 	level := scheduledBrightness(settings, inDim, inOff, now.Sub(backlightWokeAt), backlightTouched, now.Sub(backlightTouchedAt))
+ 	consolePageBacklight(level, settings.MaxBrightness)
++	displayPower.backlight(level > 0 && level == settings.MaxBrightness)
+ 	if level == backlightLevel {
+ 		return
+ 	}
+@@ -387,6 +389,7 @@ func initDisplay() {
+ 		displayLogger.Info().Msg("display inited")
+ 		applyConsolePageConfig()
+ 		startBacklight()
++		startDisplayPower()
+ 		requestDisplayUpdate(true, "init_display")
+ 	}()
+ }
+diff --git a/display_power.go b/display_power.go
+new file mode 100644
+index 00000000..81b865a7
+--- /dev/null
++++ b/display_power.go
+@@ -0,0 +1,424 @@
++package kvm
++
++import (
++	"errors"
++	"sync/atomic"
++	"time"
++
++	"github.com/jetkvm/kvm/internal/sync"
++)
++
++// The Advanced menu of the built-in display has an item that switches the
++// output of the DC power extension. It names the opposite of what the output
++// is, opens a page with a button to hold, and is there only while the state of
++// the output is known. The page and the hold are native code (action_power).
++//
++// The command cuts the power of a computer, so it is sent only for what the
++// person saw: the native process says when a hold begins, and the command of a
++// completed hold goes to the link and for the state of that moment, or not at
++// all.
++
++const (
++	displayPowerScreen = "power_screen"
++	displayPowerSilent = "No answer from\nthe extension"
++
++	displayPowerPoll = 500 * time.Millisecond
++)
++
++var (
++	errDisplayPowerNoAnswer = errors.New("the DC power extension did not report the new state")
++	errDisplayPowerChanged  = errors.New("the state of the output changed or became unknown during the hold")
++)
++
++var (
++	// displayPowerAnswerTimeout bounds the wait for a reading that shows
++	// what was asked for. The extension sends about one a second.
++	displayPowerAnswerTimeout = 3 * time.Second
++	// displayPowerMessageTime is how long the page says why it did not work.
++	displayPowerMessageTime = 4 * time.Second
++)
++
++type displayPowerView int
++
++const (
++	// displayPowerUnsent: the display was told nothing yet.
++	displayPowerUnsent displayPowerView = iota
++	displayPowerHidden
++	displayPowerOutputOn
++	displayPowerOutputOff
++)
++
++type displayPowerState struct {
++	mu    sync.Mutex
++	shown displayPowerView
++	// link is the one whose state the item shows.
++	link *dcPowerLink
++	// armed is what the person saw when the hold under way began.
++	armed *displayPowerArm
++	// busy: a command is on its way and its answer is not in.
++	busy bool
++	// message: the page says why the last command did not work. messageLink
++	// is the link in use when it began to, and messageTimer ends it.
++	message      bool
++	messageLink  *dcPowerLink
++	messageTimer *time.Timer
++	generation   uint64
++
++	// sending counts the commands on their way. closed: nothing that was
++	// started before does anything any more.
++	sending sync.WaitGroup
++	closed  bool
++
++	// dim: the display is not fully lit. dimShown is what the native
++	// process was told, nil when nothing.
++	dim      atomic.Bool
++	dimShown *bool
++}
++
++type displayPowerArm struct {
++	link *dcPowerLink
++	// view is what the item showed.
++	view displayPowerView
++	at   time.Time
++}
++
++var displayPower = &displayPowerState{}
++
++// lastReadingAt is when the extension last sent a reading, and if that was so
++// lately that its state still counts as known.
++func (l *dcPowerLink) lastReadingAt() (time.Time, bool) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return l.lastReading, l.broken == nil && l.aliveLocked(time.Now())
++}
++
++// dcOutput is the state of the output of the DC power extension behind link,
++// with the time of the last reading. It is not known when the link is not the
++// one in use or has sent no reading lately.
++func dcOutput(link *dcPowerLink) (view displayPowerView, at time.Time) {
++	if link == nil {
++		return displayPowerHidden, time.Time{}
++	}
++	at, known := link.lastReadingAt()
++	on := getDCState().IsOn
++	// Looked at last: the state is that of the link only while it is in use.
++	if !known || extPort.dcPower() != link {
++		return displayPowerHidden, at
++	}
++	if on {
++		return displayPowerOutputOn, at
++	}
++	return displayPowerOutputOff, at
++}
++
++// refresh brings the menu item and its page up to the state of the output.
++func (p *displayPowerState) refresh() {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	p.refreshLocked()
++}
++
++func (p *displayPowerState) refreshLocked() {
++	p.refreshDimLocked()
++
++	link := extPort.dcPower()
++	view, _ := dcOutput(link)
++	if link != p.link {
++		p.link = link
++		p.armed = nil
++	}
++	// A message about another link has had its day.
++	if p.message && link != p.messageLink {
++		p.stopMessageLocked()
++		showDisplayPowerMessage("")
++		p.leaveIfHiddenLocked()
++	}
++	if view == p.shown {
++		return
++	}
++	if err := showDisplayPower(view); err != nil {
++		// Tried again at the next look.
++		displayLogger.Debug().Err(err).Msg("failed to update the power item")
++		p.shown = displayPowerUnsent
++		return
++	}
++	p.shown = view
++	p.leaveIfHiddenLocked()
++}
++
++// leaveIfHiddenLocked leaves the power page when the state of the output is
++// not known: the page has nothing to offer then. It stays while it waits for an
++// answer or says that none came.
++func (p *displayPowerState) leaveIfHiddenLocked() {
++	if p.shown == displayPowerHidden && !p.busy && !p.message {
++		leaveDisplayPowerPage()
++	}
++}
++
++// refreshDimLocked tells the page if the display is fully lit: no hold is good
++// on a display that is not.
++func (p *displayPowerState) refreshDimLocked() {
++	dim := p.dim.Load()
++	// The backlight may be set before there is a display to tell.
++	if nativeInstance == nil {
++		return
++	}
++	if p.dimShown != nil && *p.dimShown == dim {
++		return
++	}
++	change := nativeInstance.UIObjClearState
++	if dim {
++		change = nativeInstance.UIObjAddState
++	}
++	if _, err := change("power_button", "LV_STATE_USER_2"); err != nil {
++		displayLogger.Debug().Err(err).Msg("failed to update the power page")
++		p.dimShown = nil
++		return
++	}
++	p.dimShown = &dim
++}
++
++// backlight takes whether the display is fully lit.
++func (p *displayPowerState) backlight(lit bool) {
++	if p.dim.Swap(!lit) == !lit {
++		return
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if !lit {
++		p.armed = nil
++	}
++	p.refreshDimLocked()
++}
++
++// showDisplayPower writes the item and its page. action_power reads the text
++// of the button to know which command a hold is for.
++func showDisplayPower(view displayPowerView) error {
++	if view == displayPowerHidden {
++		_, err := nativeInstance.UIObjHide("menu_btn_advanced_power")
++		return err
++	}
++
++	item, button := "Power off", "Hold to power off"
++	if view == displayPowerOutputOff {
++		item, button = "Power on", "Hold to power on"
++	}
++	for _, label := range [][2]string{
++		{"menu_btn_advanced_power_label", item},
++		{"power_header_label", item},
++		{"power_button_label", button},
++	} {
++		if _, err := nativeInstance.UIObjSetLabelText(label[0], label[1]); err != nil {
++			return err
++		}
++	}
++	_, err := nativeInstance.UIObjShow("menu_btn_advanced_power")
++	return err
++}
++
++func leaveDisplayPowerPage() {
++	nativeInstance.SwitchToScreenIf("menu_advanced_screen", []string{displayPowerScreen})
++}
++
++// nativeRestarted forgets what the display was told: a new native process
++// starts with the item hidden and no message.
++func (p *displayPowerState) nativeRestarted() {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	p.shown = displayPowerUnsent
++	p.dimShown = nil
++	p.armed = nil
++	p.stopMessageLocked()
++}
++
++// stopMessageLocked forgets the message and stops its timer. A timer that has
++// fired already finds another generation and does nothing.
++func (p *displayPowerState) stopMessageLocked() {
++	if p.messageTimer != nil {
++		p.messageTimer.Stop()
++		p.messageTimer = nil
++	}
++	p.message = false
++	p.generation++
++}
++
++// close ends what the state has under way: it returns when no timer and no
++// command of it will look at the link or the display again.
++func (p *displayPowerState) close() {
++	p.mu.Lock()
++	p.closed = true
++	p.stopMessageLocked()
++	p.mu.Unlock()
++	p.sending.Wait()
++}
++
++// hold notes what the person sees as a hold begins.
++func (p *displayPowerState) hold() {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	p.armed = nil
++	if p.busy || p.message || p.dim.Load() {
++		return
++	}
++	view, _ := dcOutput(p.link)
++	if view == displayPowerHidden || view != p.shown {
++		return
++	}
++	p.armed = &displayPowerArm{link: p.link, view: view, at: time.Now()}
++}
++
++// confirm sends the command of a completed hold, the one that the button named.
++// It does not wait for the answer.
++func (p *displayPowerState) confirm(on bool) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.busy {
++		return
++	}
++	armed := p.armed
++	p.armed = nil
++
++	// The same link, still known, with a reading from the time of the hold,
++	// and still in the state that the person saw and asked to change.
++	wanted := displayPowerOutputOn
++	if on {
++		wanted = displayPowerOutputOff
++	}
++	ok := armed != nil && armed.view == wanted
++	if ok {
++		view, at := dcOutput(armed.link)
++		ok = view == armed.view && at.After(armed.at)
++	}
++	if !ok {
++		p.failLocked(on, errDisplayPowerChanged)
++		return
++	}
++
++	p.busy = true
++	p.sending.Add(1)
++	go p.send(armed.link, on)
++}
++
++func (p *displayPowerState) send(link *dcPowerLink, on bool) {
++	defer p.sending.Done()
++	displayLogger.Info().Bool("enabled", on).Msg("Setting DC power state from the display")
++	asked := time.Now()
++	// As the web UI's control sends it, with the same refusals, but to the
++	// link that the person saw and to no other.
++	err := link.send(dcPowerCommand(on))
++	if err == nil {
++		err = awaitDCOutput(link, on, asked)
++	}
++
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	p.busy = false
++	if p.closed {
++		return
++	}
++
++	if err == nil {
++		leaveDisplayPowerPage()
++		p.refreshLocked()
++		return
++	}
++	p.failLocked(on, err)
++}
++
++// failLocked says on the page why the command did not work. No hold is good
++// while it does.
++func (p *displayPowerState) failLocked(on bool, err error) {
++	displayLogger.Warn().Err(err).Bool("enabled", on).Msg("DC power command from the display failed")
++	text := "Power off failed"
++	if on {
++		text = "Power on failed"
++	}
++	if errors.Is(err, errDisplayPowerNoAnswer) {
++		text = displayPowerSilent
++	}
++	p.stopMessageLocked()
++	p.message = true
++	p.messageLink = extPort.dcPower()
++	generation := p.generation
++	showDisplayPowerMessage(text)
++	p.messageTimer = time.AfterFunc(displayPowerMessageTime, func() { p.endMessage(generation) })
++}
++
++func (p *displayPowerState) endMessage(generation uint64) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if generation != p.generation {
++		return
++	}
++	p.stopMessageLocked()
++	showDisplayPowerMessage("")
++	p.refreshLocked()
++	p.leaveIfHiddenLocked()
++}
++
++// showDisplayPowerMessage puts the message in the place of the hold's prompt,
++// which the native code writes; "" puts the prompt back.
++func showDisplayPowerMessage(text string) {
++	show, hide := "power_message", "power_label"
++	var err error
++	if text == "" {
++		show, hide = hide, show
++	} else {
++		_, err = nativeInstance.UIObjSetLabelText("power_message", text)
++	}
++	if err == nil {
++		_, err = nativeInstance.UIObjHide(hide)
++	}
++	if err == nil {
++		_, err = nativeInstance.UIObjShow(show)
++	}
++	if err != nil {
++		displayLogger.Debug().Err(err).Msg("failed to update the power page")
++	}
++}
++
++// awaitDCOutput waits for a reading of link, sent after asked, that shows the
++// output as asked for. A reading of another link is no answer.
++func awaitDCOutput(link *dcPowerLink, on bool, asked time.Time) error {
++	want := displayPowerOutputOff
++	if on {
++		want = displayPowerOutputOn
++	}
++	deadline := time.Now().Add(displayPowerAnswerTimeout)
++	for {
++		view, at := dcOutput(link)
++		if view == want && at.After(asked) {
++			return nil
++		}
++		if extPort.dcPower() != link || time.Now().After(deadline) {
++			return errDisplayPowerNoAnswer
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++}
++
++// displayPowerEvent takes the events of the power page from the native
++// process. It says if the event was one of them.
++func displayPowerEvent(event string) bool {
++	switch event {
++	case "dcPowerHold":
++		displayPower.hold()
++	case "dcPowerOn":
++		displayPower.confirm(true)
++	case "dcPowerOff":
++		displayPower.confirm(false)
++	default:
++		return false
++	}
++	return true
++}
++
++func startDisplayPower() {
++	go func() {
++		ticker := time.NewTicker(displayPowerPoll)
++		defer ticker.Stop()
++		for range ticker.C {
++			displayPower.refresh()
++		}
++	}()
++}
+diff --git a/display_power_test.go b/display_power_test.go
+new file mode 100644
+index 00000000..32e56d27
+--- /dev/null
++++ b/display_power_test.go
+@@ -0,0 +1,477 @@
++package kvm
++
++import (
++	"slices"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/jetkvm/kvm/internal/native"
++	"go.bug.st/serial"
++)
++
++// powerNative is the display as the power item sees it.
++type powerNative struct {
++	native.EmptyNativeInterface
++	mu     sync.Mutex
++	screen string
++	labels map[string]string
++	shown  bool
++	calls  int
++	hidden map[string]bool
++	dim    bool
++}
++
++func (n *powerNative) UIObjAddState(name, state string) (bool, error)   { return n.lit(name, true) }
++func (n *powerNative) UIObjClearState(name, state string) (bool, error) { return n.lit(name, false) }
++
++func (n *powerNative) lit(name string, dim bool) (bool, error) {
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	if name == "power_button" {
++		n.dim = dim
++	}
++	return true, nil
++}
++
++func (n *powerNative) UIObjShow(name string) (bool, error) { return n.visible(name, true) }
++func (n *powerNative) UIObjHide(name string) (bool, error) { return n.visible(name, false) }
++
++func (n *powerNative) visible(name string, shown bool) (bool, error) {
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	n.hidden[name] = !shown
++	if name == "menu_btn_advanced_power" {
++		n.shown = shown
++		n.calls++
++	}
++	return true, nil
++}
++
++func (n *powerNative) UIObjSetLabelText(name, text string) (bool, error) {
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	n.labels[name] = text
++	n.calls++
++	return true, nil
++}
++
++func (n *powerNative) SwitchToScreenIf(to string, from []string) {
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	if slices.Contains(from, n.screen) {
++		n.screen = to
++	}
++}
++
++func (n *powerNative) setScreen(screen string) {
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	n.screen = screen
++}
++
++func (n *powerNative) state() (shown bool, item, button, message, screen string) {
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	// message is what the page says in the place of the prompt.
++	if !n.hidden["power_message"] {
++		message = n.labels["power_message"]
++	}
++	return n.shown, n.labels["menu_btn_advanced_power_label"], n.labels["power_button_label"], message, n.screen
++}
++
++func useDisplayPower(t *testing.T) *powerNative {
++	t.Helper()
++	display := &powerNative{labels: map[string]string{}, hidden: map[string]bool{"power_message": true}, screen: "menu_advanced_screen"}
++	originalNative, originalPower := nativeInstance, displayPower
++	originalAnswer, originalMessage := displayPowerAnswerTimeout, displayPowerMessageTime
++	nativeInstance, displayPower = display, &displayPowerState{}
++	displayPowerAnswerTimeout, displayPowerMessageTime = 300*time.Millisecond, 100*time.Millisecond
++	state := displayPower
++	t.Cleanup(func() {
++		// No timer and no command of this test reads what is put back here,
++		// or what the next test puts in its place.
++		state.close()
++		nativeInstance, displayPower = originalNative, originalPower
++		displayPowerAnswerTimeout, displayPowerMessageTime = originalAnswer, originalMessage
++	})
++	return display
++}
++
++// dcOutputReading sends a new reading and waits until it is in.
++func dcOutputReading(t *testing.T, ext *fakeDCExtension, on bool) {
++	t.Helper()
++	link := extPort.dcPower()
++	_, before := dcOutput(link)
++	line := "0;19420;0;0;1"
++	if on {
++		line = "1;19420;500;9710;1"
++	}
++	time.Sleep(time.Millisecond)
++	ext.reading(line)
++	awaitReading(t, link, on, before)
++}
++
++func awaitReading(t *testing.T, link *dcPowerLink, on bool, before time.Time) {
++	t.Helper()
++	want := displayPowerOutputOff
++	if on {
++		want = displayPowerOutputOn
++	}
++	eventually(t, "the reading", func() bool {
++		view, at := dcOutput(link)
++		return view == want && at.After(before)
++	})
++}
++
++// completeHold is a hold on the page as the native process reports it, with the
++// readings that come in during it.
++func completeHold(t *testing.T, ext *fakeDCExtension, on bool, event string) {
++	t.Helper()
++	displayPowerEvent("dcPowerHold")
++	dcOutputReading(t, ext, on)
++	displayPowerEvent(event)
++}
++
++// replaceDCLink puts another DC extension in the place of the active one. It
++// returns its port and what it was sent.
++func replaceDCLink(t *testing.T) (*fakeSerialPort, *fakeDCExtension) {
++	t.Helper()
++	port := newFakeSerialPort()
++	other := &fakeDCExtension{port: port, out: make(chan string, 16), failAtOffset: -1, ignoreOffset: -1}
++	if err := extPort.activate(""); err != nil {
++		t.Fatal(err)
++	}
++	extPort.open = func(*serial.Mode) (serial.Port, error) {
++		return fakeDCPort{fakeSerialPort: port, ext: other}, nil
++	}
++	if err := extPort.activate("dc-power"); err != nil {
++		t.Fatal(err)
++	}
++	return port, other
++}
++
++func failureShown(t *testing.T, display *powerNative, text string) {
++	t.Helper()
++	eventually(t, "the failure text "+text, func() bool {
++		_, _, _, message, _ := display.state()
++		return message == text
++	})
++}
++
++func powerCommands(ext *fakeDCExtension) []string {
++	var got []string
++	for _, command := range ext.received() {
++		if strings.HasPrefix(command, "PWR_") {
++			got = append(got, command)
++		}
++	}
++	return got
++}
++
++func TestDisplayPowerItemIsHiddenWithoutTheDCExtension(t *testing.T) {
++	ext := useFakeDCExtension(t, nil)
++	display := useDisplayPower(t)
++	dcOutputReading(t, ext, true)
++	displayPower.refresh()
++	if shown, _, _, _, _ := display.state(); !shown {
++		t.Fatal("the item is not there with the DC extension and a reading")
++	}
++
++	display.setScreen(displayPowerScreen)
++	for _, extension := range []string{"atx-power", ""} {
++		if err := extPort.activate(extension); err != nil {
++			t.Fatal(err)
++		}
++		displayPower.refresh()
++		if shown, _, _, _, screen := display.state(); shown || screen != "menu_advanced_screen" {
++			t.Fatalf("extension %q: shown %v on %s", extension, shown, screen)
++		}
++	}
++}
++
++func TestDisplayPowerItemIsHiddenWithoutAKnownState(t *testing.T) {
++	ext := useFakeDCExtension(t, nil)
++	display := useDisplayPower(t)
++	displayPower.refresh()
++	if shown, _, _, _, _ := display.state(); shown {
++		t.Fatal("the item is there before the first reading")
++	}
++
++	dcOutputReading(t, ext, true)
++	displayPower.refresh()
++	display.setScreen(displayPowerScreen)
++
++	// The readings stop.
++	link := extPort.dcPower()
++	link.mu.Lock()
++	link.timeouts.silence = time.Millisecond
++	link.mu.Unlock()
++	time.Sleep(5 * time.Millisecond)
++	displayPower.refresh()
++	if shown, _, _, _, screen := display.state(); shown || screen != "menu_advanced_screen" {
++		t.Fatalf("after the silence: shown %v on %s", shown, screen)
++	}
++}
++
++func TestDisplayPowerLabelFollowsTheState(t *testing.T) {
++	ext := useFakeDCExtension(t, nil)
++	display := useDisplayPower(t)
++	for _, on := range []bool{true, false, true} {
++		dcOutputReading(t, ext, on)
++		displayPower.refresh()
++		want, wantButton := "Power off", "Hold to power off"
++		if !on {
++			want, wantButton = "Power on", "Hold to power on"
++		}
++		shown, item, button, _, _ := display.state()
++		if !shown || item != want || button != wantButton {
++			t.Fatalf("output on %v: shown %v, item %q, button %q", on, shown, item, button)
++		}
++	}
++
++	// An unchanged state is not sent again; a new native process is told.
++	calls := display.calls
++	displayPower.refresh()
++	if display.calls != calls {
++		t.Fatalf("%d calls for an unchanged state", display.calls-calls)
++	}
++	displayPower.nativeRestarted()
++	displayPower.refresh()
++	if display.calls == calls {
++		t.Fatal("a new native process was not told")
++	}
++}
++
++func TestDisplayPowerConfirmSendsOneCommandAndLeavesThePage(t *testing.T) {
++	for event, tc := range map[string]struct {
++		on      bool
++		command string
++	}{
++		"dcPowerOff": {on: false, command: "PWR_OFF"},
++		"dcPowerOn":  {on: true, command: "PWR_ON"},
++	} {
++		t.Run(event, func(t *testing.T) {
++			ext := useFakeDCExtension(t, nil)
++			display := useDisplayPower(t)
++			dcOutputReading(t, ext, !tc.on)
++			displayPower.refresh()
++			display.setScreen(displayPowerScreen)
++
++			completeHold(t, ext, !tc.on, event)
++			// A second hold while the first waits for its answer sends nothing.
++			completeHold(t, ext, !tc.on, event)
++			eventually(t, "the command", func() bool { return len(powerCommands(ext)) > 0 })
++			dcOutputReading(t, ext, tc.on)
++			eventually(t, "the menu", func() bool {
++				_, _, _, _, screen := display.state()
++				return screen == "menu_advanced_screen"
++			})
++			if got := powerCommands(ext); !slices.Equal(got, []string{tc.command}) {
++				t.Fatalf("commands %q, want %s once", got, tc.command)
++			}
++		})
++	}
++}
++
++func TestDisplayPowerSaysThatTheExtensionDidNotAnswer(t *testing.T) {
++	ext := useFakeDCExtension(t, nil)
++	display := useDisplayPower(t)
++	dcOutputReading(t, ext, true)
++	displayPower.refresh()
++	display.setScreen(displayPowerScreen)
++
++	completeHold(t, ext, true, "dcPowerOff")
++	// The output stays on.
++	eventually(t, "the command", func() bool { return len(powerCommands(ext)) > 0 })
++	dcOutputReading(t, ext, true)
++	failureShown(t, display, displayPowerSilent)
++	if _, _, _, _, screen := display.state(); screen != displayPowerScreen {
++		t.Fatalf("the page was left for %s", screen)
++	}
++	// No hold is good while the page says so.
++	displayPowerEvent("dcPowerHold")
++	if displayPower.armed != nil {
++		t.Fatal("armed while the message is up")
++	}
++	failureShown(t, display, "")
++	if got := powerCommands(ext); len(got) != 1 {
++		t.Fatalf("commands %q, want one", got)
++	}
++}
++
++func TestDisplayPowerIsRefusedWhileTheFirmwareIsInstalled(t *testing.T) {
++	gate := make(chan struct{})
++	ext := useFakeDCExtension(t, func(x *fakeDCExtension) { x.applyGate = gate })
++	probeDCExtension(t, ext)
++	display := useDisplayPower(t)
++	displayPower.refresh()
++	display.setScreen(displayPowerScreen)
++
++	startDCFirmwareUpdate(t, dcFirmwareImage(3000))
++	eventually(t, "the install", func() bool { return dcFirmwareState(t).Update.Phase == dcFirmwarePhaseApplying })
++
++	completeHold(t, ext, true, "dcPowerOff")
++	failureShown(t, display, "Power off failed")
++	if got := powerCommands(ext); len(got) != 0 {
++		t.Fatalf("commands %q during the install", got)
++	}
++	close(gate)
++	waitDCFirmwareUpdate(t)
++}
++
++func TestDisplayPowerFailsWithoutTheExtension(t *testing.T) {
++	ext := useFakeDCExtension(t, nil)
++	display := useDisplayPower(t)
++	if err := extPort.activate(""); err != nil {
++		t.Fatal(err)
++	}
++	displayPowerEvent("dcPowerHold")
++	displayPowerEvent("dcPowerOn")
++	failureShown(t, display, "Power on failed")
++	if got := powerCommands(ext); len(got) != 0 {
++		t.Fatalf("commands %q", got)
++	}
++}
++
++func TestDisplayPowerSendsOnlyForWhatThePersonSaw(t *testing.T) {
++	for name, tc := range map[string]struct {
++		// during happens between the start of the hold and its end.
++		during func(t *testing.T, ext *fakeDCExtension)
++	}{
++		"the last reading expired": {func(t *testing.T, ext *fakeDCExtension) {
++			dcOutputReading(t, ext, true)
++			link := extPort.dcPower()
++			link.mu.Lock()
++			link.timeouts.silence = time.Millisecond
++			link.mu.Unlock()
++			time.Sleep(5 * time.Millisecond)
++		}},
++		"no reading during the hold": {func(*testing.T, *fakeDCExtension) {}},
++		"the output changed": {func(t *testing.T, ext *fakeDCExtension) {
++			dcOutputReading(t, ext, false)
++		}},
++		"the display dimmed and was lit again": {func(t *testing.T, ext *fakeDCExtension) {
++			displayPower.backlight(false)
++			displayPower.backlight(true)
++			dcOutputReading(t, ext, true)
++		}},
++		"the native process restarted": {func(t *testing.T, ext *fakeDCExtension) {
++			displayPower.nativeRestarted()
++			dcOutputReading(t, ext, true)
++		}},
++	} {
++		t.Run(name, func(t *testing.T) {
++			ext := useFakeDCExtension(t, nil)
++			display := useDisplayPower(t)
++			dcOutputReading(t, ext, true)
++			displayPower.refresh()
++
++			displayPowerEvent("dcPowerHold")
++			tc.during(t, ext)
++			displayPowerEvent("dcPowerOff")
++
++			failureShown(t, display, "Power off failed")
++			if got := powerCommands(ext); len(got) != 0 {
++				t.Fatalf("commands %q, want none", got)
++			}
++		})
++	}
++}
++
++func TestDisplayPowerSendsNothingToAReplacementLink(t *testing.T) {
++	// Replaced before and after the page was brought up to the new link.
++	for name, refreshed := range map[string]bool{"before the refresh": false, "after the refresh": true} {
++		t.Run(name, func(t *testing.T) {
++			ext := useFakeDCExtension(t, nil)
++			display := useDisplayPower(t)
++			dcOutputReading(t, ext, true)
++			displayPower.refresh()
++			displayPowerEvent("dcPowerHold")
++
++			port, other := replaceDCLink(t)
++			if refreshed {
++				port.rx <- []byte("1;19420;500;9710;1\n")
++				awaitReading(t, extPort.dcPower(), true, time.Time{})
++				displayPower.refresh()
++			}
++			displayPowerEvent("dcPowerOff")
++
++			failureShown(t, display, "Power off failed")
++			if got := append(powerCommands(ext), powerCommands(other)...); len(got) != 0 {
++				t.Fatalf("commands %q, want none", got)
++			}
++		})
++	}
++}
++
++func TestDisplayPowerTakesNoAnswerFromAReplacementLink(t *testing.T) {
++	ext := useFakeDCExtension(t, nil)
++	display := useDisplayPower(t)
++	dcOutputReading(t, ext, true)
++	displayPower.refresh()
++	display.setScreen(displayPowerScreen)
++	completeHold(t, ext, true, "dcPowerOff")
++	eventually(t, "the command", func() bool { return len(powerCommands(ext)) > 0 })
++
++	port, other := replaceDCLink(t)
++	port.rx <- []byte("0;19420;0;0;1\n")
++	failureShown(t, display, displayPowerSilent)
++	if _, _, _, _, screen := display.state(); screen != displayPowerScreen {
++		t.Fatalf("the page was left for %s, as if the command had worked", screen)
++	}
++	if got := powerCommands(other); len(got) != 0 {
++		t.Fatalf("the replacement was sent %q", got)
++	}
++}
++
++func TestDisplayPowerTellsThePageOfADimDisplay(t *testing.T) {
++	useFakeDCExtension(t, nil)
++	display := useDisplayPower(t)
++	for _, lit := range []bool{false, true, false} {
++		displayPower.backlight(lit)
++		if display.dim == lit {
++			t.Fatalf("lit %v: the page has dim %v", lit, display.dim)
++		}
++	}
++	// A new native process is told again.
++	display.dim = false
++	displayPower.nativeRestarted()
++	displayPower.refresh()
++	if !display.dim {
++		t.Fatal("a new native process was not told")
++	}
++}
++
++func TestDisplayPowerMessageEndsWithItsLinkAndItsState(t *testing.T) {
++	for name, end := range map[string]func(t *testing.T){
++		"another link": func(t *testing.T) {
++			replaceDCLink(t)
++			displayPower.refresh()
++		},
++		"a new native process": func(*testing.T) { displayPower.nativeRestarted() },
++		"the end of the state": func(*testing.T) { displayPower.close() },
++	} {
++		t.Run(name, func(t *testing.T) {
++			ext := useFakeDCExtension(t, nil)
++			display := useDisplayPower(t)
++			displayPowerMessageTime = time.Hour
++			dcOutputReading(t, ext, true)
++			displayPower.refresh()
++			displayPowerEvent("dcPowerOff")
++			failureShown(t, display, "Power off failed")
++			// The same link keeps it.
++			displayPower.refresh()
++			failureShown(t, display, "Power off failed")
++
++			timer := displayPower.messageTimer
++			end(t)
++			displayPower.mu.Lock()
++			defer displayPower.mu.Unlock()
++			if displayPower.message || displayPower.messageTimer != nil || timer.Stop() {
++				t.Fatalf("message %v, its timer is left", displayPower.message)
++			}
++		})
++	}
++}
+diff --git a/internal/native/cgo/CMakeLists.txt b/internal/native/cgo/CMakeLists.txt
+index fe0a4815..96d538f1 100644
+--- a/internal/native/cgo/CMakeLists.txt
++++ b/internal/native/cgo/CMakeLists.txt
+@@ -39,6 +39,20 @@ FetchContent_Declare(
+     )
+ FetchContent_MakeAvailable(lvgl)
+ 
++# The touch driver of LVGL counts lifts and new contacts (action_power needs
++# it). Applied here and not in PATCH_COMMAND, so that a source tree that an
++# earlier build fetched and patched gets it too.
++file(READ ${lvgl_SOURCE_DIR}/src/drivers/evdev/lv_evdev.c LV_EVDEV_SOURCE)
++if(NOT LV_EVDEV_SOURCE MATCHES "lv_evdev_get_contact_changes")
++    execute_process(
++        COMMAND patch -p1 -f -i ${CMAKE_CURRENT_SOURCE_DIR}/lvgl-evdev-contacts.patch
++        WORKING_DIRECTORY ${lvgl_SOURCE_DIR}
++        RESULT_VARIABLE LV_EVDEV_PATCH_RESULT)
++    if(NOT LV_EVDEV_PATCH_RESULT EQUAL 0)
++        message(FATAL_ERROR "lvgl-evdev-contacts.patch does not apply")
++    endif()
++endif()
++
+ set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+ FetchContent_Declare(
+     boringssl
+diff --git a/internal/native/cgo/ctrl.c b/internal/native/cgo/ctrl.c
+index fbf7a32d..f5a73003 100644
+--- a/internal/native/cgo/ctrl.c
++++ b/internal/native/cgo/ctrl.c
+@@ -266,7 +266,7 @@ int jetkvm_ui_set_text(const char *obj_name, const char *text) {
+         return 1;
+     }
+ 
+-    lv_label_set_text(obj, text);
++    lvgl_label_set_text(obj, text);
+     return 0;
+ }
+ 
+@@ -312,7 +312,7 @@ void jetkvm_ui_add_state(const char *obj_name, const char *state_name) {
+         return;
+     }
+     lv_state_t state_val = str_to_lv_state(state_name);
+-    lv_obj_add_state(obj, state_val);
++    lvgl_obj_add_state(obj, state_val);
+ }
+ 
+ void jetkvm_ui_clear_state(const char *obj_name, const char *state_name) {
+diff --git a/internal/native/cgo/lvgl-evdev-contacts.patch b/internal/native/cgo/lvgl-evdev-contacts.patch
+new file mode 100644
+index 00000000..a0ba03b6
+--- /dev/null
++++ b/internal/native/cgo/lvgl-evdev-contacts.patch
+@@ -0,0 +1,59 @@
++diff --git a/src/drivers/evdev/lv_evdev.c b/src/drivers/evdev/lv_evdev.c
++index a1c954b..40ca241 100644
++--- a/src/drivers/evdev/lv_evdev.c
+++++ b/src/drivers/evdev/lv_evdev.c
++@@ -65,6 +65,7 @@ typedef struct {
++     int root_y;
++     int key;
++     lv_indev_state_t state;
+++    uint32_t contact_changes;
++     bool deleting;
++ } lv_evdev_t;
++ 
++@@ -156,6 +157,14 @@ static void _evdev_read(lv_indev_t * indev, lv_indev_data_t * data)
++     struct input_event in = { 0 };
++     ssize_t br;
++     while((br = read(dsc->fd, &in, sizeof(in))) > 0) {
+++        /* Only the state after the last buffered event is reported. Count what
+++         * can change the contact, so that a lift between two reads is seen. */
+++        if((in.type == EV_ABS && (in.code == ABS_MT_TRACKING_ID || in.code == ABS_MT_SLOT)) ||
+++           (in.type == EV_KEY && (in.code == BTN_MOUSE || in.code == BTN_TOUCH) && in.value == 0) ||
+++           (in.type == EV_SYN && in.code == SYN_DROPPED)) {
+++            dsc->contact_changes++;
+++        }
+++
++         if(in.type == EV_REL) {
++             if(in.code == REL_X) dsc->root_x += in.value;
++             else if(in.code == REL_Y) dsc->root_y += in.value;
++@@ -526,6 +535,13 @@ void lv_evdev_set_calibration(lv_indev_t * indev, int min_x, int min_y, int max_
++     dsc->max_y = max_y;
++ }
++ 
+++uint32_t lv_evdev_get_contact_changes(lv_indev_t * indev)
+++{
+++    if(indev == NULL || lv_indev_get_read_cb(indev) != _evdev_read) return 0;
+++    lv_evdev_t * dsc = lv_indev_get_driver_data(indev);
+++    return dsc->contact_changes;
+++}
+++
++ void lv_evdev_delete(lv_indev_t * indev)
++ {
++     lv_indev_delete(indev);
++diff --git a/src/drivers/evdev/lv_evdev.h b/src/drivers/evdev/lv_evdev.h
++index 091de67..94343a6 100644
++--- a/src/drivers/evdev/lv_evdev.h
+++++ b/src/drivers/evdev/lv_evdev.h
++@@ -83,6 +83,13 @@ void lv_evdev_set_swap_axes(lv_indev_t * indev, bool swap_axes);
++  */
++ void lv_evdev_set_calibration(lv_indev_t * indev, int min_x, int min_y, int max_x, int max_y);
++ 
+++/**
+++ * A count that moves with every lift, new contact, change of slot and loss of
+++ * events that the driver has read.
+++ * @param indev evdev input device; 0 for any other
+++ */
+++uint32_t lv_evdev_get_contact_changes(lv_indev_t * indev);
+++
++ /**
++  * Remove evdev input device.
++  * @param indev evdev input device to close and free
+diff --git a/internal/native/cgo/power_hold.c b/internal/native/cgo/power_hold.c
+new file mode 100644
+index 00000000..87eee7c5
+--- /dev/null
++++ b/internal/native/cgo/power_hold.c
+@@ -0,0 +1,38 @@
++#include "power_hold.h"
++
++power_hold_result_t power_hold_step(power_hold_t *hold, power_hold_event_t event, const power_hold_sample_t *sample,
++                                    int *seconds) {
++    if (event == POWER_HOLD_PRESSED) {
++        hold->armed = sample->usable && sample->inside;
++        hold->power_on = sample->power_on;
++        hold->start_ms = sample->now_ms;
++        hold->last_ms = sample->now_ms;
++        hold->contacts = sample->contacts;
++        return hold->armed ? POWER_HOLD_BEGUN : POWER_HOLD_NOTHING;
++    }
++    if (!hold->armed) {
++        return POWER_HOLD_NOTHING;
++    }
++    if (event == POWER_HOLD_ENDED || !sample->usable || !sample->inside || sample->power_on != hold->power_on ||
++        sample->contacts != hold->contacts || sample->now_ms - hold->last_ms > POWER_HOLD_MAX_GAP_MS) {
++        hold->armed = false;
++        return POWER_HOLD_RESET;
++    }
++    hold->last_ms = sample->now_ms;
++
++    uint32_t held = sample->now_ms - hold->start_ms;
++    if (held >= POWER_HOLD_MS) {
++        hold->armed = false;
++        return POWER_HOLD_SEND;
++    }
++    // As on the reboot page: whole seconds, and never less than one.
++    int remaining = (int)((POWER_HOLD_MS - held) / 1000);
++    *seconds = remaining < 1 ? 1 : remaining;
++    return POWER_HOLD_COUNT;
++}
++
++bool power_hold_cancel(power_hold_t *hold) {
++    bool armed = hold->armed;
++    hold->armed = false;
++    return armed;
++}
+diff --git a/internal/native/cgo/power_hold.h b/internal/native/cgo/power_hold.h
+new file mode 100644
+index 00000000..64edcbaa
+--- /dev/null
++++ b/internal/native/cgo/power_hold.h
+@@ -0,0 +1,73 @@
++#ifndef JETKVM_POWER_HOLD_H
++#define JETKVM_POWER_HOLD_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++// The hold that confirms "Power off" or "Power on" on the display. It has no
++// display code, so that it can be tested on the build machine.
++//
++// The hold cuts the power of a computer: in doubt it is given up. It is good
++// only for one unbroken press that began on the button, stayed inside it, and
++// under which nothing changed. A hold that was given up sends nothing until a
++// new press begins, which takes a lift of the finger first.
++
++#define POWER_HOLD_SECONDS 5
++#define POWER_HOLD_MS (POWER_HOLD_SECONDS * 1000)
++// Two samples farther apart than this leave a time in which the finger was
++// not watched.
++#define POWER_HOLD_MAX_GAP_MS 500
++
++#define POWER_HOLD_STRING(value) #value
++#define POWER_HOLD_EXPANDED(value) POWER_HOLD_STRING(value)
++#define POWER_HOLD_HINT "Press and hold for\n" POWER_HOLD_EXPANDED(POWER_HOLD_SECONDS) " seconds"
++
++typedef struct {
++    // armed: a press is under way that can still send its command.
++    bool armed;
++    // power_on: the button read "Hold to power on" when the press began.
++    bool power_on;
++    uint32_t start_ms;
++    uint32_t last_ms;
++    // contacts: the count of the touch reader when the press began.
++    uint32_t contacts;
++} power_hold_t;
++
++// What the display shows and reads at one event of the button.
++typedef struct {
++    bool power_on;
++    // inside: the finger is within the bounds of the button.
++    bool inside;
++    // usable: the page is up, lit and has no message.
++    bool usable;
++    // contacts: the count of lifts and new contacts of the touch reader.
++    uint32_t contacts;
++    uint32_t now_ms;
++} power_hold_sample_t;
++
++typedef enum {
++    POWER_HOLD_PRESSED,
++    POWER_HOLD_PRESSING,
++    // The finger left the button, or a swipe took the press.
++    POWER_HOLD_ENDED,
++} power_hold_event_t;
++
++typedef enum {
++    POWER_HOLD_NOTHING,
++    // A hold began, for the command that power_on names.
++    POWER_HOLD_BEGUN,
++    // Show the seconds that remain.
++    POWER_HOLD_COUNT,
++    // Send the command that power_on names. It comes once for a press.
++    POWER_HOLD_SEND,
++    // The hold is given up: show the text from before it.
++    POWER_HOLD_RESET,
++} power_hold_result_t;
++
++power_hold_result_t power_hold_step(power_hold_t *hold, power_hold_event_t event, const power_hold_sample_t *sample,
++                                    int *seconds);
++
++// power_hold_cancel gives the hold up. It says if there was one.
++bool power_hold_cancel(power_hold_t *hold);
++
++#endif
+diff --git a/internal/native/cgo/screen.c b/internal/native/cgo/screen.c
+index f95b6b62..0e960d7a 100644
+--- a/internal/native/cgo/screen.c
++++ b/internal/native/cgo/screen.c
+@@ -11,6 +11,7 @@
+ #include "ui_index.h"
+ #include "ctrl.h"
+ #include "console_still.h"
++#include "ui/actions.h"
+ 
+ // #define DISP_BUF_SIZE (300 * 240 * 2)
+ // static lv_color_t buf[DISP_BUF_SIZE];
+@@ -175,6 +176,7 @@ void lvgl_init(u_int16_t rotation) {
+     log_trace("initalizing ui");
+ 
+     ui_init();
++    action_power_init();
+     apply_console_page_padding();
+ 
+     ui_set_rpc_handler((jetkvm_rpc_handler_t *)jetkvm_call_rpc_handler);
+@@ -280,6 +282,22 @@ uint32_t custom_tick_get(void)
+     return time_ms;
+ }
+ 
++// The changes that the app makes to the button of the power page give a hold
++// on it up, also one that is taken back before the next look at the finger.
++void lvgl_label_set_text(lv_obj_t *obj, const char *text) {
++    lv_label_set_text(obj, text);
++    if (obj == objects.power_button_label) {
++        action_power_cancel();
++    }
++}
++
++void lvgl_obj_add_state(lv_obj_t *obj, lv_state_t state) {
++    lv_obj_add_state(obj, state);
++    if (obj == objects.power_button) {
++        action_power_cancel();
++    }
++}
++
+ lv_obj_t *ui_get_obj(const char *name) {
+     for (size_t i = 0; i < ui_objects_size; i++) {
+         if (strcmp(ui_objects[i].name, name) == 0) {
+diff --git a/internal/native/cgo/screen.h b/internal/native/cgo/screen.h
+index d0925db5..f609198d 100644
+--- a/internal/native/cgo/screen.h
++++ b/internal/native/cgo/screen.h
+@@ -21,6 +21,10 @@ void lvgl_memory(uint32_t *free_bytes, uint32_t *total_bytes);
+ 
+ void lvgl_set_rotation(lv_display_t *disp, u_int16_t rotation);
+ 
++// Changes to an object that the app asks for. See screen.c.
++void lvgl_label_set_text(lv_obj_t *obj, const char *text);
++void lvgl_obj_add_state(lv_obj_t *obj, lv_state_t state);
++
+ /**
+  * @brief Set the text of an object
+  *
+diff --git a/internal/native/eez/jetkvm.eez-project b/internal/native/eez/jetkvm.eez-project
+index 94473b5a..b8261b21 100644
+--- a/internal/native/eez/jetkvm.eez-project
++++ b/internal/native/eez/jetkvm.eez-project
+@@ -313,6 +313,22 @@
+       "localVariables": [],
+       "userProperties": [],
+       "name": "ConsoleScreenGesture"
++    },
++    {
++      "objID": "1d5ef79d-571b-4198-99f6-3678fe49d92c",
++      "components": [],
++      "connectionLines": [],
++      "localVariables": [],
++      "userProperties": [],
++      "name": "SwitchToPower"
++    },
++    {
++      "objID": "dd7f777c-fff3-408d-bbc3-7c036d2c2d9a",
++      "components": [],
++      "connectionLines": [],
++      "localVariables": [],
++      "userProperties": [],
++      "name": "Power"
+     }
+   ],
+   "userPages": [
+@@ -3474,6 +3490,104 @@
+                           "group": "",
+                           "groupIndex": 0
+                         },
++                        {
++                          "objID": "de792758-96c6-445c-bf56-5bf45f8ada12",
++                          "type": "LVGLButtonWidget",
++                          "left": 0,
++                          "top": 0,
++                          "width": 100,
++                          "height": 50,
++                          "customInputs": [],
++                          "customOutputs": [],
++                          "style": {
++                            "objID": "04cb6116-74ae-4c07-b75a-6897bf8ef448",
++                            "useStyle": "default",
++                            "conditionalStyles": [],
++                            "childStyles": []
++                          },
++                          "locked": false,
++                          "hiddenInEditor": false,
++                          "timeline": [],
++                          "eventHandlers": [
++                            {
++                              "objID": "95f16446-df73-4895-a1da-7d72fd52375e",
++                              "eventName": "PRESSED",
++                              "handlerType": "action",
++                              "action": "SwitchToPower",
++                              "userData": 0
++                            }
++                          ],
++                          "identifier": "MenuBtnAdvancedPower",
++                          "leftUnit": "px",
++                          "topUnit": "px",
++                          "widthUnit": "%",
++                          "heightUnit": "px",
++                          "children": [
++                            {
++                              "objID": "d9089759-634f-49e4-b421-57be4d5d217f",
++                              "type": "LVGLLabelWidget",
++                              "left": 0,
++                              "top": 0,
++                              "width": 131,
++                              "height": 20,
++                              "customInputs": [],
++                              "customOutputs": [],
++                              "style": {
++                                "objID": "d52c0fe8-cf3f-43c2-b240-37d375c6f8fb",
++                                "useStyle": "default",
++                                "conditionalStyles": [],
++                                "childStyles": []
++                              },
++                              "hiddenInEditor": false,
++                              "timeline": [],
++                              "eventHandlers": [],
++                              "leftUnit": "px",
++                              "topUnit": "px",
++                              "widthUnit": "content",
++                              "heightUnit": "content",
++                              "children": [],
++                              "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                              "hiddenFlagType": "literal",
++                              "clickableFlagType": "literal",
++                              "flagScrollbarMode": "",
++                              "flagScrollDirection": "",
++                              "scrollSnapX": "",
++                              "scrollSnapY": "",
++                              "checkedStateType": "literal",
++                              "disabledStateType": "literal",
++                              "states": "",
++                              "useStyle": "MenuButtonLabel",
++                              "localStyles": {
++                                "objID": "9aedbde5-54a3-4f60-9dd2-608bbac32988"
++                              },
++                              "group": "",
++                              "groupIndex": 0,
++                              "text": "Power off",
++                              "textType": "literal",
++                              "longMode": "WRAP",
++                              "recolor": false,
++                              "identifier": "MenuBtnAdvancedPowerLabel"
++                            }
++                          ],
++                          "widgetFlags": "HIDDEN|CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_ON_FOCUS|SCROLL_WITH_ARROW",
++                          "hiddenFlag": true,
++                          "hiddenFlagType": "literal",
++                          "clickableFlag": true,
++                          "clickableFlagType": "literal",
++                          "flagScrollbarMode": "",
++                          "flagScrollDirection": "",
++                          "scrollSnapX": "",
++                          "scrollSnapY": "",
++                          "checkedStateType": "literal",
++                          "disabledStateType": "literal",
++                          "states": "",
++                          "useStyle": "MenuButton",
++                          "localStyles": {
++                            "objID": "b017a2f3-a4e0-44b5-9edd-9fecd5c32878"
++                          },
++                          "group": "",
++                          "groupIndex": 0
++                        },
+                         {
+                           "objID": "3a5c0243-2877-4e9f-f23f-8022eeb772cd",
+                           "type": "LVGLButtonWidget",
+@@ -10683,6 +10797,719 @@
+       "isUsedAsUserWidget": false,
+       "createAtStart": true,
+       "deleteOnScreenUnload": false
++    },
++    {
++      "objID": "a87822ac-acdf-4a9a-9e56-365df3623986",
++      "components": [
++        {
++          "objID": "ea72567d-ac6f-4caa-a475-8683590c8bf6",
++          "type": "LVGLScreenWidget",
++          "left": 0,
++          "top": 0,
++          "width": 300,
++          "height": 240,
++          "customInputs": [],
++          "customOutputs": [],
++          "style": {
++            "objID": "e27579ae-2fb0-4fdd-b23f-92c85ce67a10",
++            "useStyle": "default",
++            "conditionalStyles": [],
++            "childStyles": []
++          },
++          "timeline": [],
++          "eventHandlers": [
++            {
++              "objID": "2cf92822-9458-440f-9cca-9e1d6407eebf",
++              "eventName": "GESTURE",
++              "handlerType": "action",
++              "action": "AboutScreenGesture",
++              "userData": 0
++            }
++          ],
++          "leftUnit": "px",
++          "topUnit": "px",
++          "widthUnit": "px",
++          "heightUnit": "px",
++          "children": [
++            {
++              "objID": "848e765a-5d57-4a1f-992e-db5c3c422f99",
++              "type": "LVGLContainerWidget",
++              "left": 0,
++              "top": 0,
++              "width": 100,
++              "height": 100,
++              "customInputs": [],
++              "customOutputs": [],
++              "style": {
++                "objID": "981a1241-bd3b-48ac-b8b6-7377be0c077e",
++                "useStyle": "default",
++                "conditionalStyles": [],
++                "childStyles": []
++              },
++              "timeline": [],
++              "eventHandlers": [],
++              "identifier": "",
++              "leftUnit": "px",
++              "topUnit": "px",
++              "widthUnit": "%",
++              "heightUnit": "%",
++              "children": [
++                {
++                  "objID": "612312d0-1051-481f-8ff4-260b56b69cb6",
++                  "type": "LVGLContainerWidget",
++                  "left": 0,
++                  "top": 0,
++                  "width": 100,
++                  "height": 32,
++                  "customInputs": [],
++                  "customOutputs": [],
++                  "style": {
++                    "objID": "9f051bac-9b46-4fcb-8025-1ebf73de5303",
++                    "useStyle": "default",
++                    "conditionalStyles": [],
++                    "childStyles": []
++                  },
++                  "timeline": [],
++                  "eventHandlers": [],
++                  "identifier": "PowerHeader",
++                  "leftUnit": "px",
++                  "topUnit": "px",
++                  "widthUnit": "%",
++                  "heightUnit": "content",
++                  "children": [
++                    {
++                      "objID": "90d0ed87-53d7-4bb7-95b3-746b31a05eef",
++                      "type": "LVGLButtonWidget",
++                      "left": 0,
++                      "top": 0,
++                      "width": 32,
++                      "height": 32,
++                      "customInputs": [],
++                      "customOutputs": [],
++                      "style": {
++                        "objID": "5ba36e49-ea0f-4305-8513-27e001e52b10",
++                        "useStyle": "default",
++                        "conditionalStyles": [],
++                        "childStyles": []
++                      },
++                      "timeline": [],
++                      "eventHandlers": [
++                        {
++                          "objID": "d7c3b332-eb82-4445-9dc5-2343ea79bd4e",
++                          "eventName": "CLICKED",
++                          "handlerType": "action",
++                          "action": "SwitchToMenu",
++                          "userData": 0
++                        }
++                      ],
++                      "leftUnit": "px",
++                      "topUnit": "px",
++                      "widthUnit": "px",
++                      "heightUnit": "px",
++                      "children": [
++                        {
++                          "objID": "b3169ea9-4de0-4245-b098-84da643900a9",
++                          "type": "LVGLImageWidget",
++                          "left": -1,
++                          "top": 2,
++                          "width": 8,
++                          "height": 12,
++                          "customInputs": [],
++                          "customOutputs": [],
++                          "style": {
++                            "objID": "d9c1ef26-f115-43de-b32f-80bae6f8a560",
++                            "useStyle": "default",
++                            "conditionalStyles": [],
++                            "childStyles": []
++                          },
++                          "timeline": [],
++                          "eventHandlers": [],
++                          "leftUnit": "px",
++                          "topUnit": "px",
++                          "widthUnit": "content",
++                          "heightUnit": "content",
++                          "children": [],
++                          "widgetFlags": "ADV_HITTEST|CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                          "hiddenFlagType": "literal",
++                          "clickableFlagType": "literal",
++                          "flagScrollbarMode": "",
++                          "flagScrollDirection": "",
++                          "scrollSnapX": "",
++                          "scrollSnapY": "",
++                          "checkedStateType": "literal",
++                          "disabledStateType": "literal",
++                          "states": "",
++                          "localStyles": {
++                            "objID": "fa3d1fa2-2836-4587-a6bb-7441705ed4bc"
++                          },
++                          "group": "",
++                          "groupIndex": 0,
++                          "image": "back-caret",
++                          "setPivot": false,
++                          "pivotX": 0,
++                          "pivotY": 0,
++                          "zoom": 256,
++                          "angle": 0,
++                          "innerAlign": "CENTER"
++                        }
++                      ],
++                      "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_ON_FOCUS|SCROLL_WITH_ARROW|SNAPPABLE",
++                      "hiddenFlagType": "literal",
++                      "clickableFlag": true,
++                      "clickableFlagType": "literal",
++                      "flagScrollbarMode": "",
++                      "flagScrollDirection": "",
++                      "scrollSnapX": "",
++                      "scrollSnapY": "",
++                      "checkedStateType": "literal",
++                      "disabledStateType": "literal",
++                      "states": "",
++                      "useStyle": "BackButton",
++                      "localStyles": {
++                        "objID": "ebe78496-d633-431f-9e5c-13b7c20bcb1f"
++                      },
++                      "group": "",
++                      "groupIndex": 0
++                    },
++                    {
++                      "objID": "2b870ee8-9f96-420f-95eb-75c2b47d55ce",
++                      "type": "LVGLLabelWidget",
++                      "left": 0,
++                      "top": 0,
++                      "width": 131,
++                      "height": 20,
++                      "customInputs": [],
++                      "customOutputs": [],
++                      "style": {
++                        "objID": "4f0432b1-9caa-45f6-9950-3c84eff16de4",
++                        "useStyle": "default",
++                        "conditionalStyles": [],
++                        "childStyles": []
++                      },
++                      "timeline": [],
++                      "eventHandlers": [],
++                      "identifier": "PowerHeaderLabel",
++                      "leftUnit": "%",
++                      "topUnit": "%",
++                      "widthUnit": "content",
++                      "heightUnit": "content",
++                      "children": [],
++                      "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                      "hiddenFlagType": "literal",
++                      "clickableFlagType": "literal",
++                      "checkedStateType": "literal",
++                      "disabledStateType": "literal",
++                      "states": "",
++                      "useStyle": "HeaderLink",
++                      "localStyles": {
++                        "objID": "cbd6c952-c582-44c4-b390-4848f5773a3f"
++                      },
++                      "groupIndex": 0,
++                      "text": "Power off",
++                      "textType": "literal",
++                      "longMode": "WRAP",
++                      "recolor": false
++                    }
++                  ],
++                  "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                  "hiddenFlagType": "literal",
++                  "clickableFlag": true,
++                  "clickableFlagType": "literal",
++                  "flagScrollbarMode": "",
++                  "flagScrollDirection": "",
++                  "scrollSnapX": "",
++                  "scrollSnapY": "",
++                  "checkedStateType": "literal",
++                  "disabledStateType": "literal",
++                  "states": "",
++                  "useStyle": "FlowRowSpaceBetween",
++                  "localStyles": {
++                    "objID": "153e6a0f-3fd5-4673-94ca-4f252a22df96",
++                    "definition": {
++                      "MAIN": {
++                        "DEFAULT": {
++                          "pad_right": 4
++                        }
++                      }
++                    }
++                  },
++                  "group": "",
++                  "groupIndex": 0
++                },
++                {
++                  "objID": "0c7c087a-51fd-4ef1-b8d6-09fefd8b9044",
++                  "type": "LVGLContainerWidget",
++                  "left": 0,
++                  "top": 0,
++                  "width": 100,
++                  "height": 80,
++                  "customInputs": [],
++                  "customOutputs": [],
++                  "style": {
++                    "objID": "873420c0-0c95-4552-9e18-fc18460777fe",
++                    "useStyle": "default",
++                    "conditionalStyles": [],
++                    "childStyles": []
++                  },
++                  "timeline": [],
++                  "eventHandlers": [],
++                  "identifier": "PowerContainer",
++                  "leftUnit": "px",
++                  "topUnit": "px",
++                  "widthUnit": "%",
++                  "heightUnit": "%",
++                  "children": [
++                    {
++                      "objID": "7da8ff7e-b472-4077-a9cb-7145c3eb3c90",
++                      "type": "LVGLContainerWidget",
++                      "left": 0,
++                      "top": 0,
++                      "width": 100,
++                      "height": 118,
++                      "customInputs": [],
++                      "customOutputs": [],
++                      "style": {
++                        "objID": "c35da491-f03c-46c2-8f88-51b42696c42a",
++                        "useStyle": "default",
++                        "conditionalStyles": [],
++                        "childStyles": []
++                      },
++                      "timeline": [],
++                      "eventHandlers": [],
++                      "leftUnit": "px",
++                      "topUnit": "px",
++                      "widthUnit": "%",
++                      "heightUnit": "content",
++                      "children": [
++                        {
++                          "objID": "c94c96bd-126c-4db5-90e3-59e492b7f450",
++                          "type": "LVGLContainerWidget",
++                          "left": 0,
++                          "top": 0,
++                          "width": 100,
++                          "height": 60,
++                          "customInputs": [],
++                          "customOutputs": [],
++                          "style": {
++                            "objID": "b3d7af04-a1e1-4dbf-ad7b-f3469020ae2f",
++                            "useStyle": "default",
++                            "conditionalStyles": [],
++                            "childStyles": []
++                          },
++                          "timeline": [],
++                          "eventHandlers": [],
++                          "identifier": "PowerLabelContainer",
++                          "leftUnit": "px",
++                          "topUnit": "px",
++                          "widthUnit": "%",
++                          "heightUnit": "content",
++                          "children": [
++                            {
++                              "objID": "a0eb55c0-de5b-43d8-976c-cf22cb4dc60b",
++                              "type": "LVGLLabelWidget",
++                              "left": 0,
++                              "top": 0,
++                              "width": 100,
++                              "height": 40,
++                              "customInputs": [],
++                              "customOutputs": [],
++                              "style": {
++                                "objID": "cd1483b1-01fb-4f25-8b46-a8be2db9bf97",
++                                "useStyle": "default",
++                                "conditionalStyles": [],
++                                "childStyles": []
++                              },
++                              "timeline": [],
++                              "eventHandlers": [],
++                              "identifier": "PowerLabel",
++                              "leftUnit": "px",
++                              "topUnit": "px",
++                              "widthUnit": "%",
++                              "heightUnit": "content",
++                              "children": [],
++                              "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                              "hiddenFlagType": "literal",
++                              "clickableFlagType": "literal",
++                              "flagScrollbarMode": "",
++                              "flagScrollDirection": "",
++                              "scrollSnapX": "",
++                              "scrollSnapY": "",
++                              "checkedStateType": "literal",
++                              "disabledStateType": "literal",
++                              "states": "",
++                              "useStyle": "InfoContentLabel",
++                              "localStyles": {
++                                "objID": "cbdcb9b5-dccf-45bd-9c44-689067eaa0d3",
++                                "definition": {
++                                  "MAIN": {
++                                    "DEFAULT": {
++                                      "text_font": "FontBook20"
++                                    }
++                                  }
++                                }
++                              },
++                              "group": "",
++                              "groupIndex": 0,
++                              "text": "",
++                              "textType": "literal",
++                              "longMode": "WRAP",
++                              "recolor": false,
++                              "previewValue": "0.0.1"
++                            },
++                            {
++                              "objID": "45a8446e-cfc3-441a-b336-05d4dac45cfa",
++                              "type": "LVGLLabelWidget",
++                              "left": 0,
++                              "top": 0,
++                              "width": 100,
++                              "height": 40,
++                              "customInputs": [],
++                              "customOutputs": [],
++                              "style": {
++                                "objID": "9534d816-ae9c-4832-a0ea-463c4888633a",
++                                "useStyle": "default",
++                                "conditionalStyles": [],
++                                "childStyles": []
++                              },
++                              "timeline": [],
++                              "eventHandlers": [],
++                              "identifier": "PowerMessage",
++                              "leftUnit": "px",
++                              "topUnit": "px",
++                              "widthUnit": "%",
++                              "heightUnit": "content",
++                              "children": [],
++                              "widgetFlags": "HIDDEN|CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                              "hiddenFlagType": "literal",
++                              "clickableFlagType": "literal",
++                              "flagScrollbarMode": "",
++                              "flagScrollDirection": "",
++                              "scrollSnapX": "",
++                              "scrollSnapY": "",
++                              "checkedStateType": "literal",
++                              "disabledStateType": "literal",
++                              "states": "",
++                              "useStyle": "InfoContentLabel",
++                              "localStyles": {
++                                "objID": "ea5a799f-23ff-4b7d-b1d9-e530fbdcf92c",
++                                "definition": {
++                                  "MAIN": {
++                                    "DEFAULT": {
++                                      "text_font": "FontBook20"
++                                    }
++                                  }
++                                }
++                              },
++                              "group": "",
++                              "groupIndex": 0,
++                              "text": "",
++                              "textType": "literal",
++                              "longMode": "WRAP",
++                              "recolor": false,
++                              "previewValue": "0.0.1"
++                            }
++                          ],
++                          "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                          "hiddenFlagType": "literal",
++                          "clickableFlag": true,
++                          "clickableFlagType": "literal",
++                          "flagScrollbarMode": "",
++                          "flagScrollDirection": "",
++                          "scrollSnapX": "",
++                          "scrollSnapY": "",
++                          "checkedStateType": "literal",
++                          "disabledStateType": "literal",
++                          "states": "",
++                          "useStyle": "FlexColumnStart",
++                          "localStyles": {
++                            "objID": "72667142-f13a-4797-8ab6-b2df7f520f22",
++                            "definition": {
++                              "MAIN": {
++                                "DEFAULT": {
++                                  "pad_right": 10,
++                                  "pad_left": 10,
++                                  "pad_top": 10,
++                                  "pad_bottom": 10
++                                }
++                              }
++                            }
++                          },
++                          "group": "",
++                          "groupIndex": 0
++                        },
++                        {
++                          "objID": "288f393f-b2c7-43bd-a03d-1f1ebc7dff76",
++                          "type": "LVGLContainerWidget",
++                          "left": 0,
++                          "top": 0,
++                          "width": 100,
++                          "height": 50,
++                          "customInputs": [],
++                          "customOutputs": [],
++                          "style": {
++                            "objID": "66ac2e5f-9657-42b9-a720-ae0d107cca15",
++                            "useStyle": "default",
++                            "conditionalStyles": [],
++                            "childStyles": []
++                          },
++                          "hiddenInEditor": false,
++                          "timeline": [],
++                          "eventHandlers": [],
++                          "identifier": "PowerButtonContainer",
++                          "leftUnit": "px",
++                          "topUnit": "px",
++                          "widthUnit": "%",
++                          "heightUnit": "content",
++                          "children": [
++                            {
++                              "objID": "9154cf00-0e4e-44cc-8924-71dc31580b07",
++                              "type": "LVGLButtonWidget",
++                              "left": 0,
++                              "top": 0,
++                              "width": 100,
++                              "height": 50,
++                              "customInputs": [],
++                              "customOutputs": [],
++                              "style": {
++                                "objID": "8a9e0100-e91b-450d-8e29-219b4b3a82a9",
++                                "useStyle": "default",
++                                "conditionalStyles": [],
++                                "childStyles": []
++                              },
++                              "hiddenInEditor": false,
++                              "timeline": [],
++                              "eventHandlers": [
++                                {
++                                  "objID": "902b247d-7615-4851-949a-6cdac3cc4fbd",
++                                  "eventName": "PRESSED",
++                                  "handlerType": "action",
++                                  "action": "Power",
++                                  "userData": 0
++                                },
++                                {
++                                  "objID": "21101e7a-3e96-4128-8981-031efc370f49",
++                                  "eventName": "PRESSING",
++                                  "handlerType": "action",
++                                  "action": "Power",
++                                  "userData": 0
++                                },
++                                {
++                                  "objID": "dc356fb0-c3e4-4575-a4fd-57f7111e3b91",
++                                  "eventName": "RELEASED",
++                                  "handlerType": "action",
++                                  "action": "Power",
++                                  "userData": 0
++                                },
++                                {
++                                  "objID": "1b209346-6f53-4260-bbde-61078a6c67f6",
++                                  "eventName": "PRESS_LOST",
++                                  "handlerType": "action",
++                                  "action": "Power",
++                                  "userData": 0
++                                }
++                              ],
++                              "leftUnit": "px",
++                              "topUnit": "px",
++                              "widthUnit": "%",
++                              "heightUnit": "px",
++                              "children": [
++                                {
++                                  "objID": "fc207131-3dd1-404c-9379-23df9271a038",
++                                  "type": "LVGLLabelWidget",
++                                  "left": 0,
++                                  "top": 0,
++                                  "width": 106,
++                                  "height": 16,
++                                  "customInputs": [],
++                                  "customOutputs": [],
++                                  "style": {
++                                    "objID": "52248018-11a4-4ce3-988e-7b6582bca878",
++                                    "useStyle": "default",
++                                    "conditionalStyles": [],
++                                    "childStyles": []
++                                  },
++                                  "hiddenInEditor": false,
++                                  "timeline": [],
++                                  "eventHandlers": [],
++                                  "leftUnit": "px",
++                                  "topUnit": "px",
++                                  "widthUnit": "content",
++                                  "heightUnit": "content",
++                                  "children": [],
++                                  "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                                  "hiddenFlagType": "literal",
++                                  "clickableFlagType": "literal",
++                                  "flagScrollbarMode": "",
++                                  "flagScrollDirection": "",
++                                  "scrollSnapX": "",
++                                  "scrollSnapY": "",
++                                  "checkedStateType": "literal",
++                                  "disabledStateType": "literal",
++                                  "states": "",
++                                  "localStyles": {
++                                    "objID": "4ce86cc8-54c1-4788-a6b7-4f3ef7122771",
++                                    "definition": {
++                                      "MAIN": {
++                                        "DEFAULT": {
++                                          "align": "CENTER",
++                                          "text_align": "LEFT"
++                                        }
++                                      }
++                                    }
++                                  },
++                                  "group": "",
++                                  "groupIndex": 0,
++                                  "text": "Hold to power off",
++                                  "textType": "literal",
++                                  "longMode": "WRAP",
++                                  "recolor": false,
++                                  "identifier": "PowerButtonLabel"
++                                }
++                              ],
++                              "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_ON_FOCUS|SCROLL_WITH_ARROW|SNAPPABLE",
++                              "hiddenFlagType": "literal",
++                              "clickableFlag": true,
++                              "clickableFlagType": "literal",
++                              "flagScrollbarMode": "",
++                              "flagScrollDirection": "",
++                              "scrollSnapX": "",
++                              "scrollSnapY": "",
++                              "checkedStateType": "literal",
++                              "disabledStateType": "literal",
++                              "states": "",
++                              "useStyle": "",
++                              "localStyles": {
++                                "objID": "7c555b77-12bb-4fd7-9543-9d0e5e9bf29e",
++                                "definition": {
++                                  "MAIN": {
++                                    "DEFAULT": {
++                                      "bg_color": "DC2626",
++                                      "text_align": "LEFT",
++                                      "pad_right": 13
++                                    }
++                                  }
++                                }
++                              },
++                              "group": "",
++                              "groupIndex": 0,
++                              "identifier": "PowerButton"
++                            }
++                          ],
++                          "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                          "hiddenFlagType": "literal",
++                          "clickableFlag": true,
++                          "clickableFlagType": "literal",
++                          "flagScrollbarMode": "",
++                          "flagScrollDirection": "",
++                          "scrollSnapX": "",
++                          "scrollSnapY": "",
++                          "checkedStateType": "literal",
++                          "disabledStateType": "literal",
++                          "states": "",
++                          "useStyle": "FlexColumnStart",
++                          "localStyles": {
++                            "objID": "4283825f-2bb6-4635-8220-d4cceb7fe3f1"
++                          },
++                          "group": "",
++                          "groupIndex": 0
++                        }
++                      ],
++                      "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
++                      "hiddenFlagType": "literal",
++                      "clickableFlag": true,
++                      "clickableFlagType": "literal",
++                      "flagScrollbarMode": "",
++                      "flagScrollDirection": "",
++                      "scrollSnapX": "",
++                      "scrollSnapY": "",
++                      "checkedStateType": "literal",
++                      "disabledStateType": "literal",
++                      "states": "",
++                      "useStyle": "FlexColumnStart",
++                      "localStyles": {
++                        "objID": "dbd7bccb-7396-412e-b153-90daf4929420",
++                        "definition": {
++                          "MAIN": {
++                            "DEFAULT": {
++                              "pad_right": 10
++                            }
++                          }
++                        }
++                      },
++                      "group": "",
++                      "groupIndex": 0
++                    }
++                  ],
++                  "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLL_CHAIN_VER|SNAPPABLE|SCROLL_ELASTIC|SCROLL_WITH_ARROW|SCROLL_MOMENTUM|SCROLL_CHAIN_HOR|SCROLLABLE",
++                  "hiddenFlagType": "literal",
++                  "clickableFlag": true,
++                  "clickableFlagType": "literal",
++                  "flagScrollbarMode": "auto",
++                  "flagScrollDirection": "ver",
++                  "scrollSnapX": "start",
++                  "scrollSnapY": "",
++                  "checkedStateType": "literal",
++                  "disabledStateType": "literal",
++                  "states": "",
++                  "useStyle": "FlexColumnStart",
++                  "localStyles": {
++                    "objID": "ae00e822-7663-4f96-a73b-447dafbd1128",
++                    "definition": {
++                      "MAIN": {
++                        "DEFAULT": {
++                          "pad_right": 4
++                        }
++                      }
++                    }
++                  },
++                  "group": "",
++                  "groupIndex": 0
++                }
++              ],
++              "widgetFlags": "CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE|SCROLL_ELASTIC",
++              "hiddenFlagType": "literal",
++              "clickableFlag": true,
++              "clickableFlagType": "literal",
++              "flagScrollbarMode": "",
++              "flagScrollDirection": "",
++              "scrollSnapX": "",
++              "scrollSnapY": "",
++              "checkedStateType": "literal",
++              "disabledStateType": "literal",
++              "states": "",
++              "useStyle": "FlexStart",
++              "localStyles": {
++                "objID": "527f4a60-4d1d-435a-94f6-c091b4ce9596"
++              },
++              "group": "",
++              "groupIndex": 0
++            }
++          ],
++          "widgetFlags": "CLICKABLE|PRESS_LOCK|CLICK_FOCUSABLE|GESTURE_BUBBLE|SNAPPABLE|SCROLLABLE|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER",
++          "hiddenFlagType": "literal",
++          "clickableFlag": true,
++          "clickableFlagType": "literal",
++          "checkedStateType": "literal",
++          "disabledStateType": "literal",
++          "states": "",
++          "useStyle": "FlexScreenMenu",
++          "localStyles": {
++            "objID": "246d33a8-48da-4328-b95c-86fb9d0be4e0"
++          },
++          "groupIndex": 0
++        }
++      ],
++      "connectionLines": [],
++      "localVariables": [],
++      "userProperties": [],
++      "name": "PowerScreen",
++      "left": 0,
++      "top": 0,
++      "width": 300,
++      "height": 240,
++      "isUsedAsUserWidget": false,
++      "createAtStart": true,
++      "deleteOnScreenUnload": false
+     }
+   ],
+   "userWidgets": [],
+diff --git a/internal/native/eez/src/ui/actions.c b/internal/native/eez/src/ui/actions.c
+index 86a45e25..613f8551 100644
+--- a/internal/native/eez/src/ui/actions.c
++++ b/internal/native/eez/src/ui/actions.c
+@@ -4,6 +4,7 @@
+ #include <string.h>
+ #include "ui.h"
+ #include "vars.h"
++#include "power_hold.h"
+ 
+ int handle_gesture_screen_switch(lv_event_t *e, lv_dir_t direction, int screenId) {
+     lv_event_code_t event_code = lv_event_get_code(e);
+@@ -56,6 +57,11 @@ void action_switch_to_reboot(lv_event_t *e) {
+     loadScreen(SCREEN_ID_REBOOT_SCREEN);
+ }
+ 
++void action_switch_to_power(lv_event_t *e) {
++    lv_label_set_text(objects.power_label, POWER_HOLD_HINT);
++    loadScreen(SCREEN_ID_POWER_SCREEN);
++}
++
+ void action_switch_to_local_access(lv_event_t *e) {
+     loadScreen(SCREEN_ID_LOCAL_ACCESS_SCREEN);
+ }
+@@ -222,6 +228,87 @@ void action_reboot(lv_event_t * e) {
+     handle_hold_action(e, &config);
+ }
+ 
++static power_hold_t power_hold;
++
++// Something changed under the finger: the page, the orientation, the text of
++// the button or the light of the display.
++void action_power_cancel(void) {
++    if (power_hold_cancel(&power_hold)) {
++        lv_label_set_text(objects.power_label, POWER_HOLD_HINT);
++    }
++}
++
++static void power_page_changed(lv_event_t *e) {
++    action_power_cancel();
++}
++
++void action_power_init(void) {
++    lv_label_set_text(objects.power_label, POWER_HOLD_HINT);
++    // Also a page that is left and comes back between two looks at the finger,
++    // and a rotation, which gives every screen its size again.
++    lv_obj_add_event_cb(objects.power_screen, power_page_changed, LV_EVENT_SCREEN_UNLOAD_START, NULL);
++    lv_obj_add_event_cb(objects.power_screen, power_page_changed, LV_EVENT_SIZE_CHANGED, NULL);
++}
++
++// The hold that confirms the power of the computer; its rules are in
++// power_hold.h. The app writes "Hold to power off" or "Hold to power on" on the
++// button, puts LV_STATE_USER_2 on it while the display is not fully lit, and
++// shows power_message while it says why a command did not work.
++void action_power(lv_event_t * e) {
++    power_hold_event_t event;
++    switch (lv_event_get_code(e)) {
++    case LV_EVENT_PRESSED:
++        event = POWER_HOLD_PRESSED;
++        break;
++    case LV_EVENT_PRESSING:
++        event = POWER_HOLD_PRESSING;
++        break;
++    default:
++        event = POWER_HOLD_ENDED;
++        break;
++    }
++    lv_indev_t *indev = lv_event_get_indev(e);
++    power_hold_sample_t sample = {
++        .power_on = strcmp(lv_label_get_text(objects.power_button_label), "Hold to power on") == 0,
++        .usable = lv_screen_active() == objects.power_screen
++            && !lv_obj_has_state(objects.power_button, LV_STATE_USER_2)
++            && lv_obj_has_flag(objects.power_message, LV_OBJ_FLAG_HIDDEN),
++        .contacts = lv_evdev_get_contact_changes(indev),
++        .now_ms = lv_tick_get(),
++    };
++    if (indev != NULL) {
++        lv_point_t at;
++        lv_area_t button;
++        lv_indev_get_point(indev, &at);
++        lv_obj_get_coords(objects.power_button, &button);
++        sample.inside = at.x >= button.x1 && at.x <= button.x2 && at.y >= button.y1 && at.y <= button.y2;
++    }
++
++    int seconds = 0;
++    switch (power_hold_step(&power_hold, event, &sample, &seconds)) {
++    case POWER_HOLD_BEGUN:
++        // The app notes what the person sees now, and sends only for that.
++        ui_call_rpc_handler("dcPowerHold", NULL);
++        break;
++    case POWER_HOLD_COUNT: {
++        char buf[100];
++        snprintf(buf, sizeof(buf), "Press and hold for\n%d seconds", seconds);
++        lv_label_set_text(objects.power_label, buf);
++        break;
++    }
++    case POWER_HOLD_SEND:
++        // The app says what comes of it.
++        lv_label_set_text(objects.power_label, POWER_HOLD_HINT);
++        ui_call_rpc_handler(power_hold.power_on ? "dcPowerOn" : "dcPowerOff", NULL);
++        break;
++    case POWER_HOLD_RESET:
++        lv_label_set_text(objects.power_label, POWER_HOLD_HINT);
++        break;
++    case POWER_HOLD_NOTHING:
++        break;
++    }
++}
++
+ void action_local_access_on(lv_event_t * e) {
+     hold_action_config_t config = {
+         .start_time = &t_local_access_on,
+diff --git a/internal/native/eez/src/ui/actions.h b/internal/native/eez/src/ui/actions.h
+index 54acefa4..8690ad8b 100644
+--- a/internal/native/eez/src/ui/actions.h
++++ b/internal/native/eez/src/ui/actions.h
+@@ -25,6 +25,10 @@ extern void action_handle_common_press_event(lv_event_t * e);
+ extern void action_reset_config(lv_event_t * e);
+ extern void action_reboot(lv_event_t * e);
+ extern void action_switch_to_reboot(lv_event_t * e);
++extern void action_switch_to_power(lv_event_t * e);
++extern void action_power(lv_event_t * e);
++extern void action_power_init(void);
++extern void action_power_cancel(void);
+ extern void action_dhcpc(lv_event_t * e);
+ extern void action_switch_to_dhcpc(lv_event_t * e);
+ extern void action_switch_to_local_access(lv_event_t * e);
+diff --git a/internal/native/eez/src/ui/screens.c b/internal/native/eez/src/ui/screens.c
+index c57efd63..c6cabc4b 100644
+--- a/internal/native/eez/src/ui/screens.c
++++ b/internal/native/eez/src/ui/screens.c
+@@ -908,6 +908,28 @@ void create_screen_menu_advanced_screen() {
+                                         }
+                                     }
+                                 }
++                                {
++                                    // MenuBtnAdvancedPower
++                                    lv_obj_t *obj = lv_button_create(parent_obj);
++                                    objects.menu_btn_advanced_power = obj;
++                                    lv_obj_set_pos(obj, 0, 0);
++                                    lv_obj_set_size(obj, LV_PCT(100), 50);
++                                    lv_obj_add_event_cb(obj, action_switch_to_power, LV_EVENT_PRESSED, (void *)0);
++                                    lv_obj_clear_flag(obj, LV_OBJ_FLAG_SNAPPABLE);
++                                    lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
++                                    add_style_menu_button(obj);
++                                    {
++                                        lv_obj_t *parent_obj = obj;
++                                        {
++                                            lv_obj_t *obj = lv_label_create(parent_obj);
++                                            lv_obj_set_pos(obj, 0, 0);
++                                            lv_obj_set_size(obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++                                            add_style_menu_button_label(obj);
++                                            objects.menu_btn_advanced_power_label = obj;
++                                            lv_label_set_text(obj, "Power off");
++                                        }
++                                    }
++                                }
+                                 {
+                                     // MenuBtnDHCPClient
+                                     lv_obj_t *obj = lv_button_create(parent_obj);
+@@ -2899,6 +2921,204 @@ void create_screen_console_screen() {
+ void tick_screen_console_screen() {
+ }
+ 
++void create_screen_power_screen() {
++    lv_obj_t *obj = lv_obj_create(0);
++    objects.power_screen = obj;
++    lv_obj_set_pos(obj, 0, 0);
++    lv_obj_set_size(obj, 300, 240);
++    lv_obj_add_event_cb(obj, action_about_screen_gesture, LV_EVENT_GESTURE, (void *)0);
++    add_style_flex_screen_menu(obj);
++    {
++        lv_obj_t *parent_obj = obj;
++        {
++            lv_obj_t *obj = lv_obj_create(parent_obj);
++            lv_obj_set_pos(obj, 0, 0);
++            lv_obj_set_size(obj, LV_PCT(100), LV_PCT(100));
++            lv_obj_set_style_pad_left(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_pad_top(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_pad_right(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_pad_bottom(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_bg_opa(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_radius(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
++            add_style_flex_start(obj);
++            {
++                lv_obj_t *parent_obj = obj;
++                {
++                    // PowerHeader
++                    lv_obj_t *obj = lv_obj_create(parent_obj);
++                    objects.power_header = obj;
++                    lv_obj_set_pos(obj, 0, 0);
++                    lv_obj_set_size(obj, LV_PCT(100), LV_SIZE_CONTENT);
++                    lv_obj_set_style_pad_left(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_pad_top(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_pad_bottom(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_bg_opa(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_radius(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    add_style_flow_row_space_between(obj);
++                    lv_obj_set_style_pad_right(obj, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    {
++                        lv_obj_t *parent_obj = obj;
++                        {
++                            lv_obj_t *obj = lv_button_create(parent_obj);
++                            lv_obj_set_pos(obj, 0, 0);
++                            lv_obj_set_size(obj, 32, 32);
++                            lv_obj_add_event_cb(obj, action_switch_to_menu, LV_EVENT_CLICKED, (void *)0);
++                            add_style_back_button(obj);
++                            {
++                                lv_obj_t *parent_obj = obj;
++                                {
++                                    lv_obj_t *obj = lv_image_create(parent_obj);
++                                    lv_obj_set_pos(obj, -1, 2);
++                                    lv_obj_set_size(obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++                                    lv_image_set_src(obj, &img_back_caret);
++                                }
++                            }
++                        }
++                        {
++                            lv_obj_t *obj = lv_label_create(parent_obj);
++                            lv_obj_set_pos(obj, LV_PCT(0), LV_PCT(0));
++                            lv_obj_set_size(obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++                            add_style_header_link(obj);
++                            objects.power_header_label = obj;
++                            lv_label_set_text(obj, "Power off");
++                        }
++                    }
++                }
++                {
++                    // PowerContainer
++                    lv_obj_t *obj = lv_obj_create(parent_obj);
++                    objects.power_container = obj;
++                    lv_obj_set_pos(obj, 0, 0);
++                    lv_obj_set_size(obj, LV_PCT(100), LV_PCT(80));
++                    lv_obj_set_style_pad_left(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_pad_top(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_pad_bottom(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_bg_opa(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_style_radius(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    lv_obj_set_scrollbar_mode(obj, LV_SCROLLBAR_MODE_AUTO);
++                    lv_obj_set_scroll_dir(obj, LV_DIR_VER);
++                    lv_obj_set_scroll_snap_x(obj, LV_SCROLL_SNAP_START);
++                    add_style_flex_column_start(obj);
++                    lv_obj_set_style_pad_right(obj, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++                    {
++                        lv_obj_t *parent_obj = obj;
++                        {
++                            lv_obj_t *obj = lv_obj_create(parent_obj);
++                            lv_obj_set_pos(obj, 0, 0);
++                            lv_obj_set_size(obj, LV_PCT(100), LV_SIZE_CONTENT);
++                            lv_obj_set_style_pad_left(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                            lv_obj_set_style_pad_top(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                            lv_obj_set_style_pad_bottom(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                            lv_obj_set_style_bg_opa(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                            lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                            lv_obj_set_style_radius(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                            lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
++                            add_style_flex_column_start(obj);
++                            lv_obj_set_style_pad_right(obj, 10, LV_PART_MAIN | LV_STATE_DEFAULT);
++                            {
++                                lv_obj_t *parent_obj = obj;
++                                {
++                                    // PowerLabelContainer
++                                    lv_obj_t *obj = lv_obj_create(parent_obj);
++                                    objects.power_label_container = obj;
++                                    lv_obj_set_pos(obj, 0, 0);
++                                    lv_obj_set_size(obj, LV_PCT(100), LV_SIZE_CONTENT);
++                                    lv_obj_set_style_bg_opa(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                    lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                    lv_obj_set_style_radius(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                    lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
++                                    add_style_flex_column_start(obj);
++                                    lv_obj_set_style_pad_right(obj, 10, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                    lv_obj_set_style_pad_left(obj, 10, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                    lv_obj_set_style_pad_top(obj, 10, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                    lv_obj_set_style_pad_bottom(obj, 10, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                    {
++                                        lv_obj_t *parent_obj = obj;
++                                        {
++                                            // PowerLabel
++                                            lv_obj_t *obj = lv_label_create(parent_obj);
++                                            objects.power_label = obj;
++                                            lv_obj_set_pos(obj, 0, 0);
++                                            lv_obj_set_size(obj, LV_PCT(100), LV_SIZE_CONTENT);
++                                            add_style_info_content_label(obj);
++                                            lv_obj_set_style_text_font(obj, &ui_font_font_book20, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                            lv_label_set_text(obj, "");
++                                        }
++                                        {
++                                            // PowerMessage
++                                            lv_obj_t *obj = lv_label_create(parent_obj);
++                                            objects.power_message = obj;
++                                            lv_obj_set_pos(obj, 0, 0);
++                                            lv_obj_set_size(obj, LV_PCT(100), LV_SIZE_CONTENT);
++                                            lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
++                                            add_style_info_content_label(obj);
++                                            lv_obj_set_style_text_font(obj, &ui_font_font_book20, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                            lv_label_set_text(obj, "");
++                                        }
++                                    }
++                                }
++                                {
++                                    // PowerButtonContainer
++                                    lv_obj_t *obj = lv_obj_create(parent_obj);
++                                    objects.power_button_container = obj;
++                                    lv_obj_set_pos(obj, 0, 0);
++                                    lv_obj_set_size(obj, LV_PCT(100), LV_SIZE_CONTENT);
++                                    lv_obj_set_style_pad_left(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                    lv_obj_set_style_pad_top(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                    lv_obj_set_style_pad_right(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                    lv_obj_set_style_pad_bottom(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                    lv_obj_set_style_bg_opa(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                    lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                    lv_obj_set_style_radius(obj, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                    lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
++                                    add_style_flex_column_start(obj);
++                                    {
++                                        lv_obj_t *parent_obj = obj;
++                                        {
++                                            lv_obj_t *obj = lv_button_create(parent_obj);
++                                            objects.power_button = obj;
++                                            lv_obj_set_pos(obj, 0, 0);
++                                            lv_obj_set_size(obj, LV_PCT(100), 50);
++                                            lv_obj_add_event_cb(obj, action_power, LV_EVENT_PRESSED, (void *)0);
++                                            lv_obj_add_event_cb(obj, action_power, LV_EVENT_PRESSING, (void *)0);
++                                            lv_obj_add_event_cb(obj, action_power, LV_EVENT_RELEASED, (void *)0);
++                                            lv_obj_add_event_cb(obj, action_power, LV_EVENT_PRESS_LOST, (void *)0);
++                                            lv_obj_set_style_bg_color(obj, lv_color_hex(0xffdc2626), LV_PART_MAIN | LV_STATE_DEFAULT);
++                                            lv_obj_set_style_text_align(obj, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                            lv_obj_set_style_pad_right(obj, 13, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                            {
++                                                lv_obj_t *parent_obj = obj;
++                                                {
++                                                    lv_obj_t *obj = lv_label_create(parent_obj);
++                                                    lv_obj_set_pos(obj, 0, 0);
++                                                    lv_obj_set_size(obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++                                                    lv_obj_set_style_align(obj, LV_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                                    lv_obj_set_style_text_align(obj, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN | LV_STATE_DEFAULT);
++                                                    objects.power_button_label = obj;
++                                                    lv_label_set_text(obj, "Hold to power off");
++                                                }
++                                            }
++                                        }
++                                    }
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++    
++    tick_screen_power_screen();
++}
++
++void tick_screen_power_screen() {
++}
++
+ 
+ 
+ typedef void (*tick_screen_func_t)();
+@@ -2918,6 +3138,7 @@ tick_screen_func_t tick_screen_funcs[] = {
+     tick_screen_local_access_screen,
+     tick_screen_cloud_enrollment_screen,
+     tick_screen_console_screen,
++    tick_screen_power_screen,
+ };
+ void tick_screen(int screen_index) {
+     tick_screen_funcs[screen_index]();
+@@ -2946,4 +3167,5 @@ void create_screens() {
+     create_screen_local_access_screen();
+     create_screen_cloud_enrollment_screen();
+     create_screen_console_screen();
++    create_screen_power_screen();
+ }
+diff --git a/internal/native/eez/src/ui/screens.h b/internal/native/eez/src/ui/screens.h
+index d4277d7e..581db98a 100644
+--- a/internal/native/eez/src/ui/screens.h
++++ b/internal/native/eez/src/ui/screens.h
+@@ -23,6 +23,7 @@ typedef struct _objects_t {
+     lv_obj_t *local_access_screen;
+     lv_obj_t *cloud_enrollment_screen;
+     lv_obj_t *console_screen;
++    lv_obj_t *power_screen;
+     lv_obj_t *boot_logo;
+     lv_obj_t *boot_screen_version;
+     lv_obj_t *no_network_header_container;
+@@ -59,6 +60,8 @@ typedef struct _objects_t {
+     lv_obj_t *menu_btn_advanced_developer_mode;
+     lv_obj_t *menu_btn_advanced_usb_emulation;
+     lv_obj_t *menu_btn_advanced_reboot;
++    lv_obj_t *menu_btn_advanced_power;
++    lv_obj_t *menu_btn_advanced_power_label;
+     lv_obj_t *menu_btn_dhcp_client;
+     lv_obj_t *menu_btn_advanced_reset_config;
+     lv_obj_t *menu_header_container_2;
+@@ -132,6 +135,15 @@ typedef struct _objects_t {
+     lv_obj_t *console_message_text;
+     lv_obj_t *console_footer;
+     lv_obj_t *console_resolution;
++    lv_obj_t *power_header;
++    lv_obj_t *power_header_label;
++    lv_obj_t *power_container;
++    lv_obj_t *power_label_container;
++    lv_obj_t *power_label;
++    lv_obj_t *power_message;
++    lv_obj_t *power_button_container;
++    lv_obj_t *power_button;
++    lv_obj_t *power_button_label;
+ } objects_t;
+ 
+ extern objects_t objects;
+@@ -152,6 +164,7 @@ enum ScreensEnum {
+     SCREEN_ID_LOCAL_ACCESS_SCREEN = 13,
+     SCREEN_ID_CLOUD_ENROLLMENT_SCREEN = 14,
+     SCREEN_ID_CONSOLE_SCREEN = 15,
++    SCREEN_ID_POWER_SCREEN = 16,
+ };
+ 
+ void create_screen_boot_screen();
+@@ -193,6 +206,9 @@ void tick_screen_cloud_enrollment_screen();
+ void create_screen_console_screen();
+ void tick_screen_console_screen();
+ 
++void create_screen_power_screen();
++void tick_screen_power_screen();
++
+ void create_screen_switch_dhcp_client_screen();
+ void tick_screen_switch_dhcp_client_screen();
+ 
+diff --git a/internal/native/powerholdtest/hold.go b/internal/native/powerholdtest/hold.go
+new file mode 100644
+index 00000000..58a2a8bf
+--- /dev/null
++++ b/internal/native/powerholdtest/hold.go
+@@ -0,0 +1,56 @@
++//go:build cgo
++
++// Package powerholdtest builds the hold of the display's power page for the
++// machine that runs the tests. power_hold.c in this directory is a link to the
++// file of the firmware's native library. Nothing imports this package.
++package powerholdtest
++
++/*
++#cgo CFLAGS: -I${SRCDIR}/../cgo
++#include "power_hold.h"
++*/
++import "C"
++
++type result int
++
++const (
++	nothing = result(C.POWER_HOLD_NOTHING)
++	begun   = result(C.POWER_HOLD_BEGUN)
++	count   = result(C.POWER_HOLD_COUNT)
++	send    = result(C.POWER_HOLD_SEND)
++	reset   = result(C.POWER_HOLD_RESET)
++
++	pressed  = C.POWER_HOLD_PRESSED
++	pressing = C.POWER_HOLD_PRESSING
++	ended    = C.POWER_HOLD_ENDED
++
++	holdMs      = uint32(C.POWER_HOLD_MS)
++	holdSeconds = int(C.POWER_HOLD_SECONDS)
++	maxGapMs    = uint32(C.POWER_HOLD_MAX_GAP_MS)
++	hint        = C.POWER_HOLD_HINT
++)
++
++type hold struct{ c C.power_hold_t }
++
++// sample is what the display shows at one event of the button.
++type sample struct {
++	powerOn, inside, usable bool
++	contacts                uint32
++}
++
++// seen is a finger on the button of a page that is in order.
++func seen(powerOn bool) sample { return sample{powerOn: powerOn, inside: true, usable: true} }
++
++// step is one event of the button at time now, in milliseconds.
++func (h *hold) step(event C.power_hold_event_t, s sample, now uint32) (result, int) {
++	c := C.power_hold_sample_t{
++		power_on: C.bool(s.powerOn), inside: C.bool(s.inside), usable: C.bool(s.usable),
++		contacts: C.uint32_t(s.contacts), now_ms: C.uint32_t(now),
++	}
++	var seconds C.int
++	got := C.power_hold_step(&h.c, event, &c, &seconds)
++	return result(got), int(seconds)
++}
++
++// command says what a send sends: true for power on.
++func (h *hold) command() bool { return bool(h.c.power_on) }
+diff --git a/internal/native/powerholdtest/hold_test.go b/internal/native/powerholdtest/hold_test.go
+new file mode 100644
+index 00000000..30a06e34
+--- /dev/null
++++ b/internal/native/powerholdtest/hold_test.go
+@@ -0,0 +1,143 @@
++//go:build cgo
++
++package powerholdtest
++
++import (
++	"fmt"
++	"math"
++	"testing"
++)
++
++const tick = 30
++
++// sends presses the button at start and keeps it down for held milliseconds,
++// with an event each tick as the display sends them, and counts the sends.
++func sends(h *hold, powerOn bool, start, held uint32) int {
++	n := 0
++	h.step(pressed, seen(powerOn), start)
++	for at := uint32(0); at <= held; at += tick {
++		if got, _ := h.step(pressing, seen(powerOn), start+at); got == send {
++			n++
++		}
++	}
++	return n
++}
++
++// keep holds the button from start to end without a gap.
++func keep(h *hold, s sample, start, end uint32) (last result) {
++	for at := start; at < end; at += tick {
++		last, _ = h.step(pressing, s, at)
++	}
++	return last
++}
++
++func TestAFullHoldSendsItsCommandOnce(t *testing.T) {
++	for _, powerOn := range []bool{false, true} {
++		h := &hold{}
++		if n := sends(h, powerOn, 1000, 3*holdMs); n != 1 {
++			t.Fatalf("power on %v: %d sends, want 1", powerOn, n)
++		}
++		if h.command() != powerOn {
++			t.Fatalf("command is power on %v, want %v", h.command(), powerOn)
++		}
++		if got, _ := h.step(ended, seen(powerOn), 20000); got != nothing {
++			t.Fatalf("release after the send: %v, want nothing", got)
++		}
++		if n := sends(h, powerOn, 30000, holdMs+tick); n != 1 {
++			t.Fatalf("the next hold: %d sends, want 1", n)
++		}
++	}
++}
++
++func TestAShortTapSendsNothing(t *testing.T) {
++	h := &hold{}
++	if got, _ := h.step(pressed, seen(false), 100); got != begun {
++		t.Fatalf("press: %v, want begun", got)
++	}
++	if got, _ := h.step(ended, seen(false), 180); got != reset {
++		t.Fatalf("release: %v, want reset", got)
++	}
++	// Nothing counts on after the finger left.
++	if got := keep(h, seen(false), 200, 100+2*holdMs); got != nothing {
++		t.Fatalf("after the release: %v, want nothing", got)
++	}
++}
++
++func TestAnAbandonedHoldDoesNotCarryOver(t *testing.T) {
++	h := &hold{}
++	if n := sends(h, false, 0, holdMs-60); n != 0 {
++		t.Fatalf("%d sends before the hold time", n)
++	}
++	h.step(ended, seen(false), holdMs-30)
++	if n := sends(h, false, holdMs, holdMs-60); n != 0 {
++		t.Fatalf("%d sends: the time of the first hold counted", n)
++	}
++}
++
++func TestAHoldIsGivenUpWhenSomethingChanges(t *testing.T) {
++	for name, change := range map[string]sample{
++		"text":    {powerOn: true, inside: true, usable: true},
++		"outside": {usable: true},
++		"page":    {inside: true},
++		"contact": {inside: true, usable: true, contacts: 1},
++	} {
++		h := &hold{}
++		h.step(pressed, seen(false), 0)
++		keep(h, seen(false), tick, 2000)
++		if got, _ := h.step(pressing, change, 2000); got != reset {
++			t.Fatalf("%s: %v, want reset", name, got)
++		}
++		// Back as before: this press stays given up.
++		if got := keep(h, seen(false), 2030, holdMs+1000); got != nothing {
++			t.Fatalf("%s: %v after the change went back, want nothing", name, got)
++		}
++	}
++}
++
++func TestAHoldThatWasNotWatchedIsGivenUp(t *testing.T) {
++	h := &hold{}
++	h.step(pressed, seen(false), 0)
++	if got, _ := h.step(pressing, seen(false), maxGapMs+1); got != reset {
++		t.Fatalf("%v, want reset", got)
++	}
++}
++
++func TestAPressThatCannotHoldSendsNothing(t *testing.T) {
++	for name, at := range map[string]sample{"not usable": {inside: true}, "outside": {usable: true}} {
++		h := &hold{}
++		if got, _ := h.step(pressed, at, 0); got != nothing {
++			t.Fatalf("%s: %v, want nothing", name, got)
++		}
++		if got := keep(h, seen(false), tick, holdMs+1000); got != nothing {
++			t.Fatalf("%s: %v, want nothing", name, got)
++		}
++	}
++}
++
++func TestThePromptAndTheCountdownFollowTheHoldTime(t *testing.T) {
++	if want := fmt.Sprintf("Press and hold for\n%d seconds", holdSeconds); hint != want || holdMs != uint32(holdSeconds)*1000 {
++		t.Fatalf("prompt %q and %d ms for %d seconds", hint, holdMs, holdSeconds)
++	}
++	h := &hold{}
++	h.step(pressed, seen(false), 0)
++	for now := uint32(0); now < holdMs; now += tick {
++		got, seconds := h.step(pressing, seen(false), now)
++		if want := max(int((holdMs-now)/1000), 1); got != count || seconds != want {
++			t.Fatalf("at %d ms: %v %d s, want a count of %d s", now, got, seconds, want)
++		}
++	}
++}
++
++func TestTheHoldTimeHoldsAcrossTheWrapOfTheClock(t *testing.T) {
++	h := &hold{}
++	start := uint32(math.MaxUint32 - 1000)
++	h.step(pressed, seen(true), start)
++	for at := uint32(tick); at < holdMs; at += tick {
++		if got, _ := h.step(pressing, seen(true), start+at); got != count {
++			t.Fatalf("%v at %d ms, want a count", got, at)
++		}
++	}
++	if got, _ := h.step(pressing, seen(true), start+holdMs); got != send {
++		t.Fatalf("%v at the hold time, want send", got)
++	}
++}
+diff --git a/internal/native/powerholdtest/power_hold.c b/internal/native/powerholdtest/power_hold.c
+new file mode 120000
+index 00000000..e1410705
+--- /dev/null
++++ b/internal/native/powerholdtest/power_hold.c
+@@ -0,0 +1 @@
++../cgo/power_hold.c
+\ No newline at end of file
+diff --git a/internal/native/powerscreentest/screen_test.go b/internal/native/powerscreentest/screen_test.go
+new file mode 100644
+index 00000000..94d19630
+--- /dev/null
++++ b/internal/native/powerscreentest/screen_test.go
+@@ -0,0 +1,281 @@
++// Package powerscreentest drives the power page of the built-in display on the
++// machine that runs the tests: the screen code of the native library with the
++// real LVGL and its touch reader. It needs the source of LVGL, which a native
++// build fetches into ../cgo/build; JETKVM_LVGL_SRC names another copy of the
++// same version. Without one the test is skipped.
++package powerscreentest
++
++import (
++	"io/fs"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"regexp"
++	"runtime"
++	"strconv"
++	"strings"
++	"sync"
++	"syscall"
++	"testing"
++)
++
++var build = struct {
++	once   sync.Once
++	dir    string
++	binary string
++	skip   string
++	err    error
++}{}
++
++func TestMain(m *testing.M) {
++	code := m.Run()
++	if build.dir != "" {
++		_ = os.RemoveAll(build.dir)
++	}
++	os.Exit(code)
++}
++
++func command(dir, name string, args ...string) error {
++	cmd := exec.Command(name, args...)
++	cmd.Dir = dir
++	if out, err := cmd.CombinedOutput(); err != nil {
++		return &buildError{cmd.String(), string(out), err}
++	}
++	return nil
++}
++
++type buildError struct {
++	command, output string
++	err             error
++}
++
++func (e *buildError) Error() string { return e.command + ": " + e.err.Error() + "\n" + e.output }
++
++func buildHarness() {
++	source := os.Getenv("JETKVM_LVGL_SRC")
++	if source == "" {
++		source = "../cgo/build/_deps/lvgl-src"
++	}
++	if _, err := os.Stat(filepath.Join(source, "lvgl.h")); err != nil {
++		build.skip = "no LVGL source at " + source
++		return
++	}
++	for _, tool := range []string{"gcc", "ar", "patch", "bash"} {
++		if _, err := exec.LookPath(tool); err != nil {
++			build.skip = "no " + tool
++			return
++		}
++	}
++	build.binary, build.err = compile(source)
++}
++
++func compile(source string) (string, error) {
++	dir, err := os.MkdirTemp("", "powerscreen")
++	if err != nil {
++		return "", err
++	}
++	build.dir = dir
++	cgo, err := filepath.Abs("../cgo")
++	if err != nil {
++		return "", err
++	}
++
++	// A copy, so that the patch of the native build can be put on a source
++	// that does not have it.
++	lvgl := filepath.Join(dir, "lvgl")
++	if err := os.CopyFS(filepath.Join(lvgl, "src"), os.DirFS(filepath.Join(source, "src"))); err != nil {
++		return "", err
++	}
++	headers, _ := filepath.Glob(filepath.Join(source, "*.h"))
++	for _, header := range headers {
++		data, err := os.ReadFile(header)
++		if err != nil {
++			return "", err
++		}
++		if err := os.WriteFile(filepath.Join(lvgl, filepath.Base(header)), data, 0o600); err != nil {
++			return "", err
++		}
++	}
++	driver, err := os.ReadFile(filepath.Join(lvgl, "src/drivers/evdev/lv_evdev.c"))
++	if err != nil {
++		return "", err
++	}
++	if !strings.Contains(string(driver), "lv_evdev_get_contact_changes") {
++		if err := command(lvgl, "patch", "-p1", "-f", "-i", filepath.Join(cgo, "lvgl-evdev-contacts.patch")); err != nil {
++			return "", err
++		}
++	}
++
++	config, err := os.ReadFile(filepath.Join(cgo, "lvgl_defconfig"))
++	if err != nil {
++		return "", err
++	}
++	flags := []string{"-w", "-O1", "-D_GNU_SOURCE", "-include", "sys/types.h", "-DLV_CONF_SKIP", "-DLV_COLOR_DEPTH=16", "-DLV_MEM_SIZE=1048576",
++		"-I" + dir, "-I" + lvgl}
++	for _, match := range regexp.MustCompile(`(?m)^CONFIG_(LV_USE_\w+)=y$`).FindAllStringSubmatch(string(config), -1) {
++		flags = append(flags, "-D"+match[1]+"=1")
++	}
++
++	var sources []string
++	err = filepath.WalkDir(filepath.Join(lvgl, "src"), func(path string, entry fs.DirEntry, err error) error {
++		if err == nil && strings.HasSuffix(path, ".c") {
++			sources = append(sources, path)
++		}
++		return err
++	})
++	if err != nil {
++		return "", err
++	}
++	objects := make([]string, len(sources))
++	errs := make([]error, len(sources))
++	var wg sync.WaitGroup
++	slots := make(chan struct{}, runtime.NumCPU())
++	for i, path := range sources {
++		objects[i] = filepath.Join(dir, strconv.Itoa(i)+".o")
++		wg.Add(1)
++		slots <- struct{}{}
++		go func() {
++			defer wg.Done()
++			defer func() { <-slots }()
++			errs[i] = command(dir, "gcc", append(append([]string{}, flags...), "-c", path, "-o", objects[i])...)
++		}()
++	}
++	wg.Wait()
++	for _, err := range errs {
++		if err != nil {
++			return "", err
++		}
++	}
++	library := filepath.Join(dir, "liblvgl.a")
++	if err := command(dir, "ar", append([]string{"rcs", library}, objects...)...); err != nil {
++		return "", err
++	}
++
++	// The index of the screen's objects is made as the native build makes it.
++	if err := os.Symlink(filepath.Join(cgo, "ui"), filepath.Join(dir, "ui")); err != nil {
++		return "", err
++	}
++	if err := command(dir, "bash", filepath.Join(cgo, "ui_index.gen.sh")); err != nil {
++		return "", err
++	}
++
++	flags = append(flags, "-I"+cgo, "-I"+filepath.Join(cgo, "ui"))
++	screen := filepath.Join(dir, "screen.o")
++	args := append(append([]string{}, flags...),
++		"-Dlv_linux_fbdev_create=harness_display_create",
++		"-Dlv_linux_fbdev_set_file=harness_set_file",
++		"-Dlv_evdev_discovery_start=harness_discovery_start",
++		"-c", filepath.Join(cgo, "screen.c"), "-o", screen)
++	if err := command(dir, "gcc", args...); err != nil {
++		return "", err
++	}
++
++	harness, err := filepath.Abs("testdata/harness.c")
++	if err != nil {
++		return "", err
++	}
++	ui := []string{harness, screen, filepath.Join(dir, "ui_index.c")}
++	for _, pattern := range []string{"ui/*.c", "ui/fonts/*.c", "ui/images/*.c", "console_still.c", "power_hold.c", "log_handler.c"} {
++		matches, _ := filepath.Glob(filepath.Join(cgo, pattern))
++		ui = append(ui, matches...)
++	}
++	binary := filepath.Join(dir, "harness")
++	args = append(append(append([]string{}, flags...), ui...), library, "-lm", "-lpthread", "-o", binary)
++	return binary, command(dir, "gcc", args...)
++}
++
++// drive does one case and returns the lines that the harness printed, without
++// the log lines of the screen code.
++func drive(t *testing.T, name string) []string {
++	t.Helper()
++	build.once.Do(buildHarness)
++	if build.skip != "" {
++		t.Skip(build.skip)
++	}
++	if build.err != nil {
++		t.Fatal(build.err)
++	}
++	pipe := filepath.Join(t.TempDir(), "touch")
++	if err := syscall.Mkfifo(pipe, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	out, err := exec.Command(build.binary, pipe, name).Output()
++	if err != nil {
++		t.Fatalf("%v\n%s", err, out)
++	}
++	var lines []string
++	for line := range strings.Lines(string(out)) {
++		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "[") {
++			lines = append(lines, line)
++		}
++	}
++	return lines
++}
++
++// events drops the times.
++func events(lines []string) string {
++	var names []string
++	for _, line := range lines {
++		name, _, _ := strings.Cut(line, "@")
++		names = append(names, name)
++	}
++	return strings.Join(names, ",")
++}
++
++func holdMs(t *testing.T) int {
++	t.Helper()
++	header, err := os.ReadFile("../cgo/power_hold.h")
++	if err != nil {
++		t.Fatal(err)
++	}
++	match := regexp.MustCompile(`#define POWER_HOLD_SECONDS (\d+)`).FindSubmatch(header)
++	if match == nil {
++		t.Fatal("no hold time")
++	}
++	seconds, _ := strconv.Atoi(string(match[1]))
++	return seconds * 1000
++}
++
++func TestAFullHoldSendsOnce(t *testing.T) {
++	for _, name := range []string{"full", "full-90"} {
++		lines := drive(t, name)
++		if got := events(lines); got != "press,dcPowerHold,dcPowerOff" {
++			t.Fatalf("%s: %s", name, got)
++		}
++		at := func(i int) int {
++			_, ms, _ := strings.Cut(lines[i], "@")
++			n, _ := strconv.Atoi(ms)
++			return n
++		}
++		if held := at(2) - at(0); held < holdMs(t) || held > holdMs(t)+200 {
++			t.Fatalf("%s: sent after %d ms, want %d", name, held, holdMs(t))
++		}
++	}
++}
++
++func TestWhatDoesNotSend(t *testing.T) {
++	for name, want := range map[string]string{
++		"tap":                        "dcPowerHold",
++		"slide-off":                  "dcPowerHold",
++		"slide-off-and-back":         "dcPowerHold",
++		"swipe":                      "dcPowerHold",
++		"new-contact-in-one-read":    "dcPowerHold",
++		"second-finger":              "dcPowerHold",
++		"events-lost":                "dcPowerHold",
++		"rotate-180":                 "dcPowerHold",
++		"rotate-90":                  "dcPowerHold",
++		"page-away-and-back":         "dcPowerHold",
++		"text-away-and-back":         "dcPowerHold",
++		"dim-and-lit":                "dcPowerHold",
++		"press-while-dim":            "",
++		"tap-during-message":         "message stays",
++		"prompt":                     "prompt ok",
++		"lift-and-press-in-one-read": "dcPowerHold,dcPowerHold,dcPowerOff",
++	} {
++		t.Run(name, func(t *testing.T) {
++			if got := events(drive(t, name)); got != want {
++				t.Fatalf("got %q, want %q", got, want)
++			}
++		})
++	}
++}
+diff --git a/internal/native/powerscreentest/testdata/harness.c b/internal/native/powerscreentest/testdata/harness.c
+new file mode 100644
+index 00000000..423979cd
+--- /dev/null
++++ b/internal/native/powerscreentest/testdata/harness.c
+@@ -0,0 +1,232 @@
++// The power page of the built-in display on the build machine: the screen code
++// of the native library, with a display in memory and the touch reader of LVGL
++// fed through a pipe. "harness <pipe> <case>" does one thing to the page and
++// prints what the page sent to the app.
++#include <assert.h>
++#include <fcntl.h>
++#include <linux/input.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <lvgl.h>
++
++#include "power_hold.h"
++#include "screen.h"
++#include "ui/actions.h"
++#include "ui/screens.h"
++#include "ui/ui.h"
++
++static const char *pipe_path;
++static int pipe_fd;
++static uint32_t now_ms;
++static uint8_t draw[300 * 240 * 2];
++static int rotation = 270;
++
++static uint32_t tick(void) { return now_ms; }
++static void flush(lv_display_t *d, const lv_area_t *a, uint8_t *pixels) {
++    (void)a;
++    (void)pixels;
++    lv_display_flush_ready(d);
++}
++
++// screen.c is built to call these in the place of the framebuffer and of the
++// search for touch devices.
++lv_display_t *harness_display_create(void) {
++    lv_display_t *d = lv_display_create(240, 300);
++    lv_display_set_buffers(d, draw, NULL, sizeof(draw), LV_DISPLAY_RENDER_MODE_PARTIAL);
++    lv_display_set_flush_cb(d, flush);
++    lv_tick_set_cb(tick);
++    return d;
++}
++void harness_set_file(lv_display_t *d, const char *path) {
++    (void)d;
++    (void)path;
++}
++lv_result_t harness_discovery_start(lv_evdev_discovery_cb_t cb, void *user_data) {
++    lv_indev_t *indev = lv_evdev_create(LV_INDEV_TYPE_POINTER, pipe_path);
++    assert(indev != NULL);
++    cb(indev, LV_EVDEV_TYPE_ABS, user_data);
++    return LV_RESULT_OK;
++}
++
++void jetkvm_call_rpc_handler(const char *method, const char *params) {
++    (void)params;
++    printf("%s@%u\n", method, (unsigned)now_ms);
++}
++
++static void run(uint32_t ms) {
++    for (uint32_t i = 0; i < ms; i += 10) {
++        now_ms += 10;
++        lvgl_tick();
++    }
++}
++
++static void emit(int type, int code, int value) {
++    struct input_event event = {.type = type, .code = code, .value = value};
++    assert(write(pipe_fd, &event, sizeof(event)) == sizeof(event));
++}
++static void report(void) { emit(EV_SYN, SYN_REPORT, 0); }
++
++// place reports the finger at a point of the screen, as the touch panel does.
++static void place(int x, int y) {
++    int raw_x = rotation == 90 ? y : 239 - y;
++    int raw_y = rotation == 90 ? 299 - x - 20 : x;
++    emit(EV_ABS, ABS_MT_POSITION_X, raw_x);
++    emit(EV_ABS, ABS_MT_POSITION_Y, raw_y);
++}
++static void move(int x, int y) {
++    place(x, y);
++    report();
++}
++static void press(int x, int y) {
++    emit(EV_ABS, ABS_MT_TRACKING_ID, 1);
++    place(x, y);
++    emit(EV_KEY, BTN_TOUCH, 1);
++    report();
++}
++static void lift(void) {
++    emit(EV_ABS, ABS_MT_TRACKING_ID, -1);
++    emit(EV_KEY, BTN_TOUCH, 0);
++    report();
++}
++
++static lv_area_t button;
++static int middle_x(void) { return (button.x1 + button.x2) / 2; }
++static int middle_y(void) { return (button.y1 + button.y2) / 2; }
++static void find_button(void) {
++    lv_obj_update_layout(objects.power_screen);
++    lv_obj_get_coords(objects.power_button, &button);
++}
++static void press_button(void) {
++    find_button();
++    press(middle_x(), middle_y());
++}
++
++static void show_message(void) {
++    lvgl_label_set_text(objects.power_message, "Power off failed");
++    lv_obj_add_flag(objects.power_label, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_clear_flag(objects.power_message, LV_OBJ_FLAG_HIDDEN);
++}
++
++int main(int argc, char **argv) {
++    assert(argc == 3);
++    setvbuf(stdout, NULL, _IONBF, 0);
++    pipe_path = argv[1];
++    const char *what = argv[2];
++    // Open for reading too: the reader's open does not wait then.
++    pipe_fd = open(pipe_path, O_RDWR);
++    assert(pipe_fd >= 0);
++
++    bool at_90 = strcmp(what, "full-90") == 0;
++    if (at_90) {
++        rotation = 90;
++    }
++    lvgl_init(rotation);
++    lv_obj_clear_flag(objects.menu_btn_advanced_power, LV_OBJ_FLAG_HIDDEN);
++    action_switch_to_power(NULL);
++    run(200);
++    find_button();
++
++    if (strcmp(what, "full") == 0 || at_90) {
++        printf("press@%u\n", (unsigned)now_ms);
++        press_button();
++        run(POWER_HOLD_MS + 4000);
++        lift();
++    } else if (strcmp(what, "tap") == 0) {
++        press_button();
++        run(150);
++        lift();
++    } else if (strcmp(what, "slide-off") == 0) {
++        press(middle_x(), button.y1 + 2);
++        run(100);
++        for (int y = button.y1 + 1; y >= button.y1 - 8; y--) {
++            move(middle_x(), y);
++            run(40);
++        }
++    } else if (strcmp(what, "slide-off-and-back") == 0) {
++        press_button();
++        run(1000);
++        move(middle_x(), button.y1 - 4);
++        run(100);
++        move(middle_x(), middle_y());
++    } else if (strcmp(what, "swipe") == 0) {
++        press_button();
++        run(1000);
++        for (int i = 1; i <= 8; i++) {
++            move(middle_x() + 15 * i, middle_y());
++            run(40);
++        }
++    } else if (strcmp(what, "lift-and-press-in-one-read") == 0) {
++        press_button();
++        run(4600);
++        lift();
++        press_button();
++        run(6000);
++        // The next press, after a lift that is read, holds again.
++        lift();
++        run(100);
++        press_button();
++    } else if (strcmp(what, "new-contact-in-one-read") == 0) {
++        press_button();
++        run(4600);
++        emit(EV_ABS, ABS_MT_TRACKING_ID, -1);
++        emit(EV_ABS, ABS_MT_TRACKING_ID, 0);
++        report();
++    } else if (strcmp(what, "second-finger") == 0) {
++        press_button();
++        run(1000);
++        emit(EV_ABS, ABS_MT_SLOT, 1);
++        emit(EV_ABS, ABS_MT_TRACKING_ID, 2);
++        report();
++    } else if (strcmp(what, "events-lost") == 0) {
++        press_button();
++        run(1000);
++        emit(EV_SYN, SYN_DROPPED, 0);
++        report();
++    } else if (strcmp(what, "rotate-180") == 0 || strcmp(what, "rotate-90") == 0) {
++        press_button();
++        run(1000);
++        lvgl_set_rotation(NULL, strcmp(what, "rotate-90") == 0 ? 90 : 180);
++    } else if (strcmp(what, "page-away-and-back") == 0) {
++        press_button();
++        run(1000);
++        lv_screen_load(objects.console_screen);
++        lv_screen_load(objects.power_screen);
++    } else if (strcmp(what, "text-away-and-back") == 0) {
++        press_button();
++        run(1000);
++        lvgl_label_set_text(objects.power_button_label, "Hold to power on");
++        lvgl_label_set_text(objects.power_button_label, "Hold to power off");
++    } else if (strcmp(what, "dim-and-lit") == 0) {
++        press_button();
++        run(1000);
++        lvgl_obj_add_state(objects.power_button, LV_STATE_USER_2);
++        lv_obj_remove_state(objects.power_button, LV_STATE_USER_2);
++    } else if (strcmp(what, "press-while-dim") == 0) {
++        lvgl_obj_add_state(objects.power_button, LV_STATE_USER_2);
++        press_button();
++        run(100);
++        lv_obj_remove_state(objects.power_button, LV_STATE_USER_2);
++    } else if (strcmp(what, "tap-during-message") == 0) {
++        show_message();
++        run(100);
++        press_button();
++        run(150);
++        lift();
++        run(150);
++        bool stays = !lv_obj_has_flag(objects.power_message, LV_OBJ_FLAG_HIDDEN)
++            && lv_obj_has_flag(objects.power_label, LV_OBJ_FLAG_HIDDEN)
++            && strcmp(lv_label_get_text(objects.power_message), "Power off failed") == 0;
++        printf("message %s\n", stays ? "stays" : "gone");
++        press_button();
++    } else if (strcmp(what, "prompt") == 0) {
++        printf("%s\n", strcmp(lv_label_get_text(objects.power_label), POWER_HOLD_HINT) == 0 ? "prompt ok" : "prompt wrong");
++    } else {
++        fprintf(stderr, "no case %s\n", what);
++        return 2;
++    }
++    run(POWER_HOLD_MS + 2000);
++    return 0;
++}
+diff --git a/native.go b/native.go
+index b0513748..a9f31216 100644
+--- a/native.go
++++ b/native.go
+@@ -73,7 +73,7 @@ func initNative(systemVersion *semver.Version, appVersion *semver.Version) {
+ 			case "openConsolePage":
+ 				go consolePage.open()
+ 			default:
+-				if consolePageTouch(event) {
++				if consolePageTouch(event) || displayPowerEvent(event) {
+ 					break
+ 				}
+ 				nativeLogger.Warn().Str("event", event).Msg("unknown rpc event received")
+diff --git a/serial.go b/serial.go
+index a4e4d8d9..3fa01379 100644
+--- a/serial.go
++++ b/serial.go
+@@ -367,12 +367,15 @@ func runDCControl(port io.Reader, stop <-chan struct{}, link *dcPowerLink, publi
+ 	}
+ }
+ 
+-func setDCPowerState(on bool) error {
+-	command := "PWR_OFF"
++func dcPowerCommand(on bool) string {
+ 	if on {
+-		command = "PWR_ON"
++		return "PWR_ON"
+ 	}
+-	return sendDCCommand(command)
++	return "PWR_OFF"
++}
++
++func setDCPowerState(on bool) error {
++	return sendDCCommand(dcPowerCommand(on))
+ }
+ 
+ func setDCRestoreState(state int) error {
+-- 
+2.53.0
+

@@ -29,15 +29,17 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are eleven: `0001` to `0007` and `0011` to `0014`. The numbers `0008`
-to `0010` were three USB reconnect patches, taken out again until there is
-more data on the fault they were written for; the numbers are not reused.
+Today there are twelve: `0001` to `0007`, `0011` to `0014` and `0016`. The numbers `0008` to `0010` were three USB
+reconnect patches, taken out again until there is more data on the fault they
+were written for, and `0015` is kept for the screen RPC that is not in yet; the
+numbers are not reused.
 `0002` needs `0001`, `0003` needs PR 1944 from `overlay-prs.txt`, `0004`
 needs `0003`, `0005` needs `0003` and `0004`, `0006` needs `0002`, `0003` and
 `0004`, `0007` needs `0006`, `0011` needs `0003`, `0004` and `0005`,
 `0012` needs `0003`, `0004` and `0005`, `0013` needs `0002` and `0006`
-(only because they change the same UI lab files), and `0014` needs `0012`
-and `0005`; apart from that each is droppable on its own.
+(only because they change the same UI lab files), `0014` needs `0012`
+and `0005`, and `0016` needs `0013`, `0012` and `0005` (the display's screens
+are numbered in that order); apart from that each is droppable on its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -262,6 +264,20 @@ build machine with a pipe as the touch panel. The check on a device is by
 hand or with a script that writes touch events to the panel's input device.
 It has not run on a device. It needs `0012` for the page, and `0005` for the
 enrollment page that its tests let take the display from a zoomed page.
+
+`0016` adds one item to the display's menu while the DC power extension is the
+active extension: "Power off" while the output is on, "Power on" while it is
+off, held for 5 seconds like the reboot item. Nothing is sent unless one press
+stayed on the button the whole time (sliding off, a second finger, a lift and
+new press, a rotation, a dimmed display each give it up), and the command goes
+only to the extension the person saw, in the state they saw. It patches LVGL's
+touch reader at configure time to count lifts and new contacts
+(`internal/native/cgo/lvgl-evdev-contacts.patch`); what the reader reports is
+unchanged. Its screen test needs LVGL's source from a native build and skips
+without it. It has not run on a device: whether the touch panel lets a steady
+5 second hold through is the first thing to check there. It needs `0013` for
+the link to the extension, and `0012` and `0005` because the display's screens
+are numbered after theirs.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the
