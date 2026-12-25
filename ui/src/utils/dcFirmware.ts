@@ -36,6 +36,24 @@ export function firmwareFileProblem(bytes: Uint8Array): "not-firmware" | null {
   return null;
 }
 
+// The version a firmware file names. The field at 0x30 holds the whole of it,
+// zero terminated; files from before that field have other bytes there and
+// a version of up to 16 characters at 0x1c, which is cut short in a file that
+// has both. It is only shown: nothing is decided by it.
+export const firmwareVersionEnd = 0x50;
+
+export function firmwareFileVersion(bytes: Uint8Array): string | null {
+  if (firmwareFileProblem(bytes)) return null;
+  const text = (offset: number, size: number, terminated: boolean) => {
+    const field = bytes.subarray(offset, offset + size);
+    const zero = field.indexOf(0);
+    if (field.length < size || (zero < 0 && terminated)) return null;
+    const value = String.fromCharCode(...(zero < 0 ? field : field.subarray(0, zero)));
+    return /^\d[\x21-\x7e]*$/.test(value) ? value : null;
+  };
+  return text(0x30, 32, true) ?? text(0x1c, 16, false);
+}
+
 let crcTable: Uint32Array | null = null;
 
 // CRC-32 (IEEE 802.3, as zlib) of the file, as the 8 hex digits the KVM
@@ -58,7 +76,7 @@ export function firmwareChecksum(bytes: Uint8Array) {
 
 interface RpcReply {
   result?: unknown;
-  error?: { data?: unknown; message: string };
+  error?: { code?: number; data?: unknown; message: string };
 }
 
 type RpcSend = (
@@ -76,20 +94,23 @@ export function rpcCall(
   limitMs: number,
   noReply: string,
 ) {
-  return new Promise<void>((resolve, reject) => {
+  return new Promise<unknown>((resolve, reject) => {
     let ended = false;
-    const end = (error?: string) => {
+    const end = (error?: string, result?: unknown, code?: number) => {
       if (ended) return;
       ended = true;
       clearTimeout(timer);
-      if (error === undefined) resolve();
-      else reject(new Error(error));
+      if (error === undefined) resolve(result);
+      else reject(Object.assign(new Error(error), { code }));
     };
     const timer = setTimeout(() => end(noReply), limitMs);
     send(method, params, reply => {
       const { error } = reply;
-      if (!error) end();
-      else end((typeof error.data === "string" && error.data) || error.message || noReply);
+      if (!error) end(undefined, reply.result);
+      else {
+        const text = (typeof error.data === "string" && error.data) || error.message || noReply;
+        end(text, undefined, error.code);
+      }
     }).then(
       sent => {
         if (!sent) end(noReply);

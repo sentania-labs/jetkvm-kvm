@@ -362,7 +362,7 @@
     "dc_values_max_voltage": "Tension maximale",
     "dc_values_measured_for": "Sur {duration}",
     "dc_values_min_voltage": "Tension minimale",
-    "dc_values_needs_firmware": "Nécessite le micrologiciel d'extension 0.4.0 ou ultérieur",
+    "dc_values_needs_firmware": "Ce micrologiciel de l'extension ne fournit pas ces valeurs. Mettez-le à jour pour les voir.",
     "dc_values_or_more": "{value} ou plus",
     "dc_values_power_on": "Dernière mise sous tension",
     "dc_values_power_on_confirmed": "Charge détectée",
@@ -1760,5 +1760,10 @@
     "wireguard_status_failed": "Non démarré",
     "wireguard_status_off": "Désactivé",
     "wireguard_status_some": "{connected} sur {total} connectés",
-    "wireguard_title": "WireGuard"
+    "wireguard_title": "WireGuard",
+    "dc_firmware_file_version": "Version du fichier : {version}",
+    "dc_values_last_unconfirmed": "Dernière mise sous tension sans charge",
+    "dc_values_read_error": "Valeurs non lues : {error}",
+    "dc_values_since_start": "Depuis le démarrage de l'extension",
+    "dc_values_times_note": "Le KVM note les heures pendant qu'il fonctionne. Après un redémarrage du KVM, les heures antérieures sont inconnues."
 }

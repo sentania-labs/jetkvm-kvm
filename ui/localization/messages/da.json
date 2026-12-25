@@ -362,7 +362,7 @@
     "dc_values_max_voltage": "Højeste spænding",
     "dc_values_measured_for": "Over {duration}",
     "dc_values_min_voltage": "Laveste spænding",
-    "dc_values_needs_firmware": "Kræver udvidelsesfirmware 0.4.0 eller nyere",
+    "dc_values_needs_firmware": "Denne udvidelsesfirmware rapporterer ikke disse værdier. Opdater den for at se dem.",
     "dc_values_or_more": "{value} eller mere",
     "dc_values_power_on": "Seneste tænding",
     "dc_values_power_on_confirmed": "Belastning registreret",
@@ -1760,5 +1760,10 @@
     "wireguard_status_failed": "Ikke startet",
     "wireguard_status_off": "Fra",
     "wireguard_status_some": "{connected} af {total} forbundet",
-    "wireguard_title": "WireGuard"
+    "wireguard_title": "WireGuard",
+    "dc_firmware_file_version": "Filens version: {version}",
+    "dc_values_last_unconfirmed": "Seneste tænding uden belastning",
+    "dc_values_read_error": "Værdier ikke læst: {error}",
+    "dc_values_since_start": "Siden udvidelsen startede",
+    "dc_values_times_note": "KVM'en noterer tidspunkterne, mens den kører. Efter en genstart af KVM'en er tidligere tidspunkter ukendte."
 }

@@ -6,8 +6,10 @@ import {
   DCFirmwareState,
   firmwareChecksum,
   firmwareFileProblem,
+  firmwareFileVersion,
   firmwarePieces,
   firmwareSizeLimit,
+  firmwareVersionEnd,
   rpcCall,
   isUpdateRunning,
   updatePercent,
@@ -31,7 +33,9 @@ export function DCFirmwareUpdate({
 }) {
   const { send } = useJsonRpc();
   const fileInput = useRef<HTMLInputElement>(null);
+  const choices = useRef(0);
   const [file, setFile] = useState<File | null>(null);
+  const [fileVersion, setFileVersion] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [cancelling, setCancelling] = useState(false);
@@ -52,6 +56,23 @@ export function DCFirmwareUpdate({
 
   const call = (method: string, params: Record<string, unknown>) =>
     rpcCall(send, method, params, replyLimitMs, m.dc_firmware_no_reply());
+
+  // The version is read before the update can be confirmed. A file that cannot
+  // be read has none, and the update says why it does not start.
+  const choose = async (chosen: File | null) => {
+    setFile(null);
+    setFileVersion(null);
+    setError(null);
+    if (!chosen) return;
+    const choice = ++choices.current;
+    const head = await chosen
+      .slice(0, firmwareVersionEnd)
+      .arrayBuffer()
+      .catch(() => new ArrayBuffer(0));
+    if (choice !== choices.current) return;
+    setFileVersion(firmwareFileVersion(new Uint8Array(head)));
+    setFile(chosen);
+  };
 
   const start = async () => {
     setConfirming(false);
@@ -144,8 +165,7 @@ export function DCFirmwareUpdate({
             onChange={event => {
               const chosen = event.target.files?.[0] ?? null;
               event.target.value = "";
-              setFile(chosen);
-              setError(null);
+              void choose(chosen);
             }}
           />
           <div className="flex min-w-0 items-center gap-2">
@@ -155,8 +175,13 @@ export function DCFirmwareUpdate({
               text={m.dc_firmware_choose_file()}
               onClick={() => fileInput.current?.click()}
             />
-            <span className="min-w-0 truncate text-[12.5px] leading-5 text-ink-subtle">
-              {file ? file.name : m.dc_firmware_no_file()}
+            <span className="min-w-0 text-[12.5px] leading-5 text-ink-subtle">
+              <span className="block truncate">{file ? file.name : m.dc_firmware_no_file()}</span>
+              {fileVersion && (
+                <span data-testid="dc-firmware-file-version" className="block break-all">
+                  {m.dc_firmware_file_version({ version: fileVersion })}
+                </span>
+              )}
             </span>
           </div>
           <Button
@@ -231,6 +256,7 @@ export function DCFirmwareUpdate({
             ? m.dc_firmware_confirm_title({ version: firmware.version })
             : m.dc_firmware_confirm_title_unknown()
         }
+        description={fileVersion && m.dc_firmware_file_version({ version: fileVersion })}
         confirmText={m.dc_firmware_update_button()}
         onConfirm={start}
       />

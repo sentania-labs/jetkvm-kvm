@@ -11,14 +11,18 @@ export interface DCExtensionStart {
   at: string | null;
 }
 
-export interface DCExtensionValues {
-  readAt: string | null;
+export interface DCExtensionRange {
   minVoltage: number | null;
   maxVoltage: number | null;
   maxCurrent: number | null;
   maxCurrentIsLimit: boolean;
   sags: number | null;
   sagNow: boolean | null;
+}
+
+export interface DCExtensionValues extends DCExtensionRange {
+  readAt: string | null;
+  sinceStart: DCExtensionRange | null;
   lastSagAt: string | null;
   energyWh: number | null;
   energySeconds: number | null;
@@ -73,4 +77,27 @@ export function valuesView(
   if (state.support === "unsupported") return "needs-firmware";
   if (state.support === "incompatible") return "incompatible";
   return state.support === "supported" && state.values ? "values" : "waiting";
+}
+
+// The last answer of the KVM, and the error of a later read that failed.
+// Answers can overtake each other, so each belongs to a numbered read, and an
+// older one never replaces a newer one. A KVM without the method has neither:
+// it shows the power control as before.
+export interface ValuesRead {
+  read: number;
+  state: DCExtensionState | null;
+  error: string | null;
+}
+
+const methodNotFound = -32601;
+
+export function valuesRead(
+  before: ValuesRead,
+  read: number,
+  answer: { state: DCExtensionState } | { error: Error & { code?: number } },
+): ValuesRead {
+  if (read < before.read) return before;
+  if ("state" in answer) return { read, state: answer.state, error: null };
+  if (answer.error.code === methodNotFound) return { read, state: null, error: null };
+  return { ...before, read, error: answer.error.message };
 }

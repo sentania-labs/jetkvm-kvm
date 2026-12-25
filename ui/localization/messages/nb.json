@@ -362,7 +362,7 @@
     "dc_values_max_voltage": "Høyeste spenning",
     "dc_values_measured_for": "Over {duration}",
     "dc_values_min_voltage": "Laveste spenning",
-    "dc_values_needs_firmware": "Krever utvidelsesfastvare 0.4.0 eller nyere",
+    "dc_values_needs_firmware": "Denne utvidelsesfastvaren rapporterer ikke disse verdiene. Oppdater den for å se dem.",
     "dc_values_or_more": "{value} eller mer",
     "dc_values_power_on": "Siste påslag",
     "dc_values_power_on_confirmed": "Last oppdaget",
@@ -1760,5 +1760,10 @@
     "wireguard_status_failed": "Ikke startet",
     "wireguard_status_off": "Av",
     "wireguard_status_some": "{connected} av {total} tilkoblet",
-    "wireguard_title": "WireGuard"
+    "wireguard_title": "WireGuard",
+    "dc_firmware_file_version": "Filens versjon: {version}",
+    "dc_values_last_unconfirmed": "Siste påslag uten last",
+    "dc_values_read_error": "Verdier ikke lest: {error}",
+    "dc_values_since_start": "Siden utvidelsen startet",
+    "dc_values_times_note": "KVM-en noterer tidspunktene mens den kjører. Etter en omstart av KVM-en er tidligere tidspunkter ukjente."
 }

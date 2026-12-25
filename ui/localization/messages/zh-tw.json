@@ -362,7 +362,7 @@
     "dc_values_max_voltage": "最高電壓",
     "dc_values_measured_for": "{duration}內",
     "dc_values_min_voltage": "最低電壓",
-    "dc_values_needs_firmware": "需要擴充韌體 0.4.0 或更新版本",
+    "dc_values_needs_firmware": "此擴充韌體不回報這些值。請更新韌體以查看。",
     "dc_values_or_more": "{value} 或更高",
     "dc_values_power_on": "上次開機",
     "dc_values_power_on_confirmed": "偵測到負載",
@@ -1760,5 +1760,10 @@
     "wireguard_status_failed": "未啟動",
     "wireguard_status_off": "關閉",
     "wireguard_status_some": "{connected}/{total} 已連線",
-    "wireguard_title": "WireGuard"
+    "wireguard_title": "WireGuard",
+    "dc_firmware_file_version": "檔案版本：{version}",
+    "dc_values_last_unconfirmed": "上次無負載開機",
+    "dc_values_read_error": "未讀取到值：{error}",
+    "dc_values_since_start": "自擴充功能啟動以來",
+    "dc_values_times_note": "KVM 在執行期間記錄時間。KVM 重新啟動後，先前的時間未知。"
 }

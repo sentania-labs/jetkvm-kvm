@@ -362,7 +362,7 @@
     "dc_values_max_voltage": "Foltedd uchaf",
     "dc_values_measured_for": "Dros {duration}",
     "dc_values_min_voltage": "Foltedd isaf",
-    "dc_values_needs_firmware": "Angen cadarnwedd estyniad 0.4.0 neu'n ddiweddarach",
+    "dc_values_needs_firmware": "Nid yw cadarnwedd yr estyniad hwn yn adrodd y gwerthoedd hyn. Diweddarwch ef i'w gweld.",
     "dc_values_or_more": "{value} neu fwy",
     "dc_values_power_on": "Troi ymlaen diwethaf",
     "dc_values_power_on_confirmed": "Canfuwyd llwyth",
@@ -1760,5 +1760,10 @@
     "wireguard_status_failed": "Heb ddechrau",
     "wireguard_status_off": "I ffwrdd",
     "wireguard_status_some": "{connected} o {total} wedi cysylltu",
-    "wireguard_title": "WireGuard"
+    "wireguard_title": "WireGuard",
+    "dc_firmware_file_version": "Fersiwn y ffeil: {version}",
+    "dc_values_last_unconfirmed": "Troi ymlaen diwethaf heb lwyth",
+    "dc_values_read_error": "Heb ddarllen y gwerthoedd: {error}",
+    "dc_values_since_start": "Ers i'r estyniad gychwyn",
+    "dc_values_times_note": "Mae'r KVM yn nodi'r amseroedd tra mae'n rhedeg. Ar ôl ailgychwyn y KVM, mae amseroedd cynharach yn anhysbys."
 }

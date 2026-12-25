@@ -362,7 +362,7 @@
     "dc_values_max_voltage": "Höchste Spannung",
     "dc_values_measured_for": "Über {duration}",
     "dc_values_min_voltage": "Niedrigste Spannung",
-    "dc_values_needs_firmware": "Benötigt Erweiterungs-Firmware 0.4.0 oder neuer",
+    "dc_values_needs_firmware": "Diese Erweiterungs-Firmware meldet diese Werte nicht. Aktualisieren Sie sie, um sie zu sehen.",
     "dc_values_or_more": "{value} oder mehr",
     "dc_values_power_on": "Letztes Einschalten",
     "dc_values_power_on_confirmed": "Last erkannt",
@@ -1760,5 +1760,10 @@
     "wireguard_status_failed": "Nicht gestartet",
     "wireguard_status_off": "Aus",
     "wireguard_status_some": "{connected} von {total} verbunden",
-    "wireguard_title": "WireGuard"
+    "wireguard_title": "WireGuard",
+    "dc_firmware_file_version": "Version der Datei: {version}",
+    "dc_values_last_unconfirmed": "Letztes Einschalten ohne Last",
+    "dc_values_read_error": "Werte nicht gelesen: {error}",
+    "dc_values_since_start": "Seit dem Start der Erweiterung",
+    "dc_values_times_note": "Das KVM merkt sich die Zeiten, solange es läuft. Nach einem Neustart des KVM sind frühere Zeiten unbekannt."
 }

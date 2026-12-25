@@ -362,7 +362,7 @@
     "dc_values_max_voltage": "Максимальное напряжение",
     "dc_values_measured_for": "За {duration}",
     "dc_values_min_voltage": "Минимальное напряжение",
-    "dc_values_needs_firmware": "Требуется прошивка расширения 0.4.0 или новее",
+    "dc_values_needs_firmware": "Эта прошивка расширения не сообщает эти значения. Обновите её, чтобы их увидеть.",
     "dc_values_or_more": "{value} или больше",
     "dc_values_power_on": "Последнее включение",
     "dc_values_power_on_confirmed": "Нагрузка обнаружена",
@@ -1760,5 +1760,10 @@
     "wireguard_status_failed": "Не запущено",
     "wireguard_status_off": "Выкл.",
     "wireguard_status_some": "Подключено {connected} из {total}",
-    "wireguard_title": "WireGuard"
+    "wireguard_title": "WireGuard",
+    "dc_firmware_file_version": "Версия файла: {version}",
+    "dc_values_last_unconfirmed": "Последнее включение без нагрузки",
+    "dc_values_read_error": "Значения не прочитаны: {error}",
+    "dc_values_since_start": "С запуска расширения",
+    "dc_values_times_note": "KVM запоминает время, пока работает. После перезапуска KVM более раннее время неизвестно."
 }

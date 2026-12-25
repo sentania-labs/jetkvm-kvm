@@ -260,6 +260,14 @@ write the list.
 - A Control token can run commands on the connected computer with the
   `terminal` tool, when the terminal is on in the OS Services settings.
 
+## Prometheus metrics
+
+`GET /metrics` is not part of the API and takes no API token. With a password
+on the JetKVM it needs a web UI session or HTTP basic auth with that password.
+Without a password anyone who can reach the JetKVM can read it. The readings of
+the DC power extension, and the values that the extension measures itself
+(`jetkvm_dc_*`), follow this rule like every other metric.
+
 ## Stability
 
 The methods are the methods of the web UI. They follow the firmware version, and

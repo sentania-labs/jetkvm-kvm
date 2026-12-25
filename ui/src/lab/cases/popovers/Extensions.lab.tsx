@@ -85,6 +85,14 @@ export default function ExtensionsLab() {
         <ExtensionPopover />
       </Case>
 
+      <Case title="DC power: values after a KVM restart" scenario="dc-values-kvm-restarted">
+        <ExtensionPopover />
+      </Case>
+
+      <Case title="DC power: values that cannot be read" scenario="dc-values-read-error">
+        <ExtensionPopover />
+      </Case>
+
       <Case title="DC power: nothing measured yet" scenario="dc-values-new">
         <ExtensionPopover />
       </Case>

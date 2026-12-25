@@ -362,7 +362,7 @@
     "dc_values_max_voltage": "Högsta spänning",
     "dc_values_measured_for": "Under {duration}",
     "dc_values_min_voltage": "Lägsta spänning",
-    "dc_values_needs_firmware": "Kräver tilläggsfirmware 0.4.0 eller senare",
+    "dc_values_needs_firmware": "Den här tilläggsfirmwaren rapporterar inte dessa värden. Uppdatera den för att se dem.",
     "dc_values_or_more": "{value} eller mer",
     "dc_values_power_on": "Senaste påslagning",
     "dc_values_power_on_confirmed": "Last upptäckt",
@@ -1760,5 +1760,10 @@
     "wireguard_status_failed": "Inte startad",
     "wireguard_status_off": "Av",
     "wireguard_status_some": "{connected} av {total} anslutna",
-    "wireguard_title": "WireGuard"
+    "wireguard_title": "WireGuard",
+    "dc_firmware_file_version": "Filens version: {version}",
+    "dc_values_last_unconfirmed": "Senaste påslagning utan last",
+    "dc_values_read_error": "Värden inte lästa: {error}",
+    "dc_values_since_start": "Sedan tillägget startade",
+    "dc_values_times_note": "KVM:en noterar tiderna medan den är igång. Efter en omstart av KVM:en är tidigare tider okända."
 }

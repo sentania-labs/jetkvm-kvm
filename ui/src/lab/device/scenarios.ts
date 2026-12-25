@@ -30,11 +30,15 @@ const extension = (state: DeviceState, id: string, getter?: string, patch = {}) 
   if (getter) merge(state, getter, patch);
 };
 
-const dcFirmwareUpdate = (state: DeviceState, update: object, version = "0.3.0") => {
+const dcFirmwareUpdate = (
+  state: DeviceState,
+  update: object,
+  version = "0.2.0-dev202601010000",
+) => {
   extension(state, "dc-power", "getDCPowerState", { isOn: true, voltage: 12.1, current: 1.6 });
   merge(state, "getDCFirmwareState", {
     version,
-    update: { bytesSent: 0, bytesTotal: 262144, oldVersion: "0.3.0", ...update },
+    update: { bytesSent: 0, bytesTotal: 262144, oldVersion: "0.2.0-dev202601010000", ...update },
   });
 };
 
@@ -42,7 +46,7 @@ const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).
 
 const dcValues = (state: DeviceState, patch: object = {}) => {
   extension(state, "dc-power", "getDCPowerState", { isOn: true, voltage: 12.1, current: 1.6 });
-  merge(state, "getDCFirmwareState", { version: "0.4.0-dev202612250350" });
+  merge(state, "getDCFirmwareState", { version: "0.2.0-dev202601010000" });
   state.values.getDCExtensionValues = {
     support: "supported",
     values: {
@@ -57,7 +61,7 @@ const dcValues = (state: DeviceState, patch: object = {}) => {
       energyWh: 1234.567,
       energySeconds: 273_600,
       lastPowerOn: { result: "confirmed", current: 0.85, at: minutesAgo(65) },
-      unconfirmedPowerOnAt: null,
+      unconfirmedPowerOnAt: minutesAgo(400),
       starts: 12,
       coldStarts: 9,
       uptimeSeconds: 7200,
@@ -68,6 +72,14 @@ const dcValues = (state: DeviceState, patch: object = {}) => {
         { number: 9, kind: "power", ranSeconds: null, at: null },
       ],
       lastInstall: { result: "jump", starts: 0 },
+      sinceStart: {
+        minVoltage: 11.96,
+        maxVoltage: 12.31,
+        maxCurrent: 1.902,
+        maxCurrentIsLimit: false,
+        sags: 1,
+        sagNow: false,
+      },
       sagPercent: 90,
       loadThreshold: 0.03,
       loadSeconds: 5,
@@ -438,7 +450,11 @@ export const scenarios: Record<string, (state: DeviceState) => void> = {
   "dc-firmware-applying": state =>
     dcFirmwareUpdate(state, { phase: "applying", bytesSent: 262144 }),
   "dc-firmware-done": state =>
-    dcFirmwareUpdate(state, { phase: "done", bytesSent: 262144, newVersion: "0.4.0" }, "0.4.0"),
+    dcFirmwareUpdate(
+      state,
+      { phase: "done", bytesSent: 262144, newVersion: "0.2.0-dev202601020000" },
+      "0.2.0-dev202601020000",
+    ),
   "dc-firmware-failed": state =>
     dcFirmwareUpdate(state, {
       phase: "failed",
@@ -455,6 +471,12 @@ export const scenarios: Record<string, (state: DeviceState) => void> = {
       unconfirmedPowerOnAt: minutesAgo(3),
       lastInstall: { result: "failed", starts: 0 },
     }),
+  "dc-values-kvm-restarted": state =>
+    dcValues(state, { lastSagAt: null, lastPowerOn: null, unconfirmedPowerOnAt: null }),
+  "dc-values-read-error": state => {
+    dcValues(state);
+    state.failures.getDCExtensionValues = { code: -32000, message: "Internal error" };
+  },
   "dc-values-new": state =>
     dcValues(state, {
       minVoltage: null,
@@ -464,7 +486,9 @@ export const scenarios: Record<string, (state: DeviceState) => void> = {
       lastSagAt: null,
       energyWh: 0,
       energySeconds: 12,
+      sinceStart: null,
       lastPowerOn: null,
+      unconfirmedPowerOnAt: null,
       starts: 1,
       coldStarts: 1,
       recentStarts: [{ number: 1, kind: "power", ranSeconds: null, at: minutesAgo(1) }],

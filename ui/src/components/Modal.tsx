@@ -8,14 +8,16 @@ const Modal = React.memo(function Modal({
   open,
   onClose,
   placement = "top",
+  label,
 }: {
   children: React.ReactNode;
   open: boolean;
   onClose: () => void;
   placement?: "top" | "center" | "fill";
+  label?: string;
 }) {
   return (
-    <Dialog open={open} onClose={onClose} className="relative z-20">
+    <Dialog open={open} onClose={onClose} aria-label={label} className="relative z-20">
       <DialogBackdrop
         transition
         className="fixed inset-0 bg-slate-950/35 transition-opacity data-closed:opacity-0 data-enter:duration-200 data-enter:ease-out data-leave:duration-150 data-leave:ease-in motion-reduce:transition-none dark:bg-black/60"

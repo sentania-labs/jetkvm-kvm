@@ -362,7 +362,7 @@
     "dc_values_max_voltage": "Najvyššie napätie",
     "dc_values_measured_for": "Za {duration}",
     "dc_values_min_voltage": "Najnižšie napätie",
-    "dc_values_needs_firmware": "Vyžaduje firmvér rozšírenia 0.4.0 alebo novší",
+    "dc_values_needs_firmware": "Tento firmvér rozšírenia tieto hodnoty nehlási. Aktualizujte ho, aby ste ich videli.",
     "dc_values_or_more": "{value} alebo viac",
     "dc_values_power_on": "Posledné zapnutie",
     "dc_values_power_on_confirmed": "Záťaž zistená",
@@ -1760,5 +1760,10 @@
     "wireguard_status_failed": "Nespustené",
     "wireguard_status_off": "Vypnuté",
     "wireguard_status_some": "Pripojené: {connected} z {total}",
-    "wireguard_title": "WireGuard"
+    "wireguard_title": "WireGuard",
+    "dc_firmware_file_version": "Verzia súboru: {version}",
+    "dc_values_last_unconfirmed": "Posledné zapnutie bez záťaže",
+    "dc_values_read_error": "Hodnoty neprečítané: {error}",
+    "dc_values_since_start": "Od štartu rozšírenia",
+    "dc_values_times_note": "KVM si časy zaznamenáva, kým beží. Po reštarte KVM sú skoršie časy neznáme."
 }

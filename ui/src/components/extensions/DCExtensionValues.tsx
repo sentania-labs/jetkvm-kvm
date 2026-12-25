@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
-import { JsonRpcResponse, useJsonRpc } from "@/hooks/useJsonRpc";
+import { useJsonRpc } from "@/hooks/useJsonRpc";
 import { formatters } from "@/utils";
 import { rpcCall } from "@/utils/dcFirmware";
 import {
+  DCExtensionRange,
   DCExtensionStart,
   DCExtensionState,
   DCExtensionValues as Values,
   durationParts,
   energyParts,
+  ValuesRead,
+  valuesRead,
   valuesView,
 } from "@/utils/dcValues";
 import { ConfirmDialog } from "@components/ConfirmDialog";
@@ -17,6 +20,7 @@ import { SettingsSection } from "@components/SettingsSection";
 import { m } from "@localizations/messages.js";
 
 const pollMs = 2000;
+const readLimitMs = 5000;
 // The KVM may wait for two replies of the extension, and for a round of
 // reading that is under way.
 const clearLimitMs = 15_000;
@@ -48,7 +52,7 @@ const volts = (value: number | null) =>
     ? m.dc_values_unknown()
     : `${value.toFixed(2)}\u00a0${m.dc_power_control_voltage_unit()}`;
 
-const current = (values: Values) => {
+const current = (values: DCExtensionRange) => {
   if (values.maxCurrent === null) return m.dc_values_unknown();
   const text = `${values.maxCurrent.toFixed(2)}\u00a0${m.dc_power_control_current_unit()}`;
   return values.maxCurrentIsLimit ? m.dc_values_or_more({ value: text }) : text;
@@ -157,7 +161,10 @@ function ValueRows({ values }: { values: Values }) {
             values.sagNow ? (
               <span className="text-danger-ink">{m.dc_values_sag_now()}</span>
             ) : (
-              values.lastSagAt && m.dc_values_last_at({ time: time(values.lastSagAt) })
+              !!values.sags &&
+              (values.lastSagAt
+                ? m.dc_values_last_at({ time: time(values.lastSagAt) })
+                : m.dc_values_time_unknown())
             )
           }
         >
@@ -180,6 +187,11 @@ function ValueRows({ values }: { values: Values }) {
         >
           {powerOn(values)}
         </Row>
+        {values.unconfirmedPowerOnAt && values.lastPowerOn?.result !== "unconfirmed" && (
+          <Row id="unconfirmed-power-on" name={m.dc_values_last_unconfirmed()}>
+            {time(values.unconfirmedPowerOnAt)}
+          </Row>
+        )}
         <Row id="last-install" name={m.dc_values_last_install()}>
           {install(values)}
         </Row>
@@ -187,6 +199,27 @@ function ValueRows({ values }: { values: Values }) {
           {values.coldStarts ?? m.dc_values_unknown()}
         </Row>
       </dl>
+      {values.sinceStart && (
+        <div className="space-y-2" data-testid="dc-values-since-start">
+          <h3 className="text-[13px] leading-5 font-medium text-ink">
+            {m.dc_values_since_start()}
+          </h3>
+          <dl className="space-y-2">
+            <Row id="start-min-voltage" name={m.dc_values_min_voltage()}>
+              {volts(values.sinceStart.minVoltage)}
+            </Row>
+            <Row id="start-max-voltage" name={m.dc_values_max_voltage()}>
+              {volts(values.sinceStart.maxVoltage)}
+            </Row>
+            <Row id="start-max-current" name={m.dc_values_max_current()}>
+              {current(values.sinceStart)}
+            </Row>
+            <Row id="start-sags" name={m.dc_values_sags()}>
+              {values.sinceStart.sags ?? m.dc_values_unknown()}
+            </Row>
+          </dl>
+        </div>
+      )}
       {values.recentStarts.length > 0 && (
         <div className="space-y-2" data-testid="dc-values-starts">
           <h3 className="text-[13px] leading-5 font-medium text-ink">
@@ -218,16 +251,22 @@ function ValueRows({ values }: { values: Values }) {
 
 export function DCExtensionValues({ updating }: { updating: boolean }) {
   const { send } = useJsonRpc();
-  const [state, setState] = useState<DCExtensionState | null>(null);
+  const reads = useRef(0);
+  const [{ state, error: readError }, setRead] = useState<ValuesRead>({
+    read: 0,
+    state: null,
+    error: null,
+  });
   const [confirming, setConfirming] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(() => {
-    send("getDCExtensionValues", {}, (resp: JsonRpcResponse) => {
-      // A KVM without this method shows the power control as before.
-      if (!("error" in resp)) setState(resp.result as DCExtensionState);
-    });
+    const read = ++reads.current;
+    rpcCall(send, "getDCExtensionValues", {}, readLimitMs, m.dc_firmware_no_reply()).then(
+      result => setRead(before => valuesRead(before, read, { state: result as DCExtensionState })),
+      (cause: Error) => setRead(before => valuesRead(before, read, { error: cause })),
+    );
   }, [send]);
 
   useEffect(() => {
@@ -250,8 +289,9 @@ export function DCExtensionValues({ updating }: { updating: boolean }) {
     }
   };
 
-  if (!state) return null;
-  const view = valuesView(state);
+  if (!state && !readError) return null;
+  const view = state ? valuesView(state) : "waiting";
+  const live = view === "values" && !readError;
   const line = {
     values: null,
     waiting: m.dc_values_waiting(),
@@ -267,17 +307,19 @@ export function DCExtensionValues({ updating }: { updating: boolean }) {
           ? {
               text: m.dc_values_clear(),
               onClick: () => setConfirming(true),
-              disabled: clearing || updating,
+              disabled: clearing || updating || !live,
             }
           : undefined
       }
+      footer={live ? m.dc_values_times_note() : undefined}
     >
-      {line && (
+      {readError && <InlineError text={m.dc_values_read_error({ error: readError })} />}
+      {line && !readError && (
         <p data-testid="dc-values-none" className="text-[12.5px] leading-5 text-ink-subtle">
           {line}
         </p>
       )}
-      {view === "values" && state.values && <ValueRows values={state.values} />}
+      {live && state?.values && <ValueRows values={state.values} />}
       {error && <InlineError text={error} />}
       <ConfirmDialog
         open={confirming}

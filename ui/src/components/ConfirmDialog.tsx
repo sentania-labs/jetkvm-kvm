@@ -126,7 +126,7 @@ export function ConfirmDialog({ open, onClose, ...panel }: ConfirmDialogProps) {
 
   return (
     <div onKeyDown={handleKeyDown}>
-      <Modal open={open} onClose={onClose} placement="center">
+      <Modal open={open} onClose={onClose} placement="center" label={panel.title}>
         <ConfirmDialogPanel {...panel} />
       </Modal>
     </div>

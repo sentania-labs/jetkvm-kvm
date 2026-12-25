@@ -362,7 +362,7 @@
     "dc_values_max_voltage": "Найвища напруга",
     "dc_values_measured_for": "За {duration}",
     "dc_values_min_voltage": "Найнижча напруга",
-    "dc_values_needs_firmware": "Потрібна прошивка розширення 0.4.0 або новіша",
+    "dc_values_needs_firmware": "Ця прошивка розширення не повідомляє ці значення. Оновіть її, щоб їх побачити.",
     "dc_values_or_more": "{value} або більше",
     "dc_values_power_on": "Останнє увімкнення",
     "dc_values_power_on_confirmed": "Навантаження виявлено",
@@ -1760,5 +1760,10 @@
     "wireguard_status_failed": "Не запущено",
     "wireguard_status_off": "Вимкнено",
     "wireguard_status_some": "Підключено {connected} з {total}",
-    "wireguard_title": "WireGuard"
+    "wireguard_title": "WireGuard",
+    "dc_firmware_file_version": "Версія файлу: {version}",
+    "dc_values_last_unconfirmed": "Останнє увімкнення без навантаження",
+    "dc_values_read_error": "Значення не прочитано: {error}",
+    "dc_values_since_start": "Від запуску розширення",
+    "dc_values_times_note": "KVM запам'ятовує час, поки працює. Після перезапуску KVM раніший час невідомий."
 }

@@ -362,7 +362,7 @@
     "dc_values_max_voltage": "最高電圧",
     "dc_values_measured_for": "{duration}の合計",
     "dc_values_min_voltage": "最低電圧",
-    "dc_values_needs_firmware": "拡張機能のファームウェア 0.4.0 以降が必要です",
+    "dc_values_needs_firmware": "この拡張機能のファームウェアはこれらの値を報告しません。表示するには更新してください。",
     "dc_values_or_more": "{value} 以上",
     "dc_values_power_on": "前回の電源オン",
     "dc_values_power_on_confirmed": "負荷を検出",
@@ -1760,5 +1760,10 @@
     "wireguard_status_failed": "未起動",
     "wireguard_status_off": "オフ",
     "wireguard_status_some": "{connected}/{total} 接続済み",
-    "wireguard_title": "WireGuard"
+    "wireguard_title": "WireGuard",
+    "dc_firmware_file_version": "ファイルのバージョン: {version}",
+    "dc_values_last_unconfirmed": "負荷なしの前回の電源オン",
+    "dc_values_read_error": "値を読み取れません: {error}",
+    "dc_values_since_start": "拡張機能の起動以降",
+    "dc_values_times_note": "KVM は動作中に時刻を記録します。KVM を再起動すると、それ以前の時刻は不明になります。"
 }

@@ -362,7 +362,7 @@
     "dc_values_max_voltage": "Tensione massima",
     "dc_values_measured_for": "In {duration}",
     "dc_values_min_voltage": "Tensione minima",
-    "dc_values_needs_firmware": "Richiede il firmware dell'estensione 0.4.0 o successivo",
+    "dc_values_needs_firmware": "Questo firmware dell'estensione non fornisce questi valori. Aggiornalo per vederli.",
     "dc_values_or_more": "{value} o più",
     "dc_values_power_on": "Ultima accensione",
     "dc_values_power_on_confirmed": "Carico rilevato",
@@ -1760,5 +1760,10 @@
     "wireguard_status_failed": "Non avviato",
     "wireguard_status_off": "Disattivato",
     "wireguard_status_some": "{connected} di {total} connessi",
-    "wireguard_title": "WireGuard"
+    "wireguard_title": "WireGuard",
+    "dc_firmware_file_version": "Versione del file: {version}",
+    "dc_values_last_unconfirmed": "Ultima accensione senza carico",
+    "dc_values_read_error": "Valori non letti: {error}",
+    "dc_values_since_start": "Dall'avvio dell'estensione",
+    "dc_values_times_note": "Il KVM annota gli orari mentre è in funzione. Dopo un riavvio del KVM, gli orari precedenti sono sconosciuti."
 }

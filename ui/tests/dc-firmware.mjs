@@ -9,6 +9,7 @@ const {
   firmwareChecksum,
   firmwareFileLimit,
   firmwareFileProblem,
+  firmwareFileVersion,
   firmwarePieceSize,
   firmwarePieces,
   firmwareSizeLimit,
@@ -30,7 +31,7 @@ const update = (phase, bytesSent = 0, bytesTotal = 1000) => ({
   phase,
   bytesSent,
   bytesTotal,
-  oldVersion: "0.3.0",
+  oldVersion: "0.2.0-dev202601010000",
 });
 
 test("the pieces carry the whole file in order and decode to the same bytes", () => {
@@ -65,6 +66,50 @@ test("a file without the firmware header is refused before the upload", () => {
   assert.equal(firmwareFileProblem(image(8)), "not-firmware");
   assert.equal(firmwareFileProblem(new TextEncoder().encode("JKDX".padEnd(64))), "not-firmware");
   assert.equal(firmwareFileProblem(image(400)), null);
+});
+
+test("the version of a file is the full one at 0x30, or the short one of an older file", () => {
+  const file = (short, full) => {
+    const bytes = image(400);
+    bytes.fill(0, 0x1c, 0x2c);
+    bytes.set(new TextEncoder().encode(short), 0x1c);
+    if (full === null) bytes.fill(0xff, 0x30, 0x50);
+    else {
+      bytes.fill(0, 0x30, 0x50);
+      bytes.set(new TextEncoder().encode(full), 0x30);
+    }
+    return bytes;
+  };
+  assert.equal(
+    firmwareFileVersion(file("0.2.0-dev", "0.2.0-dev202601010000")),
+    "0.2.0-dev202601010000",
+  );
+  const longest = "0.2.0-dev202601010000-012345678";
+  assert.equal(longest.length, 31);
+  assert.equal(firmwareFileVersion(file("0.2.0-dev", longest)), longest);
+  assert.equal(firmwareFileVersion(file("0.2.0", "0.2.0")), "0.2.0");
+  assert.equal(firmwareFileVersion(file("0.2.0", null)), "0.2.0");
+  // The start of a file is enough, and garbage is no version.
+  assert.equal(
+    firmwareFileVersion(file("0.2.0-dev", "0.2.0-dev1").subarray(0, 0x50)),
+    "0.2.0-dev1",
+  );
+  assert.equal(firmwareFileVersion(file("\x01\x02", "\x7f<b>")), null);
+  assert.equal(firmwareFileVersion(image(20)), null);
+  assert.equal(firmwareFileVersion(new Uint8Array(400)), null);
+});
+
+test("a call gives the result of the reply", async () => {
+  const send = async (method, params, callback) => {
+    callback({ result: { support: "unknown" } });
+    return true;
+  };
+  assert.deepEqual(await rpcCall(send, "x", {}, 1000, noReply), { support: "unknown" });
+  const refuse = async (method, params, callback) => {
+    callback({ error: { code: -32601, message: "Method not found" } });
+    return true;
+  };
+  await assert.rejects(rpcCall(refuse, "x", {}, 1000, noReply), { code: -32601 });
 });
 
 test("the size limit is the smaller of what the extension and the KVM take", () => {

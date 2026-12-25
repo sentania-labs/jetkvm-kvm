@@ -362,7 +362,7 @@
     "dc_values_max_voltage": "En yüksek gerilim",
     "dc_values_measured_for": "{duration} boyunca",
     "dc_values_min_voltage": "En düşük gerilim",
-    "dc_values_needs_firmware": "Uzantı yazılımı 0.4.0 veya üstü gerekir",
+    "dc_values_needs_firmware": "Bu uzantı yazılımı bu değerleri bildirmiyor. Görmek için yazılımı güncelleyin.",
     "dc_values_or_more": "{value} veya daha fazla",
     "dc_values_power_on": "Son açılış",
     "dc_values_power_on_confirmed": "Yük algılandı",
@@ -1760,5 +1760,10 @@
     "wireguard_status_failed": "Başlatılmadı",
     "wireguard_status_off": "Kapalı",
     "wireguard_status_some": "{connected}/{total} bağlı",
-    "wireguard_title": "WireGuard"
+    "wireguard_title": "WireGuard",
+    "dc_firmware_file_version": "Dosya sürümü: {version}",
+    "dc_values_last_unconfirmed": "Yüksüz son açılış",
+    "dc_values_read_error": "Değerler okunamadı: {error}",
+    "dc_values_since_start": "Uzantı başladığından beri",
+    "dc_values_times_note": "KVM, zamanları çalıştığı sürece not eder. KVM yeniden başlatıldıktan sonra önceki zamanlar bilinmez."
 }

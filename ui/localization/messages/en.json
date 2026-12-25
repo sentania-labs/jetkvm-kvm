@@ -362,7 +362,7 @@
     "dc_values_max_voltage": "Highest voltage",
     "dc_values_measured_for": "Over {duration}",
     "dc_values_min_voltage": "Lowest voltage",
-    "dc_values_needs_firmware": "Needs extension firmware 0.4.0 or later",
+    "dc_values_needs_firmware": "This extension firmware does not report these values. Update it to see them.",
     "dc_values_or_more": "{value} or more",
     "dc_values_power_on": "Last power-on",
     "dc_values_power_on_confirmed": "Load detected",
@@ -1760,5 +1760,10 @@
     "wireguard_status_failed": "Not started",
     "wireguard_status_off": "Off",
     "wireguard_status_some": "{connected} of {total} connected",
-    "wireguard_title": "WireGuard"
+    "wireguard_title": "WireGuard",
+    "dc_firmware_file_version": "File version: {version}",
+    "dc_values_last_unconfirmed": "Last power-on without a load",
+    "dc_values_read_error": "Values not read: {error}",
+    "dc_values_since_start": "Since the extension started",
+    "dc_values_times_note": "The KVM notes the times while it runs. After a KVM restart, earlier times are unknown."
 }
