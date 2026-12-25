@@ -29,7 +29,8 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are twelve: `0001` to `0007`, `0011` to `0014` and `0016`. The numbers `0008` to `0010` were three USB
+Today there are thirteen: `0001` to `0007`, `0011` to `0014`, `0016` and
+`0017`. The numbers `0008` to `0010` were three USB
 reconnect patches, taken out again until there is more data on the fault they
 were written for, and `0015` is kept for the screen RPC that is not in yet; the
 numbers are not reused.
@@ -38,8 +39,9 @@ needs `0003`, `0005` needs `0003` and `0004`, `0006` needs `0002`, `0003` and
 `0004`, `0007` needs `0006`, `0011` needs `0003`, `0004` and `0005`,
 `0012` needs `0003`, `0004` and `0005`, `0013` needs `0002` and `0006`
 (only because they change the same UI lab files), `0014` needs `0012`
-and `0005`, and `0016` needs `0013`, `0012` and `0005` (the display's screens
-are numbered in that order); apart from that each is droppable on its own.
+and `0005`, `0016` needs `0013`, `0012` and `0005` (the display's screens are
+numbered in that order), and `0017` needs `0013` and `0016`; apart from that
+each is droppable on its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -278,6 +280,16 @@ without it. It has not run on a device: whether the touch panel lets a steady
 5 second hold through is the first thing to check there. It needs `0013` for
 the link to the extension, and `0012` and `0005` because the display's screens
 are numbered after theirs.
+
+`0017` reads what an extension firmware that answers `STAT_INFO` measures by
+itself (voltage range, highest current, sags, energy, load after power-on, how
+the last firmware install ended, why it started), shows it in the extension's
+panel with Clear, and exports it (`getDCExtensionValues`,
+`clearDCExtensionValues`, MQTT, `/metrics`). Support follows the answers, never
+the version string; a stock extension shows no values. A question about the
+values never delays a power command by more than 600 ms. Times are the KVM's
+and are lost with a restart of the app. Its end-to-end tests use `@dc-values`.
+It needs `0013`, whose link and panel it extends, and `0016`.
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the
