@@ -195,6 +195,10 @@ func setupRouter() *gin.Engine {
 	r.POST("/cloud/pairing/start", jsonBodyMiddleware(), handleCloudPairingStart)
 	r.POST("/cloud/pairing/complete", jsonBodyMiddleware(), handleCloudPairingComplete)
 
+	// The code for the setup page, while the device was never set up.
+	r.GET("/cloud/pairing/local", neverSetUpMiddleware(), handleCloudPairingLocal)
+	r.POST("/cloud/pairing/local/cancel", neverSetUpMiddleware(), jsonBodyMiddleware(), handleCloudPairingLocalCancel)
+
 	// A Prometheus metrics endpoint.
 	// Requires auth (cookie or basic auth) when password mode is enabled,
 	// open when localAuthMode is noPassword (consistent with other endpoints).

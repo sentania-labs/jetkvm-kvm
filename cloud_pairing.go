@@ -764,6 +764,60 @@ func handleCloudPairingComplete(c *gin.Context) {
 	c.JSON(http.StatusOK, result)
 }
 
+// neverSetUpMiddleware lets a request through only while the device was never set up.
+func neverSetUpMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		localAccessMu.Lock()
+		neverSetUp := cloudPairingAuthMode() == ""
+		localAccessMu.Unlock()
+		if !neverSetUp {
+			refusedLocalPairing(c)
+			return
+		}
+		c.Next()
+	}
+}
+
+func refusedLocalPairing(c *gin.Context) {
+	c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": "not_found"})
+}
+
+// handleCloudPairingLocal is getCloudPairingState for the setup page. Before the setup there
+// is no session, and whoever reaches the device can set it up. After it the code is for a
+// session only. The mode and the code are read under the lock of the setup, so no request
+// gets a code of a device that has just been set up.
+func handleCloudPairingLocal(c *gin.Context) {
+	localAccessMu.Lock()
+	neverSetUp, state := cloudPairingAuthMode() == "", CloudPairingState{}
+	if neverSetUp {
+		state = cloudPairing.getState()
+	}
+	localAccessMu.Unlock()
+	if !neverSetUp {
+		refusedLocalPairing(c)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, state)
+}
+
+func handleCloudPairingLocalCancel(c *gin.Context) {
+	if !readCloudPairingBody(c, cloudPairingMaxStartBody, &struct{}{}) {
+		return
+	}
+	localAccessMu.Lock()
+	neverSetUp := cloudPairingAuthMode() == ""
+	if neverSetUp {
+		cloudPairing.cancel()
+	}
+	localAccessMu.Unlock()
+	if !neverSetUp {
+		refusedLocalPairing(c)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
 func rpcGetCloudPairingState() CloudPairingState {
 	return cloudPairing.getState()
 }
