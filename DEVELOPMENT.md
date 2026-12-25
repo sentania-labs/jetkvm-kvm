@@ -394,6 +394,14 @@ H.265-specific assertions use `@h265`, custom EDID uses `@custom-edid`, and
 Prometheus-dependent time-sync assertions use `@metrics`. Shared codec checks
 exercise the codecs reported by the device.
 
+The firmware update of the DC power extension uses `@dc-extension`. Those tests
+skip unless the DC power extension is the active extension and its firmware
+takes updates from the KVM. The ones that send a firmware also need
+`JETKVM_DC_FIRMWARE`, the path of the firmware file (`.upd`) of the version
+the extension already runs; installing it again leaves the extension as it
+was. They never send a power command: the only command besides the update is
+the restore setting with its current value.
+
 Host suites require no-password access. If the device is protected, disable
 protection before running them; host-suite setup no longer deletes configuration
 through SSH. Browser authentication helpers accept `JETKVM_PASSWORD` for an
