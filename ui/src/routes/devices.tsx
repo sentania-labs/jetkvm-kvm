@@ -6,6 +6,7 @@ import { useInterval } from "usehooks-ts";
 
 import { checkAuth } from "@/main";
 import { CLOUD_API } from "@/ui.config";
+import { AddByAddress, useByAddress } from "@components/AddByAddress";
 import { AddDeviceByCode } from "@components/AddDeviceByCode";
 import { Button, LinkButton } from "@components/Button";
 import EmptyCard from "@components/EmptyCard";
@@ -52,8 +53,11 @@ export default function DevicesRoute() {
   if (loaded && loaded !== devices) setDevices(loaded);
   const revalidate = useRevalidator();
   useInterval(revalidate.revalidate, 4000);
-  const [adding, setAdding] = useState(false);
+  // One way of adding is open at a time.
+  const [adding, setAdding] = useState<"code" | "address" | null>(null);
   const addButton = useRef<HTMLButtonElement>(null);
+  const addressButton = useRef<HTMLButtonElement>(null);
+  const byAddress = useByAddress();
   return (
     <div className="relative h-full bg-column">
       <div className="grid h-full grid-rows-(--grid-headerBody) select-none">
@@ -71,21 +75,43 @@ export default function DevicesRoute() {
                 <h1 className="text-xl font-semibold text-ink">{m.cloud_kvms()}</h1>
                 <p className="text-sm text-ink-muted">{m.cloud_kvms_description()}</p>
               </div>
-              <Button
-                ref={addButton}
-                size="SM"
-                theme="primary"
-                text={m.cloud_enroll_add()}
-                aria-expanded={adding}
-                onClick={() => setAdding(true)}
-              />
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  ref={addButton}
+                  size="SM"
+                  theme="primary"
+                  text={m.cloud_enroll_add()}
+                  aria-expanded={adding === "code"}
+                  onClick={() => setAdding("code")}
+                />
+                {byAddress && (
+                  <Button
+                    ref={addressButton}
+                    size="SM"
+                    theme="primary"
+                    text={m.cloud_address_add()}
+                    aria-expanded={adding === "address"}
+                    onClick={() => setAdding("address")}
+                  />
+                )}
+              </div>
             </div>
 
             <AddDeviceByCode
-              open={adding}
+              open={adding === "code"}
               onClose={() => {
-                setAdding(false);
+                // It also closes itself after it added, when the other may be open.
+                setAdding(open => (open === "code" ? null : open));
                 addButton.current?.focus();
+              }}
+              onAdded={revalidate.revalidate}
+            />
+
+            <AddByAddress
+              open={adding === "address"}
+              onClose={() => {
+                setAdding(null);
+                addressButton.current?.focus();
               }}
               onAdded={revalidate.revalidate}
             />

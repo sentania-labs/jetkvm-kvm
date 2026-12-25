@@ -18,6 +18,7 @@ import Root from "@/root";
 import { initTestHooks } from "@/test/testHooks";
 import { CLOUD_API, CLOUD_ENABLE_VERSIONED_UI, DEVICE_API } from "@/ui.config";
 import Card from "@components/Card";
+import { CloudPairing } from "@components/CloudPairing";
 import EmptyCard from "@components/EmptyCard";
 import NotFoundPage from "@components/NotFoundPage";
 import { m } from "@localizations/messages.js";
@@ -253,7 +254,7 @@ const getDeviceRoute = (r: Omit<RouteObject, "children" | "index">): RouteObject
             },
             {
               path: "cloud",
-              element: <SettingsAccessCloudRoute />,
+              element: <SettingsAccessCloudRoute Pairing={CloudPairing} />,
             },
           ],
         },

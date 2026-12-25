@@ -1,6 +1,15 @@
 const minutes = (n: number) => new Date(Date.now() + n * 60_000).toISOString();
 const days = (n: number) => minutes(n * 24 * 60);
 
+// A simulated KVM: what it is, and the local password of one that has one.
+export type LabKvms = Record<
+  string,
+  {
+    kind: "code" | "password" | "new" | "adopted" | "pending" | "unsupported";
+    password?: string;
+  }
+>;
+
 export const deviceId = "a1b2c3d4e5f60718";
 
 export function createDeviceState() {
@@ -85,6 +94,8 @@ export function createDeviceState() {
       // The image an enrollment says it has can still be gone.
       screenAvailable: true,
       pendingList: false,
+      // The KVMs "Add by address" finds. Null is a cloud that does not take addresses.
+      kvms: null as LabKvms | null,
     },
     // What a cloud enrollment that starts in the lab ends as, after a moment.
     enrollmentOutcome: null as "approved" | "rejected" | null,
@@ -153,6 +164,7 @@ export function createDeviceState() {
         loaded: 0,
         now: minutes(0),
       },
+      getCloudPairingState: { status: "idle" },
       getCloudEnrollmentState: {
         status: "idle",
       },

@@ -34,6 +34,7 @@ export function CloudEnrollment({
   savedAppUrl,
   onApproved,
   onActive,
+  refreshOn,
 }: {
   // The cloud on the page, which a new request goes to.
   cloudApiUrl: string;
@@ -45,6 +46,8 @@ export function CloudEnrollment({
   onApproved: () => void;
   // Says whether a request is being made, waits, or was approved.
   onActive?: (active: boolean) => void;
+  // Changes when the device may hold an enrollment that this page did not ask for.
+  refreshOn?: number;
 }) {
   const { send } = useJsonRpc();
   // Null until the device answers. Stays null on firmware that cannot enroll.
@@ -130,7 +133,7 @@ export function CloudEnrollment({
     // A reply on a channel that was replaced never comes.
     asking.current = null;
     refresh();
-  }, [refresh]);
+  }, [refresh, refreshOn]);
   useInterval(refresh, pending ? statePollMs : null);
   useInterval(() => setNow(Date.now()), pending ? 1000 : null);
 
@@ -248,7 +251,28 @@ export function CloudEnrollment({
       />
       <div aria-live="polite" data-testid="cloud-enrollment-state">
         {!state && unanswered}
-        {state?.status === "pending" && (
+        {state?.status === "pending" && state.byPairing && (
+          <div
+            ref={pendingBlock}
+            tabIndex={-1}
+            data-testid="cloud-enrollment-by-pairing"
+            className="grid justify-items-center gap-3 text-center outline-none"
+          >
+            <p className="text-sm leading-5 font-medium [overflow-wrap:anywhere] text-ink">
+              <LoadingSpinner className="mr-1.5 inline size-3 align-[-1px] text-ink-subtle" />
+              {m.access_pairing_being_added({ address: cloudHost(savedAppUrl, savedApiUrl) })}
+            </p>
+            {stateUnanswered && unanswered}
+            <Button
+              size="SM"
+              theme="light"
+              text={m.cancel()}
+              loading={cancelling}
+              onClick={cancel}
+            />
+          </div>
+        )}
+        {state?.status === "pending" && !state.byPairing && (
           <div
             ref={pendingBlock}
             tabIndex={-1}

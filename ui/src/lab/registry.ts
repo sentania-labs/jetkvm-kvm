@@ -195,6 +195,12 @@ const devicePages = [
   page("Settings: Cloud enrollment expired", "/settings/access/cloud", "cloud-enroll-expired"),
   page("Settings: Cloud enrollment failed", "/settings/access/cloud", "cloud-enroll-failed"),
   page("Settings: Cloud enrollment refused", "/settings/access/cloud", "cloud-enroll-refused"),
+  page("Settings: Cloud pairing pending", "/settings/access/cloud", "cloud-pairing-pending"),
+  page(
+    "Settings: Cloud enrollment by a pairing",
+    "/settings/access/cloud",
+    "cloud-enroll-by-pairing",
+  ),
   page("Settings: MQTT", "/settings/mqtt"),
   page("Settings: OS Services", "/settings/os-services"),
   page("Settings: OS Services install", "/settings/os-services", "os-services-install"),
@@ -207,6 +213,7 @@ const devicePages = [
   entry("Login", "/login-local", "logged-out"),
   entry("Welcome", "/welcome", "not-set-up"),
   entry("Welcome: Password", "/welcome/password", "not-set-up"),
+  entry("Welcome: Cloud pairing pending", "/welcome", "cloud-pairing-setup"),
   entry("Welcome: Name", "/welcome/name", "first-run"),
   entry("Welcome: Remote access", "/welcome/remote", "first-run"),
   entry("Welcome: No connection", "/welcome/remote", "first-run-no-connection"),
@@ -231,6 +238,19 @@ const devicePages = [
   cloud("Devices: pending devices", "/devices", "cloud-pending-devices"),
   cloud("Devices: no pending devices", "/devices", "cloud-pending-none"),
   cloud("Devices: pending device image gone", "/devices", "cloud-pending-no-screen-image"),
+  // Add by address: type the addresses in the title. A code is BKRT-MQXZ.
+  cloud(
+    "Devices: by address, 192.0.2.21, password kvm-lab",
+    "/devices",
+    "cloud-by-address-password",
+  ),
+  cloud("Devices: by address, 192.0.2.22, code", "/devices", "cloud-by-address-code"),
+  cloud(
+    "Devices: by address, 192.0.2.10-44, 198.51.100.7, mixed",
+    "/devices",
+    "cloud-by-address-mixed",
+  ),
+  cloud("Devices: by address, 192.0.2.100-131, all new", "/devices", "cloud-by-address-new"),
   cloud("Rename device", `/devices/${deviceId}/rename`),
   cloud("Deregister device", `/devices/${deviceId}/deregister`),
 ];

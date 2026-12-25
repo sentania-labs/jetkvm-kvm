@@ -4,12 +4,13 @@ import { EyeSlashIcon } from "@phosphor-icons/react/EyeSlash";
 import { GlobeHemisphereWestIcon } from "@phosphor-icons/react/GlobeHemisphereWest";
 import { PowerIcon } from "@phosphor-icons/react/Power";
 import { useState } from "react";
-import { Form, redirect, useActionData, useLoaderData } from "react-router";
+import { Form, redirect, useActionData, useLoaderData, useRevalidator } from "react-router";
 import type { ActionFunction, ActionFunctionArgs, LoaderFunction } from "react-router";
 
 import api from "@/api";
 import { DEVICE_API } from "@/ui.config";
 import { Button, LinkButton } from "@components/Button";
+import { SetupCloudPairing } from "@components/CloudPairing";
 import { FeatureTiles } from "@components/FeatureTiles";
 import { FlowPage } from "@components/FlowPage";
 import { InputFieldWithLabel } from "@components/InputField";
@@ -62,6 +63,8 @@ const action: ActionFunction = async ({ request }: ActionFunctionArgs) => {
 
 export default function WelcomeRoute() {
   const { sku } = useLoaderData() as DeviceStatus;
+  // A pairing can set the device up. The loader then leaves this page.
+  const { revalidate } = useRevalidator();
 
   return (
     <FlowPage
@@ -71,6 +74,7 @@ export default function WelcomeRoute() {
       action={<ThemeSwitch />}
       intro
     >
+      <SetupCloudPairing onEnded={revalidate} />
       <div>
         <LinkButton
           to="/welcome/password"
@@ -112,6 +116,7 @@ export function WelcomePasswordRoute() {
   const { sku } = useLoaderData() as DeviceStatus;
   const actionData = useActionData() as { error?: string } | undefined;
   const [showPassword, setShowPassword] = useState(false);
+  const { revalidate } = useRevalidator();
 
   return (
     <FlowPage
@@ -121,6 +126,7 @@ export function WelcomePasswordRoute() {
       sku={sku ?? "jetkvm"}
       action={<ThemeSwitch />}
     >
+      <SetupCloudPairing onEnded={revalidate} />
       <Form method="POST" className="space-y-4">
         <InputFieldWithLabel
           size="LG"

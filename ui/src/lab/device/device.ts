@@ -282,6 +282,9 @@ export function createLabDevice(scenario: string) {
       }
       return { ...started, interval: 5 };
     },
+    cancelCloudPairing: () => {
+      values.getCloudPairingState = { status: "idle" };
+    },
     cancelCloudEnrollment: () => {
       window.clearTimeout(enrollmentTimer);
       values.getCloudEnrollmentState = { status: "idle" };
@@ -623,13 +626,68 @@ export function createLabDevice(scenario: string) {
     return json({ deviceId: found.deviceId, name });
   };
 
+  // The KVMs of "Add by address". Every one that shows a code shows the same one.
+  const labCode = "BKRT-MQXZ";
+  const pairing = async (request: Request, route: string) => {
+    const { kvms, devices } = state.cloud;
+    if (!kvms || request.method !== "POST") return json({ error: "Not found" }, 404);
+    const body = (await request.json()) as Params;
+    const refuse = (error: string, status: number) => json({ error }, status);
+    await new Promise(resolve => setTimeout(resolve, 600));
+
+    if (route === "probe") {
+      const answer = (address: string) => {
+        // The lab's cloud may call this one network.
+        if (!address.startsWith("192.0.2.")) return { address, reason: "not_allowed" };
+        const kind = kvms[address]?.kind;
+        if (!kind) return { address, reachable: false, reason: "unreachable" };
+        if (kind === "adopted" || kind === "pending" || kind === "unsupported")
+          return { address, reachable: true, reason: kind };
+        const authMode = { code: "noPassword", password: "password", new: "" }[kind];
+        return { address, reachable: true, supported: true, authMode };
+      };
+      return json((body.addresses as string[]).map(answer));
+    }
+
+    const address = body.address as string;
+    const kvm = kvms[address];
+    if (!kvm) return refuse("unreachable", 502);
+    if (route === "") {
+      if (kvm.kind === "password") return json({ mode: "password" });
+      const expiresAt = new Date(Date.now() + 600_000).toISOString();
+      return json({ pairingId: "lab-pairing", mode: "code", expiresAt }, 201);
+    }
+    const proven =
+      kvm.kind === "password"
+        ? body.password === kvm.password
+        : String(body.code).replace("-", "") === labCode.replace("-", "");
+    if (!proven) return refuse("wrong_proof", 403);
+    const name = typeof body.name === "string" ? body.name : null;
+    const id = `lab-${address}`;
+    kvm.kind = "adopted";
+    devices.push({
+      id,
+      name: name ?? `jetkvm-${address.split(".").slice(2).join("-")}`,
+      online: true,
+      lastSeen: new Date().toISOString(),
+      version: "0.5.12",
+    });
+    return json({ deviceId: id, name: devices.at(-1)!.name });
+  };
+
   const cloud = async (request: Request, path: string) => {
     const { user, devices } = state.cloud;
     if (path === "me") return json(user);
     if (path === "devices") return json({ devices });
     const [route, query] = path.split("?");
     if (route === "devices/enrollments/settings")
-      return json({ pendingList: state.cloud.pendingList });
+      return json({
+        pendingList: state.cloud.pendingList,
+        ...(state.cloud.kvms && { byAddress: true }),
+      });
+    if (route === "devices/pairings") return pairing(request, "");
+    if (route.startsWith("devices/pairings/"))
+      return pairing(request, route.slice("devices/pairings/".length));
     if (route === "devices/enrollments")
       return state.cloud.pendingList
         ? json(state.cloud.enrollments)
@@ -690,6 +748,13 @@ export function createLabDevice(scenario: string) {
       case "DELETE /auth/local-password":
         state.authMode = "noPassword";
         return json({ message: "Password disabled successfully" });
+      case "GET /cloud/pairing/local":
+        if (state.setup) break;
+        return json(values.getCloudPairingState);
+      case "POST /cloud/pairing/local/cancel":
+        if (state.setup) break;
+        values.getCloudPairingState = { status: "idle" };
+        return new Response(null, { status: 204 });
       case "GET /cloud/state":
         return json(values.getCloudState);
       case "POST /cloud/register":
