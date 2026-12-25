@@ -10630,7 +10630,59 @@
                               },
                               "group": "",
                               "groupIndex": 0,
-                              "text": "Press and hold for\n5 seconds",
+                              "text": "",
+                              "textType": "literal",
+                              "longMode": "WRAP",
+                              "recolor": false,
+                              "previewValue": "0.0.1"
+                            },
+                            {
+                              "objID": "45a8446e-cfc3-441a-b336-05d4dac45cfa",
+                              "type": "LVGLLabelWidget",
+                              "left": 0,
+                              "top": 0,
+                              "width": 100,
+                              "height": 40,
+                              "customInputs": [],
+                              "customOutputs": [],
+                              "style": {
+                                "objID": "9534d816-ae9c-4832-a0ea-463c4888633a",
+                                "useStyle": "default",
+                                "conditionalStyles": [],
+                                "childStyles": []
+                              },
+                              "timeline": [],
+                              "eventHandlers": [],
+                              "identifier": "PowerMessage",
+                              "leftUnit": "px",
+                              "topUnit": "px",
+                              "widthUnit": "%",
+                              "heightUnit": "content",
+                              "children": [],
+                              "widgetFlags": "HIDDEN|CLICK_FOCUSABLE|GESTURE_BUBBLE|PRESS_LOCK|SCROLLABLE|SCROLL_CHAIN_HOR|SCROLL_CHAIN_VER|SCROLL_ELASTIC|SCROLL_MOMENTUM|SCROLL_WITH_ARROW|SNAPPABLE",
+                              "hiddenFlagType": "literal",
+                              "clickableFlagType": "literal",
+                              "flagScrollbarMode": "",
+                              "flagScrollDirection": "",
+                              "scrollSnapX": "",
+                              "scrollSnapY": "",
+                              "checkedStateType": "literal",
+                              "disabledStateType": "literal",
+                              "states": "",
+                              "useStyle": "InfoContentLabel",
+                              "localStyles": {
+                                "objID": "ea5a799f-23ff-4b7d-b1d9-e530fbdcf92c",
+                                "definition": {
+                                  "MAIN": {
+                                    "DEFAULT": {
+                                      "text_font": "FontBook20"
+                                    }
+                                  }
+                                }
+                              },
+                              "group": "",
+                              "groupIndex": 0,
+                              "text": "",
                               "textType": "literal",
                               "longMode": "WRAP",
                               "recolor": false,

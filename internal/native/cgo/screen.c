@@ -11,6 +11,7 @@
 #include "ui_index.h"
 #include "ctrl.h"
 #include "console_still.h"
+#include "ui/actions.h"
 
 // #define DISP_BUF_SIZE (300 * 240 * 2)
 // static lv_color_t buf[DISP_BUF_SIZE];
@@ -175,6 +176,7 @@ void lvgl_init(u_int16_t rotation) {
     log_trace("initalizing ui");
 
     ui_init();
+    action_power_init();
     apply_console_page_padding();
 
     ui_set_rpc_handler((jetkvm_rpc_handler_t *)jetkvm_call_rpc_handler);
@@ -278,6 +280,22 @@ uint32_t custom_tick_get(void)
 
     uint32_t time_ms = now_ms - start_ms;
     return time_ms;
+}
+
+// The changes that the app makes to the button of the power page give a hold
+// on it up, also one that is taken back before the next look at the finger.
+void lvgl_label_set_text(lv_obj_t *obj, const char *text) {
+    lv_label_set_text(obj, text);
+    if (obj == objects.power_button_label) {
+        action_power_cancel();
+    }
+}
+
+void lvgl_obj_add_state(lv_obj_t *obj, lv_state_t state) {
+    lv_obj_add_state(obj, state);
+    if (obj == objects.power_button) {
+        action_power_cancel();
+    }
 }
 
 lv_obj_t *ui_get_obj(const char *name) {

@@ -266,7 +266,7 @@ int jetkvm_ui_set_text(const char *obj_name, const char *text) {
         return 1;
     }
 
-    lv_label_set_text(obj, text);
+    lvgl_label_set_text(obj, text);
     return 0;
 }
 
@@ -312,7 +312,7 @@ void jetkvm_ui_add_state(const char *obj_name, const char *state_name) {
         return;
     }
     lv_state_t state_val = str_to_lv_state(state_name);
-    lv_obj_add_state(obj, state_val);
+    lvgl_obj_add_state(obj, state_val);
 }
 
 void jetkvm_ui_clear_state(const char *obj_name, const char *state_name) {

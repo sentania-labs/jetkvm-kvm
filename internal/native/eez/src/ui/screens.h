@@ -135,6 +135,7 @@ typedef struct _objects_t {
     lv_obj_t *power_container;
     lv_obj_t *power_label_container;
     lv_obj_t *power_label;
+    lv_obj_t *power_message;
     lv_obj_t *power_button_container;
     lv_obj_t *power_button;
     lv_obj_t *power_button_label;

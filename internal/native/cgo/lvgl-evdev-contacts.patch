@@ -1,0 +1,59 @@
+diff --git a/src/drivers/evdev/lv_evdev.c b/src/drivers/evdev/lv_evdev.c
+index a1c954b..40ca241 100644
+--- a/src/drivers/evdev/lv_evdev.c
++++ b/src/drivers/evdev/lv_evdev.c
+@@ -65,6 +65,7 @@ typedef struct {
+     int root_y;
+     int key;
+     lv_indev_state_t state;
++    uint32_t contact_changes;
+     bool deleting;
+ } lv_evdev_t;
+ 
+@@ -156,6 +157,14 @@ static void _evdev_read(lv_indev_t * indev, lv_indev_data_t * data)
+     struct input_event in = { 0 };
+     ssize_t br;
+     while((br = read(dsc->fd, &in, sizeof(in))) > 0) {
++        /* Only the state after the last buffered event is reported. Count what
++         * can change the contact, so that a lift between two reads is seen. */
++        if((in.type == EV_ABS && (in.code == ABS_MT_TRACKING_ID || in.code == ABS_MT_SLOT)) ||
++           (in.type == EV_KEY && (in.code == BTN_MOUSE || in.code == BTN_TOUCH) && in.value == 0) ||
++           (in.type == EV_SYN && in.code == SYN_DROPPED)) {
++            dsc->contact_changes++;
++        }
++
+         if(in.type == EV_REL) {
+             if(in.code == REL_X) dsc->root_x += in.value;
+             else if(in.code == REL_Y) dsc->root_y += in.value;
+@@ -526,6 +535,13 @@ void lv_evdev_set_calibration(lv_indev_t * indev, int min_x, int min_y, int max_
+     dsc->max_y = max_y;
+ }
+ 
++uint32_t lv_evdev_get_contact_changes(lv_indev_t * indev)
++{
++    if(indev == NULL || lv_indev_get_read_cb(indev) != _evdev_read) return 0;
++    lv_evdev_t * dsc = lv_indev_get_driver_data(indev);
++    return dsc->contact_changes;
++}
++
+ void lv_evdev_delete(lv_indev_t * indev)
+ {
+     lv_indev_delete(indev);
+diff --git a/src/drivers/evdev/lv_evdev.h b/src/drivers/evdev/lv_evdev.h
+index 091de67..94343a6 100644
+--- a/src/drivers/evdev/lv_evdev.h
++++ b/src/drivers/evdev/lv_evdev.h
+@@ -83,6 +83,13 @@ void lv_evdev_set_swap_axes(lv_indev_t * indev, bool swap_axes);
+  */
+ void lv_evdev_set_calibration(lv_indev_t * indev, int min_x, int min_y, int max_x, int max_y);
+ 
++/**
++ * A count that moves with every lift, new contact, change of slot and loss of
++ * events that the driver has read.
++ * @param indev evdev input device; 0 for any other
++ */
++uint32_t lv_evdev_get_contact_changes(lv_indev_t * indev);
++
+ /**
+  * Remove evdev input device.
+  * @param indev evdev input device to close and free

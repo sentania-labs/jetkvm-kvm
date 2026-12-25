@@ -21,6 +21,10 @@ void lvgl_memory(uint32_t *free_bytes, uint32_t *total_bytes);
 
 void lvgl_set_rotation(lv_display_t *disp, u_int16_t rotation);
 
+// Changes to an object that the app asks for. See screen.c.
+void lvgl_label_set_text(lv_obj_t *obj, const char *text);
+void lvgl_obj_add_state(lv_obj_t *obj, lv_state_t state);
+
 /**
  * @brief Set the text of an object
  *

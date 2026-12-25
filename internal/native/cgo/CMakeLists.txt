@@ -39,6 +39,20 @@ FetchContent_Declare(
     )
 FetchContent_MakeAvailable(lvgl)
 
+# The touch driver of LVGL counts lifts and new contacts (action_power needs
+# it). Applied here and not in PATCH_COMMAND, so that a source tree that an
+# earlier build fetched and patched gets it too.
+file(READ ${lvgl_SOURCE_DIR}/src/drivers/evdev/lv_evdev.c LV_EVDEV_SOURCE)
+if(NOT LV_EVDEV_SOURCE MATCHES "lv_evdev_get_contact_changes")
+    execute_process(
+        COMMAND patch -p1 -f -i ${CMAKE_CURRENT_SOURCE_DIR}/lvgl-evdev-contacts.patch
+        WORKING_DIRECTORY ${lvgl_SOURCE_DIR}
+        RESULT_VARIABLE LV_EVDEV_PATCH_RESULT)
+    if(NOT LV_EVDEV_PATCH_RESULT EQUAL 0)
+        message(FATAL_ERROR "lvgl-evdev-contacts.patch does not apply")
+    endif()
+endif()
+
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     boringssl

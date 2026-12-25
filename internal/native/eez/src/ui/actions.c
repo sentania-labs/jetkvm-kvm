@@ -58,7 +58,7 @@ void action_switch_to_reboot(lv_event_t *e) {
 }
 
 void action_switch_to_power(lv_event_t *e) {
-    lv_label_set_text(objects.power_label, "Press and hold for\n5 seconds");
+    lv_label_set_text(objects.power_label, POWER_HOLD_HINT);
     loadScreen(SCREEN_ID_POWER_SCREEN);
 }
 
@@ -230,11 +230,31 @@ void action_reboot(lv_event_t * e) {
 
 static power_hold_t power_hold;
 
-// The hold of action_reboot, for the power of the computer. The app writes
-// "Hold to power off" or "Hold to power on" on the button and may change it
-// at any time; power_hold_step gives the hold up when it does.
+// Something changed under the finger: the page, the orientation, the text of
+// the button or the light of the display.
+void action_power_cancel(void) {
+    if (power_hold_cancel(&power_hold)) {
+        lv_label_set_text(objects.power_label, POWER_HOLD_HINT);
+    }
+}
+
+static void power_page_changed(lv_event_t *e) {
+    action_power_cancel();
+}
+
+void action_power_init(void) {
+    lv_label_set_text(objects.power_label, POWER_HOLD_HINT);
+    // Also a page that is left and comes back between two looks at the finger,
+    // and a rotation, which gives every screen its size again.
+    lv_obj_add_event_cb(objects.power_screen, power_page_changed, LV_EVENT_SCREEN_UNLOAD_START, NULL);
+    lv_obj_add_event_cb(objects.power_screen, power_page_changed, LV_EVENT_SIZE_CHANGED, NULL);
+}
+
+// The hold that confirms the power of the computer; its rules are in
+// power_hold.h. The app writes "Hold to power off" or "Hold to power on" on the
+// button, puts LV_STATE_USER_2 on it while the display is not fully lit, and
+// shows power_message while it says why a command did not work.
 void action_power(lv_event_t * e) {
-    const char *default_text = "Press and hold for\n5 seconds";
     power_hold_event_t event;
     switch (lv_event_get_code(e)) {
     case LV_EVENT_PRESSED:
@@ -247,11 +267,29 @@ void action_power(lv_event_t * e) {
         event = POWER_HOLD_ENDED;
         break;
     }
-    bool power_on = strcmp(lv_label_get_text(objects.power_button_label), "Hold to power on") == 0;
-    bool page_up = lv_screen_active() == objects.power_screen;
+    lv_indev_t *indev = lv_event_get_indev(e);
+    power_hold_sample_t sample = {
+        .power_on = strcmp(lv_label_get_text(objects.power_button_label), "Hold to power on") == 0,
+        .usable = lv_screen_active() == objects.power_screen
+            && !lv_obj_has_state(objects.power_button, LV_STATE_USER_2)
+            && lv_obj_has_flag(objects.power_message, LV_OBJ_FLAG_HIDDEN),
+        .contacts = lv_evdev_get_contact_changes(indev),
+        .now_ms = lv_tick_get(),
+    };
+    if (indev != NULL) {
+        lv_point_t at;
+        lv_area_t button;
+        lv_indev_get_point(indev, &at);
+        lv_obj_get_coords(objects.power_button, &button);
+        sample.inside = at.x >= button.x1 && at.x <= button.x2 && at.y >= button.y1 && at.y <= button.y2;
+    }
 
     int seconds = 0;
-    switch (power_hold_step(&power_hold, event, power_on, page_up, lv_tick_get(), REBOOT_HOLD_TIME * 1000, &seconds)) {
+    switch (power_hold_step(&power_hold, event, &sample, &seconds)) {
+    case POWER_HOLD_BEGUN:
+        // The app notes what the person sees now, and sends only for that.
+        ui_call_rpc_handler("dcPowerHold", NULL);
+        break;
     case POWER_HOLD_COUNT: {
         char buf[100];
         snprintf(buf, sizeof(buf), "Press and hold for\n%d seconds", seconds);
@@ -260,11 +298,11 @@ void action_power(lv_event_t * e) {
     }
     case POWER_HOLD_SEND:
         // The app says what comes of it.
-        lv_label_set_text(objects.power_label, default_text);
+        lv_label_set_text(objects.power_label, POWER_HOLD_HINT);
         ui_call_rpc_handler(power_hold.power_on ? "dcPowerOn" : "dcPowerOff", NULL);
         break;
     case POWER_HOLD_RESET:
-        lv_label_set_text(objects.power_label, default_text);
+        lv_label_set_text(objects.power_label, POWER_HOLD_HINT);
         break;
     case POWER_HOLD_NOTHING:
         break;
