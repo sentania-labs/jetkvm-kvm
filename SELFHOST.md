@@ -29,8 +29,8 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are fourteen: `0001` to `0007`, `0011` to `0014` and `0016` to
-`0018`. The numbers `0008` to `0010` were three USB reconnect patches, taken out
+Today there are fifteen: `0001` to `0007`, `0011` to `0014`, `0016` to
+`0018` and `0020`. The numbers `0008` to `0010` were three USB reconnect patches, taken out
 again until there is more data on the fault they were written for, and `0015`
 is kept for the screen RPC that is not in yet; the numbers are not reused.
 `0002` needs `0001`, `0003` needs PR 1944 from `overlay-prs.txt`, `0004`
@@ -40,7 +40,7 @@ needs `0003`, `0005` needs `0003` and `0004`, `0006` needs `0002`, `0003` and
 (only because they change the same UI lab files), `0014` needs `0012`
 and `0005`, `0016` needs `0013`, `0012` and `0005` (the display's screens are
 numbered in that order), `0017` needs `0013` and `0016`, and `0018` needs
-`0017`; apart from that each is droppable on its own.
+`0017` and `0020`; apart from that each is droppable on its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -289,6 +289,10 @@ the version string; a stock extension shows no values. A question about the
 values never delays a power command by more than 600 ms. Times are the KVM's
 and are lost with a restart of the app. Its end-to-end tests use `@dc-values`.
 It needs `0013`, whose link and panel it extends, and `0016`.
+
+`0020` fixes a data race in the time sync: whether the clock was set is read
+from other goroutines while the sync loop writes it. `0018` reads it that way,
+and so does the enrollment patch `0021`, which brings the same file.
 
 `0018` keeps the readings of the DC power extension: each one for an hour in
 memory, and 10 second buckets for 30 days in one file under `/userdata` (at

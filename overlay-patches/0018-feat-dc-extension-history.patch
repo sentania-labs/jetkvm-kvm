@@ -1,6 +1,6 @@
-From 15237526cc3f958ce11f07d592bd9a726ea24125 Mon Sep 17 00:00:00 2001
+From ce895bdd48fc64c40f60810e29d8291163575899 Mon Sep 17 00:00:00 2001
 From: overlay-build <overlay-build@users.noreply.github.com>
-Date: Thu, 24 Dec 2026 23:28:20 -0600
+Date: Fri, 25 Dec 2026 00:47:31 -0600
 Subject: [PATCH] feat(dc-power): keep a history of the DC power extension's
  readings
 
@@ -21,7 +21,8 @@ active extension, so that a client can ask what happened since a time.
   with since, resolution, limit and a cursor; see API.md. A factory reset
   removes the file. One process writes it (flock).
 
-internal/timesync: the "time is set" flag is read and written atomically.
+It reads the "time is set" flag of internal/timesync from its own goroutine
+and needs patch 0020, which makes that read safe.
 ---
  API.md                                |  91 ++++-
  DEVELOPMENT.md                        |  10 +
@@ -36,14 +37,12 @@ internal/timesync: the "time is set" flag is read and written atomically.
  internal/dchistory/store_test.go      | 392 ++++++++++++++++++++++
  internal/dchistory/system_linux.go    |  27 ++
  internal/dchistory/system_notlinux.go |  19 ++
- internal/timesync/syncsuccess_test.go |  43 +++
- internal/timesync/timesync.go         |   9 +-
  jsonrpc.go                            |  26 +-
  main.go                               |   2 +
  serial.go                             |   1 +
  ui/e2e/dc-history.spec.ts             | 185 +++++++++++
  web.go                                |   1 +
- 20 files changed, 2995 insertions(+), 19 deletions(-)
+ 18 files changed, 2947 insertions(+), 15 deletions(-)
  create mode 100644 dc_history.go
  create mode 100644 dc_history_test.go
  create mode 100644 internal/dchistory/query.go
@@ -54,7 +53,6 @@ internal/timesync: the "time is set" flag is read and written atomically.
  create mode 100644 internal/dchistory/store_test.go
  create mode 100644 internal/dchistory/system_linux.go
  create mode 100644 internal/dchistory/system_notlinux.go
- create mode 100644 internal/timesync/syncsuccess_test.go
  create mode 100644 ui/e2e/dc-history.spec.ts
 
 diff --git a/API.md b/API.md
@@ -2936,96 +2934,6 @@ index 00000000..6d6f0dfa
 +}
 +
 +func lockFile(*os.File) error { return nil }
-diff --git a/internal/timesync/syncsuccess_test.go b/internal/timesync/syncsuccess_test.go
-new file mode 100644
-index 00000000..dcb41581
---- /dev/null
-+++ b/internal/timesync/syncsuccess_test.go
-@@ -0,0 +1,43 @@
-+package timesync
-+
-+import (
-+	"net/http"
-+	"net/http/httptest"
-+	"testing"
-+	"time"
-+
-+	"github.com/rs/zerolog"
-+
-+	"github.com/jetkvm/kvm/internal/network/types"
-+)
-+
-+// Others ask for the result while the loop writes it; the race detector sees
-+// it when that is not synchronized.
-+func TestSyncSuccessIsReadWhileTheLoopRuns(t *testing.T) {
-+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-+		w.Header().Set("Date", time.Now().UTC().Format(http.TimeFormat))
-+		w.WriteHeader(http.StatusNoContent)
-+	}))
-+	defer server.Close()
-+
-+	nop := zerolog.Nop()
-+	ts := NewTimeSync(&TimeSyncOptions{
-+		Logger: &nop,
-+		NetworkConfig: &types.NetworkConfig{
-+			TimeSyncOrdering: []string{"http_user_provided"},
-+			TimeSyncHTTPUrls: []string{server.URL},
-+		},
-+		PreCheckFunc: func() (bool, error) { return true, nil },
-+	})
-+	ts.setClock = func(time.Time) error { return nil }
-+	ts.timer = time.NewTimer(0)
-+	ts.Start()
-+
-+	deadline := time.Now().Add(10 * time.Second)
-+	for !ts.IsSyncSuccess() {
-+		if time.Now().After(deadline) {
-+			t.Fatal("no time sync")
-+		}
-+		time.Sleep(time.Millisecond)
-+	}
-+}
-diff --git a/internal/timesync/timesync.go b/internal/timesync/timesync.go
-index f0c5bdde..831e7ce9 100644
---- a/internal/timesync/timesync.go
-+++ b/internal/timesync/timesync.go
-@@ -4,6 +4,7 @@ import (
- 	"fmt"
- 	"os"
- 	"os/exec"
-+	"sync/atomic"
- 	"time"
- 
- 	"github.com/jetkvm/kvm/internal/network/types"
-@@ -38,7 +39,8 @@ type TimeSync struct {
- 	rtcDevice     *os.File //nolint:unused
- 	rtcLock       *sync.Mutex
- 
--	syncSuccess bool
-+	// Read from other goroutines while the sync loop runs.
-+	syncSuccess atomic.Bool
- 	timer       *time.Timer
- 
- 	clockHook     ClockHook
-@@ -201,8 +203,7 @@ func (t *TimeSync) timeSyncLoop() {
- 			continue
- 		}
- 
--		isInitialSync := !t.syncSuccess
--		t.syncSuccess = true
-+		isInitialSync := !t.syncSuccess.Swap(true)
- 
- 		t.l.Info().Str("now", time.Now().Format(time.RFC3339)).
- 			Str("time_taken", time.Since(start).String()).
-@@ -337,7 +338,7 @@ func (t *TimeSync) Sync() error {
- 
- // IsSyncSuccess returns true if the system time is synchronized
- func (t *TimeSync) IsSyncSuccess() bool {
--	return t.syncSuccess
-+	return t.syncSuccess.Load()
- }
- 
- // Start starts the time sync
 diff --git a/jsonrpc.go b/jsonrpc.go
 index d4e7cb65..addae031 100644
 --- a/jsonrpc.go
