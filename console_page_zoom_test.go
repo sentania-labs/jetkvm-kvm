@@ -85,8 +85,8 @@ func TestConsolePageZoomsAtThePlaceOfTheTap(t *testing.T) {
 		{"a place", 75, 42, zoomedAt(483, 273), 483, 273},
 		// At a corner the part lies inside the frame, and the page takes
 		// its middle from the still.
-		{"the first pixel", 0, 0, zoomedAt(3, 3), 150, 84},
-		{"the last pixel", 299, 167, zoomedAt(1916, 1076), 1770, 996},
+		{"the first pixel", 0, 0, zoomedAt(3, 3), 240, 135},
+		{"the last pixel", 299, 167, zoomedAt(1916, 1076), 1680, 945},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := useConsolePage(t, ConsolePageSwipe)
@@ -253,23 +253,24 @@ func TestConsolePageDragMovesTheZoomedPart(t *testing.T) {
 	h.expectCounts(2, 0, 0)
 
 	// The picture goes with the finger: to the left and up shows what is
-	// to the right and below. One pixel of the picture is one of the frame.
+	// to the right and below. The part is 480 by 270 pixels of the frame
+	// in a picture of 300 by 168: a move of 100 by 50 is one of 160 by 80.
 	h.dragBy(-100, -50)
-	h.expectView(zoomedAt(1063, 593))
+	h.expectView(zoomedAt(1123, 623))
 	h.expectCounts(3, 0, 0)
 	h.expectZoomed(true)
 
 	// The part stops at the edges of the frame.
 	h.dragBy(5000, 5000)
-	h.expectView(zoomedAt(150, 84))
+	h.expectView(zoomedAt(240, 135))
 	h.dragBy(40, 40)
-	h.expectView(zoomedAt(150, 84))
+	h.expectView(zoomedAt(240, 135))
 	h.dragBy(-5000, -5000)
-	h.expectView(zoomedAt(1770, 996))
+	h.expectView(zoomedAt(1680, 945))
 	h.dragBy(-1, -1)
-	h.expectView(zoomedAt(1770, 996))
+	h.expectView(zoomedAt(1680, 945))
 	h.dragBy(10, 0)
-	h.expectView(zoomedAt(1760, 996))
+	h.expectView(zoomedAt(1664, 945))
 	h.expectCounts(8, 0, 0)
 }
 
@@ -301,14 +302,34 @@ func TestConsolePageZoomedInASmallFrameShowsWhatFits(t *testing.T) {
 	h.swipeRight()
 	h.doubleTap(150, 84)
 	h.expectZoomed(true)
-	// 300 of the 640 columns, and all of the 100 rows.
-	if got, want := h.page.stillRegion, (native.ConsoleStillRect{X: 171, Y: 0, Width: 300, Height: 100}); got != want {
+	// A quarter of the 640 columns and of the 100 rows.
+	if got, want := h.page.stillRegion, (native.ConsoleStillRect{X: 241, Y: 38, Width: 160, Height: 25}); got != want {
 		t.Fatalf("the still shows %+v, want %+v", got, want)
 	}
 	h.dragBy(-1000, -1000)
-	h.expectView(zoomedAt(490, 50))
+	h.expectView(zoomedAt(560, 87))
 	h.dragBy(1000, 1000)
-	h.expectView(zoomedAt(150, 50))
+	h.expectView(zoomedAt(80, 12))
+}
+
+func TestConsolePageDragMovesAPartByItsSizeInThePicture(t *testing.T) {
+	// The finger's move in the picture, in pixels of the frame: the part
+	// of the frame is a quarter of it, in a picture of 300 by 168.
+	for _, c := range []struct{ width, height, dx, dy int }{
+		{1920, 1080, 48, 33}, // 480/300 and 270/168 of 30 and 21
+		{1280, 720, 32, 22},  // 320/300 and 180/168
+		{800, 600, 20, 18},   // 200/300 and 150/168
+		{1365, 767, 34, 23},  // 341/300 and 191/168
+	} {
+		h := useConsolePage(t, ConsolePageSwipe)
+		h.native.running = true
+		h.native.width, h.native.height = c.width, c.height
+		h.swipeRight()
+		h.doubleTap(150, 84)
+		x, y := h.page.zoomX, h.page.zoomY
+		h.dragBy(-30, -21)
+		h.expectView(zoomedAt(x+c.dx, y+c.dy))
+	}
 }
 
 func TestConsolePageRotationWaitsWhileZoomed(t *testing.T) {
@@ -519,13 +540,13 @@ func TestConsolePageZoomStartsTheVideoAtMostOnceASecond(t *testing.T) {
 	h.expectCounts(2, 2, 2)
 	h.advance(consoleForcedStartInterval)
 	h.expectCounts(3, 3, 3)
-	h.expectView(zoomedAt(993, 543))
+	h.expectView(zoomedAt(1011, 543))
 
 	// After a second a move starts the video at once.
 	h.advance(time.Second)
 	h.dragBy(0, -10)
 	h.expectCounts(4, 4, 4)
-	h.expectView(zoomedAt(993, 553))
+	h.expectView(zoomedAt(1011, 559))
 
 	// So does the way back to the whole screen.
 	h.advance(time.Second)
@@ -586,7 +607,7 @@ func TestConsolePageTouchEvents(t *testing.T) {
 	touch, _ := parseConsoleTouch("consoleDrag -20 30")
 	touch(h.page)
 	h.drain()
-	h.expectView(zoomedAt(996, 526))
+	h.expectView(zoomedAt(1008, 508))
 }
 
 // tapsDuring makes a double tap while the page waits for the frame of its
@@ -721,11 +742,11 @@ func TestConsolePageADragAfterTheDoubleTapForTheWholeScreenKeepsTheZoom(t *testi
 
 	h.native.stillErr = nil
 	h.dragBy(-10, 0)
-	h.expectView(zoomedAt(973, 543))
+	h.expectView(zoomedAt(979, 543))
 	h.expectZoomed(true)
 	// The stills after it are of the part again.
 	h.dragBy(0, -10)
-	h.expectView(zoomedAt(973, 553))
+	h.expectView(zoomedAt(979, 559))
 }
 
 func TestConsolePageAMoveWithoutAStillLeavesThePageWhereThePictureIs(t *testing.T) {
@@ -736,14 +757,14 @@ func TestConsolePageAMoveWithoutAStillLeavesThePageWhereThePictureIs(t *testing.
 
 	h.native.stillErr = errors.New("the frame has no usable size")
 	h.dragBy(-100, 0)
-	h.expectView(zoomedAt(1063, 543))
+	h.expectView(zoomedAt(1123, 543))
 	h.expectZoomed(true)
 
 	// The part that is up is still the one around 963, and the next move
 	// starts there.
 	h.native.stillErr = nil
 	h.dragBy(-10, 0)
-	h.expectView(zoomedAt(973, 543))
+	h.expectView(zoomedAt(979, 543))
 }
 
 func TestConsolePageAPartOfTheScreenNeverComesBackAsTheWholeScreen(t *testing.T) {
@@ -797,17 +818,31 @@ func TestConsolePageADragBeforeTheFirstZoomedStillMovesIt(t *testing.T) {
 	h.expectZoomed(true)
 	h.expectCounts(1, 1, 1)
 
-	// The first zoomed still shows one pixel of the frame for each of the
-	// picture, so the drag moves it by its own length.
+	// The first zoomed still is not there yet. The drag moves the part by
+	// what it will be in it: 480 of the 1920 columns in 300.
 	h.dragBy(-40, 0)
 	h.expectCounts(1, 1, 1)
 	h.advance(consoleForcedStartInterval)
 	h.expectCounts(2, 2, 2)
-	h.expectView(zoomedAt(1003, 543))
+	h.expectView(zoomedAt(1027, 543))
 	h.expectZoomed(true)
-	if h.page.zoomX != 1003 || h.page.zoomY != 543 {
-		t.Fatalf("the middle of the part is %d, %d; want 1003, 543", h.page.zoomX, h.page.zoomY)
+	if h.page.zoomX != 1027 || h.page.zoomY != 543 {
+		t.Fatalf("the middle of the part is %d, %d; want 1027, 543", h.page.zoomX, h.page.zoomY)
 	}
+}
+
+func TestConsolePageADragBeforeTheFirstZoomedStillStartsAtThePartThatWillBeShown(t *testing.T) {
+	h := useConsolePage(t, ConsolePageSwipe)
+	h.swipeRight()
+	h.advance(100 * time.Millisecond)
+
+	// A double tap in the corner: the part around it lies inside the
+	// frame, with its middle at 240, 135. The drag moves it from there.
+	h.doubleTap(0, 0)
+	h.expectCounts(1, 1, 1)
+	h.dragBy(-40, -40)
+	h.advance(consoleForcedStartInterval)
+	h.expectView(zoomedAt(304, 199))
 }
 
 func TestConsolePageAZoomTakesTheStillsOfAnEarlierWakeAction(t *testing.T) {

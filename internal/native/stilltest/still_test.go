@@ -5,6 +5,8 @@ package stilltest
 import (
 	"testing"
 	"time"
+
+	"github.com/jetkvm/kvm/internal/native"
 )
 
 type yuv struct{ y, u, v byte }
@@ -343,7 +345,7 @@ func TestStillIsForTheCallerThatWaitedWhenTheSamplingBegan(t *testing.T) {
 	expectPixel(t, still, 150, 84, rgbRed)
 }
 
-func TestZoomRegionIsOneFramePixelForEachPixelOfTheStill(t *testing.T) {
+func TestZoomRegionIsAQuarterOfTheWidthAndHeightOfTheFrame(t *testing.T) {
 	whole := rect{0, 0, 1920, 1080}
 	for name, c := range map[string]struct {
 		width, height int
@@ -351,23 +353,145 @@ func TestZoomRegionIsOneFramePixelForEachPixelOfTheStill(t *testing.T) {
 		want          rect
 	}{
 		"not zoomed":              {1920, 1080, view{false, 500, 500}, whole},
-		"the middle":              {1920, 1080, view{true, 960, 540}, rect{810, 456, 300, 168}},
-		"the first pixel":         {1920, 1080, view{true, 0, 0}, rect{0, 0, 300, 168}},
-		"near the left and top":   {1920, 1080, view{true, 149, 83}, rect{0, 0, 300, 168}},
-		"just free of the edges":  {1920, 1080, view{true, 151, 85}, rect{1, 1, 300, 168}},
-		"the last pixel":          {1920, 1080, view{true, 1919, 1079}, rect{1620, 912, 300, 168}},
-		"a point after the frame": {1920, 1080, view{true, 1 << 30, 1 << 30}, rect{1620, 912, 300, 168}},
-		"the right edge only":     {1920, 1080, view{true, 1900, 540}, rect{1620, 456, 300, 168}},
-		"an odd size":             {1365, 767, view{true, 1364, 0}, rect{1065, 0, 300, 168}},
-		"a frame of the part":     {300, 168, view{true, 10, 10}, rect{0, 0, 300, 168}},
-		"one pixel more":          {301, 169, view{true, 300, 168}, rect{1, 1, 300, 168}},
-		"smaller than the part":   {160, 90, view{true, 80, 45}, rect{0, 0, 160, 90}},
-		"narrow":                  {200, 1080, view{true, 100, 540}, rect{0, 456, 200, 168}},
-		"low":                     {1920, 100, view{true, 960, 50}, rect{810, 0, 300, 100}},
-		"one row":                 {1920, 1, view{true, 960, 0}, rect{810, 0, 300, 1}},
+		"the middle":              {1920, 1080, view{true, 960, 540}, rect{720, 405, 480, 270}},
+		"the first pixel":         {1920, 1080, view{true, 0, 0}, rect{0, 0, 480, 270}},
+		"near the left and top":   {1920, 1080, view{true, 239, 134}, rect{0, 0, 480, 270}},
+		"just free of the edges":  {1920, 1080, view{true, 241, 136}, rect{1, 1, 480, 270}},
+		"the last pixel":          {1920, 1080, view{true, 1919, 1079}, rect{1440, 810, 480, 270}},
+		"a point after the frame": {1920, 1080, view{true, 1 << 30, 1 << 30}, rect{1440, 810, 480, 270}},
+		"the right edge only":     {1920, 1080, view{true, 1900, 540}, rect{1440, 405, 480, 270}},
+		"the tallest frame":       {1920, 1200, view{true, 960, 600}, rect{720, 450, 480, 300}},
+		"1280x720":                {1280, 720, view{true, 640, 360}, rect{480, 270, 320, 180}},
+		"1024x768":                {1024, 768, view{true, 512, 384}, rect{384, 288, 256, 192}},
+		"800x600":                 {800, 600, view{true, 400, 300}, rect{300, 225, 200, 150}},
+		"640x480":                 {640, 480, view{true, 320, 240}, rect{240, 180, 160, 120}},
+		"an odd size":             {1365, 767, view{true, 1364, 0}, rect{1024, 0, 341, 191}},
+		"four pixels":             {4, 4, view{true, 3, 3}, rect{3, 3, 1, 1}},
+		"too small to divide":     {3, 3, view{true, 2, 2}, rect{0, 0, 3, 3}},
+		"one row":                 {1920, 1, view{true, 960, 0}, rect{720, 0, 480, 1}},
+		"no frame":                {0, 0, view{true, 5, 5}, rect{0, 0, 0, 0}},
 	} {
 		if got := region(c.width, c.height, c.view); got != c.want {
 			t.Errorf("%s: the view %+v of a %dx%d frame is %+v, want %+v", name, c.view, c.width, c.height, got, c.want)
+		}
+	}
+}
+
+func TestZoomDivisorIsTheOneOfTheApp(t *testing.T) {
+	if zoomDivisor != native.ConsoleStillZoomDivisor {
+		t.Fatalf("the sampler divides by %d, the app by %d", zoomDivisor, native.ConsoleStillZoomDivisor)
+	}
+}
+
+// luma is the green of a gray pixel: 0 black, 63 white.
+func luma(pixel uint16) int { return rgb(pixel)[1] }
+
+func TestZoomedStillKeepsEveryThinLine(t *testing.T) {
+	// Lines of one pixel, as the strokes of a console font, in a part that
+	// is 1.6 times the picture. Each of them shows, wherever it falls on
+	// the pixels of the still, and with the same amount of light: nearest
+	// neighbour loses three of eight.
+	part := rect{720, 405, 480, 270}
+	for phase := range 8 {
+		column := part.x + 200 + phase
+		row := part.y + 100 + phase
+		for name, line := range map[string]struct {
+			lit      func(x, y int) bool
+			light    int // the sum over the still across the line
+			across   func(still []uint16, i int) int
+			pixels   int
+			accuracy int
+		}{
+			// A column of one pixel is 300/480 of a pixel of the still.
+			"a column": {func(x, _ int) bool { return x == column }, 39, func(still []uint16, i int) int { return luma(still[84*stillWidth+i]) }, stillWidth, 3},
+			// A row is 168/270.
+			"a row": {func(_, y int) bool { return y == row }, 39, func(still []uint16, i int) int { return luma(still[i*stillWidth+150]) }, stillHeight, 3},
+		} {
+			frame := make([]byte, 1920*2*1080)
+			for y := range 1080 {
+				for x := range 1920 {
+					frame[y*1920*2+x*2], frame[y*1920*2+x*2+1] = 16, 128
+					if line.lit(x, y) {
+						frame[y*1920*2+x*2] = 235
+					}
+				}
+			}
+			still, _, ok := sampleRegion(frame, 1920*2, 1920, 1080, part)
+			if !ok {
+				t.Fatal("the sampler refused a part of the frame")
+			}
+			sum, lit := 0, 0
+			for i := range line.pixels {
+				sum += line.across(still, i)
+				if line.across(still, i) > 0 {
+					lit++
+				}
+			}
+			if sum < line.light-line.accuracy || sum > line.light+line.accuracy || lit > 2 {
+				t.Errorf("%s at phase %d: %d pixels with a light of %d in all, want at most 2 with %d", name, phase, lit, sum, line.light)
+			}
+		}
+	}
+}
+
+func TestZoomedStillWeighsEachPixelByWhatIsCovered(t *testing.T) {
+	// 480 columns in 300: the first pixel of the still covers the column 0
+	// and 0.6 of the column 1, the second the rest of 1, 2 and 0.2 of 3.
+	frame := picture(1920, 1080, 1920*2, func(x, _ int) yuv {
+		if x >= 2 && x < 4 {
+			return white
+		}
+		return black
+	})
+	still, _, ok := sampleRegion(frame, 1920*2, 1920, 1080, rect{0, 0, 480, 270})
+	if !ok {
+		t.Fatal("the sampler refused a part of the frame")
+	}
+	for x, want := range []int{0, 1200 * 63 / 1600, 800 * 63 / 1600, 0} {
+		if got := luma(still[x]); got < want-1 || got > want+1 {
+			t.Errorf("pixel %d has a light of %d, want %d", x, got, want)
+		}
+	}
+}
+
+func TestZoomedStillOfAnyFrameReadsOnlyThePart(t *testing.T) {
+	// Every size of frame, the part at its first and at its last corner:
+	// black inside, white around, and the frame ends at memory that cannot
+	// be read. Colors change on even columns only, so the check is on the
+	// brightness, which each pixel has for itself.
+	sizes := [][2]int{{2, 1}, {3, 3}, {5, 7}, {8, 8}, {13, 9}, {640, 480}, {800, 600}, {1024, 768},
+		{1152, 864}, {1280, 1024}, {1365, 767}, {1440, 900}, {1680, 1050}, {1920, 1080}, {1920, 1200}}
+	for w := 16; w < 64; w++ {
+		sizes = append(sizes, [2]int{w, 64 - w/2})
+	}
+	for _, size := range sizes {
+		width, height := size[0], size[1]
+		for _, at := range []int{0, 1 << 20} {
+			part := region(width, height, view{true, at, at})
+			stride := width*2 + 6
+			frame := make([]byte, stride*height)
+			for y := range height {
+				for x := range width {
+					level := byte(235)
+					if x >= part.x && x < part.x+part.width && y >= part.y && y < part.y+part.height {
+						level = 16
+					}
+					frame[y*stride+x*2], frame[y*stride+x*2+1] = level, 128
+				}
+			}
+			still, where, ok := sampleRegion(frame[:(height-1)*stride+width*2], stride, width, height, part)
+			if !ok {
+				t.Fatalf("%dx%d: the sampler refused the part %+v", width, height, part)
+			}
+			for y := where.y; y < where.y+where.height; y++ {
+				for x := where.x; x < where.x+where.width; x++ {
+					// A frame of odd width has half a pair at its end:
+					// its color is that of the pair before.
+					if got := luma(still[y*stillWidth+x]); got > 1 {
+						t.Fatalf("%dx%d part %+v: pixel %d,%d has a light of %d", width, height, part, x, y, got)
+					}
+				}
+			}
 		}
 	}
 }
@@ -391,7 +515,7 @@ func quadrants(x0, y0 int) func(x, y int) yuv {
 
 func TestZoomedStillShowsThePixelsOfThePart(t *testing.T) {
 	// The four colors meet at 1000, 600. The part around that point has
-	// them meet in the middle of the still, pixel for pixel.
+	// them meet in the middle of the still.
 	frame := picture(1920, 1080, 1920*2, quadrants(1000, 600))
 	part := region(1920, 1080, view{true, 1000, 600})
 	still, where, ok := sampleRegion(frame, 1920*2, 1920, 1080, part)
@@ -417,9 +541,9 @@ func TestZoomedStillReadsOnlyThePart(t *testing.T) {
 	// begins.
 	const width, height, stride = 1920, 1080, 1928 * 2
 	for name, part := range map[string]rect{
-		"the middle":       {810, 456, 300, 168},
-		"the first corner": {0, 0, 300, 168},
-		"the last corner":  {1620, 912, 300, 168},
+		"the middle":       {720, 404, 480, 270},
+		"the first corner": {0, 0, 480, 270},
+		"the last corner":  {1440, 810, 480, 270},
 	} {
 		frame := picture(width, height, stride, func(x, y int) yuv {
 			if x >= part.x && x < part.x+part.width && y >= part.y && y < part.y+part.height {
@@ -448,7 +572,7 @@ func TestZoomedStillOfAnOddWidthStaysInsideTheFrame(t *testing.T) {
 	const width, height = 1365, 767
 	frame := picture(width, height, width*2, uniform(white))
 	part := region(width, height, view{true, width, height})
-	if part != (rect{1065, 599, 300, 168}) {
+	if part != (rect{1024, 576, 341, 191}) {
 		t.Fatalf("the part is %+v", part)
 	}
 	still, _, ok := sampleRegion(frame, width*2, width, height, part)
@@ -470,21 +594,21 @@ func TestZoomedStillUsesTheColorsOfTheFrameNotOfThePart(t *testing.T) {
 }
 
 func TestZoomedStillOfASmallFrameKeepsItsShape(t *testing.T) {
-	// A part that is lower than the still gets black bars as a whole frame
-	// does, and the still says where the part is.
+	// A part of a wide frame gets black bars as the whole frame does, and
+	// the still says where the part is. It is enlarged here.
 	frame := picture(640, 84, 640*2, uniform(white))
 	part := region(640, 84, view{true, 320, 42})
 	still, where, ok := sampleRegion(frame, 640*2, 640, 84, part)
 	if !ok {
 		t.Fatal("the sampler refused a part of the frame")
 	}
-	if part != (rect{170, 0, 300, 84}) || where != (rect{0, 42, 300, 84}) {
+	if part != (rect{240, 32, 160, 21}) || where != (rect{0, 64, 300, 39}) {
 		t.Fatalf("the part %+v is at %+v of the still", part, where)
 	}
-	expectPixel(t, still, 150, 41, rgbBlack)
-	expectPixel(t, still, 150, 42, rgbWhite)
-	expectPixel(t, still, 150, 125, rgbWhite)
-	expectPixel(t, still, 150, 126, rgbBlack)
+	expectPixel(t, still, 150, 63, rgbBlack)
+	expectPixel(t, still, 150, 64, rgbWhite)
+	expectPixel(t, still, 150, 102, rgbWhite)
+	expectPixel(t, still, 150, 103, rgbBlack)
 }
 
 func TestStillIsBlackForAPartThatIsNotInTheFrame(t *testing.T) {
@@ -525,7 +649,7 @@ func TestZoomedStillGoesFromTheCaptureToTheCaller(t *testing.T) {
 	if !zoomed.ok || zoomed.width != 1920 || zoomed.height != 1080 {
 		t.Fatalf("the caller got %+v, want a still of a 1920x1080 frame", zoomed)
 	}
-	if zoomed.region != (rect{850, 516, 300, 168}) || zoomed.picture != (rect{0, 0, 300, 168}) {
+	if zoomed.region != (rect{760, 465, 480, 270}) || zoomed.picture != (rect{0, 0, 300, 168}) {
 		t.Fatalf("the still shows %+v at %+v", zoomed.region, zoomed.picture)
 	}
 	still, ok := show(zoomed.id)

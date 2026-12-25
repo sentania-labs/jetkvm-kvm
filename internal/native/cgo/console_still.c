@@ -9,6 +9,10 @@
 
 // At most this many samples in each direction go into one pixel of the still.
 #define CONSOLE_STILL_TAPS 3
+// Up to this reduction in each direction the pixels are area averaged. A
+// pixel of the still then covers at most CONSOLE_STILL_TAPS pixels of the
+// frame in each direction, so this costs no more than the samples.
+#define CONSOLE_STILL_AREA_RATIO 2
 #define CONSOLE_STILL_HD_HEIGHT 720
 #define CONSOLE_STILL_FILL_PERCENT 2
 
@@ -31,19 +35,105 @@ void console_still_region(uint32_t width, uint32_t height, const console_still_v
     region->height = height;
     if (view == NULL || !view->zoom)
         return;
-    uint32_t zoom_w = CONSOLE_STILL_WIDTH * CONSOLE_STILL_ZOOM_RATIO, zoom_h = CONSOLE_STILL_HEIGHT * CONSOLE_STILL_ZOOM_RATIO;
-    if (width > zoom_w)
+    uint32_t zoom_w = width / CONSOLE_STILL_ZOOM_DIVISOR, zoom_h = height / CONSOLE_STILL_ZOOM_DIVISOR;
+    if (zoom_w > 0)
     {
         // The point of the view is the middle, as far as the frame allows.
         uint32_t x = view->x > zoom_w / 2 ? view->x - zoom_w / 2 : 0;
         region->x = x > width - zoom_w ? width - zoom_w : x;
         region->width = zoom_w;
     }
-    if (height > zoom_h)
+    if (zoom_h > 0)
     {
         uint32_t y = view->y > zoom_h / 2 ? view->y - zoom_h / 2 : 0;
         region->y = y > height - zoom_h ? height - zoom_h : y;
         region->height = zoom_h;
+    }
+}
+
+static uint16_t rgb565(int y, int u, int v, bool hd)
+{
+    // BT.709 for HD, BT.601 below, as the encoder signals it.
+    int rv = hd ? 459 : 409, gu = hd ? 55 : 100, gv = hd ? 136 : 208, bu = hd ? 541 : 516;
+    int c = 298 * (y - 16) + 128;
+    u -= 128;
+    v -= 128;
+    uint8_t r = clamp_u8((c + rv * v) >> 8);
+    uint8_t g = clamp_u8((c - gu * u - gv * v) >> 8);
+    uint8_t b = clamp_u8((c + bu * u) >> 8);
+    return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+}
+
+// The byte offsets of the colors of the pixel pair of the pixel x. The last
+// pixel of an odd width has no pair of its own.
+static size_t pair_of(uint32_t x, uint32_t width)
+{
+    uint32_t pair = x / 2;
+    if (pair * 2 + 1 >= width)
+        pair = (width - 2) / 2;
+    return (size_t)pair * 4;
+}
+
+// The pixels of one direction of a part that one pixel of the still covers,
+// and how much of each, in units of 1 / (pixels of the still).
+typedef struct
+{
+    uint32_t first;
+    uint32_t count;
+    uint32_t weight[CONSOLE_STILL_TAPS];
+} console_still_span_t;
+
+// The pixel out of out_size covers [out * part, (out + 1) * part) and the
+// pixel s of the part is [s * out_size, (s + 1) * out_size). The weights sum
+// to part, and part <= CONSOLE_STILL_AREA_RATIO * out_size.
+static console_still_span_t span_of(uint32_t out, uint32_t out_size, uint32_t part)
+{
+    console_still_span_t span = {0};
+    uint32_t begin = out * part, end = begin + part;
+    span.first = begin / out_size;
+    for (uint32_t s = span.first; s * out_size < end && span.count < CONSOLE_STILL_TAPS; s++)
+    {
+        uint32_t from = s * out_size > begin ? s * out_size : begin;
+        uint32_t to = (s + 1) * out_size < end ? (s + 1) * out_size : end;
+        span.weight[span.count++] = to - from;
+    }
+    return span;
+}
+
+// Area averages the part of the frame into the out_w x out_h pixels at out.
+// The caller has checked that the part is in the frame.
+static void sample_area(const uint8_t *yuyv, uint32_t stride, uint32_t width, const console_still_rect_t *part,
+                        uint16_t *out, uint32_t out_w, uint32_t out_h, bool hd)
+{
+    console_still_span_t across[CONSOLE_STILL_WIDTH];
+    for (uint32_t ox = 0; ox < out_w; ox++)
+        across[ox] = span_of(ox, out_w, part->width);
+    uint32_t total = part->width * part->height;
+
+    for (uint32_t oy = 0; oy < out_h; oy++)
+    {
+        console_still_span_t down = span_of(oy, out_h, part->height);
+        uint16_t *line = out + (size_t)oy * CONSOLE_STILL_WIDTH;
+        for (uint32_t ox = 0; ox < out_w; ox++)
+        {
+            const console_still_span_t *span = &across[ox];
+            uint32_t sum_y = 0, sum_u = 0, sum_v = 0;
+            for (uint32_t ty = 0; ty < down.count; ty++)
+            {
+                const uint8_t *row = yuyv + (size_t)(part->y + down.first + ty) * stride;
+                for (uint32_t tx = 0; tx < span->count; tx++)
+                {
+                    uint32_t sx = part->x + span->first + tx;
+                    uint32_t weight = down.weight[ty] * span->weight[tx];
+                    size_t pair = pair_of(sx, width);
+                    sum_y += weight * row[(size_t)sx * 2];
+                    sum_u += weight * row[pair + 1];
+                    sum_v += weight * row[pair + 3];
+                }
+            }
+            line[ox] = rgb565((int)((sum_y + total / 2) / total), (int)((sum_u + total / 2) / total),
+                              (int)((sum_v + total / 2) / total), hd);
+        }
     }
 }
 
@@ -94,10 +184,14 @@ bool console_still_sample_region(const uint8_t *yuyv, size_t size, uint32_t stri
         picture->height = out_h;
     }
 
-    // BT.709 for HD, BT.601 below, as the encoder signals it: by the frame,
-    // not by the part of it.
+    // The colors are by the size of the frame, not of the part of it.
     bool hd = height >= CONSOLE_STILL_HD_HEIGHT;
-    int rv = hd ? 459 : 409, gu = hd ? 55 : 100, gv = hd ? 136 : 208, bu = hd ? 541 : 516;
+
+    if (part_w <= out_w * CONSOLE_STILL_AREA_RATIO && part_h <= out_h * CONSOLE_STILL_AREA_RATIO)
+    {
+        sample_area(yuyv, stride, width, region, out + (size_t)top * CONSOLE_STILL_WIDTH + left, out_w, out_h, hd);
+        return true;
+    }
 
     for (uint32_t oy = 0; oy < out_h; oy++)
     {
@@ -127,22 +221,14 @@ bool console_still_sample_region(const uint8_t *yuyv, size_t size, uint32_t stri
                     if (sx >= part_w)
                         sx = part_w - 1;
                     sx += from_x;
-                    // The last pixel of an odd width has no pair of its own.
-                    uint32_t pair = sx / 2;
-                    if (pair * 2 + 1 >= width)
-                        pair = (width - 2) / 2;
+                    size_t pair = pair_of(sx, width);
                     sum_y += row[(size_t)sx * 2];
-                    sum_u += row[(size_t)pair * 4 + 1];
-                    sum_v += row[(size_t)pair * 4 + 3];
+                    sum_u += row[pair + 1];
+                    sum_v += row[pair + 3];
                 }
             }
             int taps = (int)(taps_x * taps_y);
-            int c = 298 * ((int)sum_y / taps - 16) + 128;
-            int u = (int)sum_u / taps - 128, v = (int)sum_v / taps - 128;
-            uint8_t r = clamp_u8((c + rv * v) >> 8);
-            uint8_t g = clamp_u8((c - gu * u - gv * v) >> 8);
-            uint8_t b = clamp_u8((c + bu * u) >> 8);
-            line[ox] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+            line[ox] = rgb565((int)sum_y / taps, (int)sum_u / taps, (int)sum_v / taps, hd);
         }
     }
     return true;

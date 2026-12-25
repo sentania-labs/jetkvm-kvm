@@ -46,6 +46,7 @@ import "unsafe"
 const (
 	stillWidth  = C.CONSOLE_STILL_WIDTH
 	stillHeight = C.CONSOLE_STILL_HEIGHT
+	zoomDivisor = C.CONSOLE_STILL_ZOOM_DIVISOR
 )
 
 func frame(yuyv []byte) *C.uint8_t {

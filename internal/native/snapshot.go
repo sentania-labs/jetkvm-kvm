@@ -52,6 +52,11 @@ type ConsoleStillRect struct {
 	X, Y, Width, Height int
 }
 
+// ConsoleStillZoomDivisor: a zoomed still shows a part of the frame with the
+// width and the height of the frame divided by this. It is
+// CONSOLE_STILL_ZOOM_DIVISOR of cgo/console_still.h.
+const ConsoleStillZoomDivisor = 4
+
 // ConsoleStillView says what a still is to show: the whole frame, or with
 // Zoom the part of it around the point X, Y of the frame.
 type ConsoleStillView struct {

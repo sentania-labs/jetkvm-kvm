@@ -135,16 +135,14 @@ func (n *consoleNative) UIObjClearState(name, state string) (bool, error) {
 	return true, nil
 }
 
-// consoleZoomSize is the part of a frame that a zoomed still shows.
-const consoleZoomWidth, consoleZoomHeight = 300, 168
-
 // stillOf is what the capture makes of a view of a frame of this size: the
 // part of the frame, moved to lie inside it, and its place in the picture.
 // The frames of these tests have the shape of the picture.
 func stillOf(view native.ConsoleStillView, width, height int) (region, picture native.ConsoleStillRect) {
 	region = native.ConsoleStillRect{Width: width, Height: height}
 	if view.Zoom {
-		region.Width, region.Height = min(width, consoleZoomWidth), min(height, consoleZoomHeight)
+		region.Width = max(width/native.ConsoleStillZoomDivisor, 1)
+		region.Height = max(height/native.ConsoleStillZoomDivisor, 1)
 		region.X = min(max(view.X-region.Width/2, 0), width-region.Width)
 		region.Y = min(max(view.Y-region.Height/2, 0), height-region.Height)
 	}

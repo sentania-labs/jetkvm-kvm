@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/jetkvm/kvm/internal/native"
 )
 
 // A double tap on the picture of the console page zooms in at that place:
@@ -206,21 +208,30 @@ func (c *consolePageState) drag(dx, dy int) {
 	// A move after the double tap for the whole screen: the page stays
 	// zoomed.
 	c.zoomingOut = false
-	if picture, region := c.stillPicture, c.stillRegion; c.stillZoomed && picture.Width > 0 && picture.Height > 0 {
-		// The part stays inside the frame, so a drag at an edge does not
-		// add up.
-		c.zoomX = min(max(c.zoomX-dx*region.Width/picture.Width, region.Width/2), c.stillWidth-region.Width+region.Width/2)
-		c.zoomY = min(max(c.zoomY-dy*region.Height/picture.Height, region.Height/2), c.stillHeight-region.Height+region.Height/2)
-	} else {
-		// The first zoomed still is not there yet. It will show one pixel
-		// of the frame for each of the picture, and the capture moves the
-		// part to lie inside the frame.
-		c.zoomX = min(max(c.zoomX-dx, 0), max(c.stillWidth-1, 0))
-		c.zoomY = min(max(c.zoomY-dy, 0), max(c.stillHeight-1, 0))
+	picture, width, height := c.stillPicture, c.stillRegion.Width, c.stillRegion.Height
+	if !c.stillZoomed {
+		// The first zoomed still is not there yet. The still that is up is
+		// of the whole screen: the part will be that much of it, in the
+		// same place of the picture.
+		width = max(width/native.ConsoleStillZoomDivisor, 1)
+		height = max(height/native.ConsoleStillZoomDivisor, 1)
+	}
+	if picture.Width > 0 && picture.Height > 0 {
+		c.zoomX = movedZoom(c.zoomX, dx*width/picture.Width, width, c.stillWidth)
+		c.zoomY = movedZoom(c.zoomY, dy*height/picture.Height, height, c.stillHeight)
 	}
 	c.zoomSeq++
 	consoleLogger.Debug().Uint64("showing", c.showing).Int("x", c.zoomX).Int("y", c.zoomY).Msg("drag: the zoomed part moves")
 	c.zoomStillLocked(c.now())
+}
+
+// movedZoom moves the middle of a part of size pixels, in a frame of frame
+// pixels, against a finger that moved by by pixels of the frame. The part
+// stays inside the frame before and after, so a drag at an edge does not add
+// up, and one from a tap at an edge starts at the part that is shown there.
+func movedZoom(middle, by, size, frame int) int {
+	low, high := size/2, frame-size+size/2
+	return min(max(min(max(middle, low), high)-by, low), high)
 }
 
 // zoomCentreLocked: the page is at the part of the screen that is up.

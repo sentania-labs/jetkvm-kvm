@@ -12,9 +12,9 @@
 #define CONSOLE_STILL_HEIGHT 168
 #define CONSOLE_STILL_PIXELS (CONSOLE_STILL_WIDTH * CONSOLE_STILL_HEIGHT)
 
-// The zoomed still shows a part of the frame: CONSOLE_STILL_ZOOM_RATIO
-// pixels of the frame in each direction for one pixel of the still.
-#define CONSOLE_STILL_ZOOM_RATIO 1
+// The zoomed still shows a part of the frame: its width and its height, each
+// divided by this. native.ConsoleStillZoomDivisor in Go is the same number.
+#define CONSOLE_STILL_ZOOM_DIVISOR 4
 
 #define CONSOLE_STILL_OK 0
 #define CONSOLE_STILL_NO_FRAME -1
@@ -56,17 +56,20 @@ bool console_still_sample(const uint8_t *yuyv, size_t size, uint32_t stride, uin
 /**
  * @brief The part of a frame that a view shows
  *
- * The whole frame, or for a zoomed view CONSOLE_STILL_ZOOM_RATIO frame
- * pixels for each pixel of the still around the point of the view, moved
- * to lie inside the frame. A frame that is smaller than that in a direction
- * is shown whole in that direction.
+ * The whole frame, or for a zoomed view the part around the point of the
+ * view whose width and height are those of the frame divided by
+ * CONSOLE_STILL_ZOOM_DIVISOR, moved to lie inside the frame. A frame that
+ * is too small to divide in a direction is shown whole in that direction.
  */
 void console_still_region(uint32_t width, uint32_t height, const console_still_view_t *view, console_still_rect_t *region);
 
 /**
  * @brief Sample a part of a YUYV frame to the still
  *
- * As console_still_sample, for the pixels of region only. Only rows of
+ * As console_still_sample, for the pixels of region only. A part that is at
+ * most twice as large as its place in the still, or smaller than it, is
+ * area averaged: each pixel of the still is the mean of the pixels of the
+ * part that it covers, each by how much of it is covered. Only rows of
  * region are read, and of them the pixels of region and the color of the
  * pixel pair that a pixel at its edge belongs to.
  *
