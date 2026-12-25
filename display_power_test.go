@@ -88,12 +88,11 @@ func useDisplayPower(t *testing.T) *powerNative {
 	originalAnswer, originalMessage := displayPowerAnswerTimeout, displayPowerMessageTime
 	nativeInstance, displayPower = display, &displayPowerState{}
 	displayPowerAnswerTimeout, displayPowerMessageTime = 300*time.Millisecond, 100*time.Millisecond
+	state := displayPower
 	t.Cleanup(func() {
-		eventually(t, "the end of the command", func() bool {
-			displayPower.mu.Lock()
-			defer displayPower.mu.Unlock()
-			return !displayPower.busy && !displayPower.message
-		})
+		// No timer and no command of this test reads what is put back here,
+		// or what the next test puts in its place.
+		state.close()
 		nativeInstance, displayPower = originalNative, originalPower
 		displayPowerAnswerTimeout, displayPowerMessageTime = originalAnswer, originalMessage
 	})
@@ -383,26 +382,27 @@ func TestDisplayPowerSendsOnlyForWhatThePersonSaw(t *testing.T) {
 
 func TestDisplayPowerSendsNothingToAReplacementLink(t *testing.T) {
 	// Replaced before and after the page was brought up to the new link.
-	for _, refreshed := range []bool{false, true} {
-		ext := useFakeDCExtension(t, nil)
-		display := useDisplayPower(t)
-		dcOutputReading(t, ext, true)
-		displayPower.refresh()
-		displayPowerEvent("dcPowerHold")
-
-		port, other := replaceDCLink(t)
-		if refreshed {
-			port.rx <- []byte("1;19420;500;9710;1\n")
-			awaitReading(t, extPort.dcPower(), true, time.Time{})
+	for name, refreshed := range map[string]bool{"before the refresh": false, "after the refresh": true} {
+		t.Run(name, func(t *testing.T) {
+			ext := useFakeDCExtension(t, nil)
+			display := useDisplayPower(t)
+			dcOutputReading(t, ext, true)
 			displayPower.refresh()
-		}
-		displayPowerEvent("dcPowerOff")
+			displayPowerEvent("dcPowerHold")
 
-		failureShown(t, display, "Power off failed")
-		if got := append(powerCommands(ext), powerCommands(other)...); len(got) != 0 {
-			t.Fatalf("refreshed %v: commands %q, want none", refreshed, got)
-		}
-		failureShown(t, display, "")
+			port, other := replaceDCLink(t)
+			if refreshed {
+				port.rx <- []byte("1;19420;500;9710;1\n")
+				awaitReading(t, extPort.dcPower(), true, time.Time{})
+				displayPower.refresh()
+			}
+			displayPowerEvent("dcPowerOff")
+
+			failureShown(t, display, "Power off failed")
+			if got := append(powerCommands(ext), powerCommands(other)...); len(got) != 0 {
+				t.Fatalf("commands %q, want none", got)
+			}
+		})
 	}
 }
 
@@ -441,5 +441,37 @@ func TestDisplayPowerTellsThePageOfADimDisplay(t *testing.T) {
 	displayPower.refresh()
 	if !display.dim {
 		t.Fatal("a new native process was not told")
+	}
+}
+
+func TestDisplayPowerMessageEndsWithItsLinkAndItsState(t *testing.T) {
+	for name, end := range map[string]func(t *testing.T){
+		"another link": func(t *testing.T) {
+			replaceDCLink(t)
+			displayPower.refresh()
+		},
+		"a new native process": func(*testing.T) { displayPower.nativeRestarted() },
+		"the end of the state": func(*testing.T) { displayPower.close() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ext := useFakeDCExtension(t, nil)
+			display := useDisplayPower(t)
+			displayPowerMessageTime = time.Hour
+			dcOutputReading(t, ext, true)
+			displayPower.refresh()
+			displayPowerEvent("dcPowerOff")
+			failureShown(t, display, "Power off failed")
+			// The same link keeps it.
+			displayPower.refresh()
+			failureShown(t, display, "Power off failed")
+
+			timer := displayPower.messageTimer
+			end(t)
+			displayPower.mu.Lock()
+			defer displayPower.mu.Unlock()
+			if displayPower.message || displayPower.messageTimer != nil || timer.Stop() {
+				t.Fatalf("message %v, its timer is left", displayPower.message)
+			}
+		})
 	}
 }

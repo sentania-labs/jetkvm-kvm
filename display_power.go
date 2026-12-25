@@ -57,9 +57,17 @@ type displayPowerState struct {
 	armed *displayPowerArm
 	// busy: a command is on its way and its answer is not in.
 	busy bool
-	// message: the page says why the last command did not work.
-	message    bool
-	generation uint64
+	// message: the page says why the last command did not work. messageLink
+	// is the link in use when it began to, and messageTimer ends it.
+	message      bool
+	messageLink  *dcPowerLink
+	messageTimer *time.Timer
+	generation   uint64
+
+	// sending counts the commands on their way. closed: nothing that was
+	// started before does anything any more.
+	sending sync.WaitGroup
+	closed  bool
 
 	// dim: the display is not fully lit. dimShown is what the native
 	// process was told, nil when nothing.
@@ -118,6 +126,12 @@ func (p *displayPowerState) refreshLocked() {
 	if link != p.link {
 		p.link = link
 		p.armed = nil
+	}
+	// A message about another link has had its day.
+	if p.message && link != p.messageLink {
+		p.stopMessageLocked()
+		showDisplayPowerMessage("")
+		p.leaveIfHiddenLocked()
 	}
 	if view == p.shown {
 		return
@@ -214,8 +228,28 @@ func (p *displayPowerState) nativeRestarted() {
 	p.shown = displayPowerUnsent
 	p.dimShown = nil
 	p.armed = nil
+	p.stopMessageLocked()
+}
+
+// stopMessageLocked forgets the message and stops its timer. A timer that has
+// fired already finds another generation and does nothing.
+func (p *displayPowerState) stopMessageLocked() {
+	if p.messageTimer != nil {
+		p.messageTimer.Stop()
+		p.messageTimer = nil
+	}
 	p.message = false
 	p.generation++
+}
+
+// close ends what the state has under way: it returns when no timer and no
+// command of it will look at the link or the display again.
+func (p *displayPowerState) close() {
+	p.mu.Lock()
+	p.closed = true
+	p.stopMessageLocked()
+	p.mu.Unlock()
+	p.sending.Wait()
 }
 
 // hold notes what the person sees as a hold begins.
@@ -261,10 +295,12 @@ func (p *displayPowerState) confirm(on bool) {
 	}
 
 	p.busy = true
+	p.sending.Add(1)
 	go p.send(armed.link, on)
 }
 
 func (p *displayPowerState) send(link *dcPowerLink, on bool) {
+	defer p.sending.Done()
 	displayLogger.Info().Bool("enabled", on).Msg("Setting DC power state from the display")
 	asked := time.Now()
 	// As the web UI's control sends it, with the same refusals, but to the
@@ -277,6 +313,9 @@ func (p *displayPowerState) send(link *dcPowerLink, on bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.busy = false
+	if p.closed {
+		return
+	}
 
 	if err == nil {
 		leaveDisplayPowerPage()
@@ -297,11 +336,12 @@ func (p *displayPowerState) failLocked(on bool, err error) {
 	if errors.Is(err, errDisplayPowerNoAnswer) {
 		text = displayPowerSilent
 	}
+	p.stopMessageLocked()
 	p.message = true
-	p.generation++
+	p.messageLink = extPort.dcPower()
 	generation := p.generation
 	showDisplayPowerMessage(text)
-	time.AfterFunc(displayPowerMessageTime, func() { p.endMessage(generation) })
+	p.messageTimer = time.AfterFunc(displayPowerMessageTime, func() { p.endMessage(generation) })
 }
 
 func (p *displayPowerState) endMessage(generation uint64) {
@@ -310,7 +350,7 @@ func (p *displayPowerState) endMessage(generation uint64) {
 	if generation != p.generation {
 		return
 	}
-	p.message = false
+	p.stopMessageLocked()
 	showDisplayPowerMessage("")
 	p.refreshLocked()
 	p.leaveIfHiddenLocked()
