@@ -3,9 +3,11 @@ package kvm
 import (
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -17,13 +19,17 @@ import (
 
 var dcHistoryTestStart = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC).UnixMilli()
 
+// dcHistoryTestPath is the file of the last history that a test made.
+var dcHistoryTestPath string
+
 // useDCHistory gives the KVM an empty history. Its clock stands still until
 // the test moves it, in milliseconds.
 func useDCHistory(t *testing.T) (*dchistory.Recorder, *atomic.Int64) {
 	t.Helper()
 	var elapsed atomic.Int64
+	dcHistoryTestPath = filepath.Join(t.TempDir(), "history")
 	recorder := dchistory.New(dchistory.Options{
-		Path:   filepath.Join(t.TempDir(), "history"),
+		Path:   dcHistoryTestPath,
 		Clock:  func() (int64, int64) { return dcHistoryTestStart + elapsed.Load(), elapsed.Load() },
 		Synced: func() bool { return true },
 		Logger: serialLogger,
@@ -191,6 +197,41 @@ func TestEarliestClock(t *testing.T) {
 	for built, want := range map[string]int64{"": fallback, "x": fallback, "5": fallback, "1780000000": 1780000000} {
 		if got := earliestClock(built).Unix(); got != want {
 			t.Errorf("built %q: %d, want %d", built, got, want)
+		}
+	}
+}
+
+// Nothing from before a factory reset may come back in the seconds until the
+// reboot, by a query or by the recorder.
+func TestFactoryResetEndsTheDCHistory(t *testing.T) {
+	previous := factoryResetPaths
+	t.Cleanup(func() { factoryResetPaths = previous })
+
+	for _, flushed := range []bool{false, true} {
+		recorder, elapsed := useDCHistory(t)
+		useFakeDCExtension(t, func(x *fakeDCExtension) { x.updatable, x.answersVersion = false, false })
+		path := dcHistoryTestPath
+		factoryResetPaths = []string{path}
+		for range 10 {
+			recordDCHistory(true, 1, 20000, 5000, 100_000)
+			elapsed.Add(1000)
+		}
+		if flushed {
+			recorder.Flush()
+		}
+		if errs := removeUserData(); len(errs) > 0 {
+			t.Fatal(errs)
+		}
+		recordDCHistory(true, 1, 20000, 5000, 100_000)
+		history, err := rpcGetDCPowerHistory(0, dchistory.ResolutionBucket, 0, "")
+		if err != nil || len(history.Rows) != 0 {
+			t.Fatalf("after the reset: %v, %+v", err, history)
+		}
+		// A query and a tick that began before the reset.
+		_, _ = recorder.Query(dchistory.Query{Resolution: dchistory.ResolutionBucket, MaxRows: 1})
+		recorder.Close()
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the file is there after the reset (flushed before: %v): %v", flushed, err)
 		}
 	}
 }

@@ -837,6 +837,21 @@ var factoryResetPaths = []string{
 	osServicesKeyPath,
 }
 
+func removeUserData() []error {
+	var errs []error
+	if err := discardDCHistory(); err != nil {
+		logger.Warn().Err(err).Msg("failed to remove the DC power history during factory reset")
+		errs = append(errs, err)
+	}
+	for _, path := range factoryResetPaths {
+		if err := os.RemoveAll(path); err != nil {
+			logger.Warn().Err(err).Str("path", path).Msg("failed to remove path during factory reset")
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}
+
 func rpcFactoryReset() error {
 	logger.Info().Msg("Factory reset initiated, removing all user data")
 
@@ -860,14 +875,7 @@ func rpcFactoryReset() error {
 		logger.Warn().Err(err).Msg("failed to log out of netbird during factory reset")
 	}
 
-	var errs []error
-	for _, path := range factoryResetPaths {
-		if err := os.RemoveAll(path); err != nil {
-			logger.Warn().Err(err).Str("path", path).Msg("failed to remove path during factory reset")
-			errs = append(errs, err)
-		}
-	}
-
+	errs := removeUserData()
 	if len(errs) > 0 {
 		logger.Warn().Int("errors", len(errs)).Msg("factory reset completed with errors, rebooting anyway")
 	} else {

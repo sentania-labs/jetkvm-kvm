@@ -53,6 +53,15 @@ func closeDCHistory() {
 	}
 }
 
+// discardDCHistory deletes the history and ends the recording, so that nothing
+// from before a factory reset is written after it.
+func discardDCHistory() error {
+	if recorder := dcHistory.Swap(nil); recorder != nil {
+		return recorder.Discard()
+	}
+	return nil
+}
+
 // recordDCHistory runs on the serial reader, for each reading.
 func recordDCHistory(on bool, restoreState int, milliVolts, milliAmps, milliWatts float64) {
 	if recorder := dcHistory.Load(); recorder != nil {
