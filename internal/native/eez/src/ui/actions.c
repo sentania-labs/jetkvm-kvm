@@ -4,6 +4,7 @@
 #include <string.h>
 #include "ui.h"
 #include "vars.h"
+#include "power_hold.h"
 
 int handle_gesture_screen_switch(lv_event_t *e, lv_dir_t direction, int screenId) {
     lv_event_code_t event_code = lv_event_get_code(e);
@@ -54,6 +55,11 @@ void action_switch_to_dhcpc(lv_event_t *e) {
 
 void action_switch_to_reboot(lv_event_t *e) {
     loadScreen(SCREEN_ID_REBOOT_SCREEN);
+}
+
+void action_switch_to_power(lv_event_t *e) {
+    lv_label_set_text(objects.power_label, "Press and hold for\n5 seconds");
+    loadScreen(SCREEN_ID_POWER_SCREEN);
 }
 
 void action_switch_to_local_access(lv_event_t *e) {
@@ -220,6 +226,49 @@ void action_reboot(lv_event_t * e) {
     };
     
     handle_hold_action(e, &config);
+}
+
+static power_hold_t power_hold;
+
+// The hold of action_reboot, for the power of the computer. The app writes
+// "Hold to power off" or "Hold to power on" on the button and may change it
+// at any time; power_hold_step gives the hold up when it does.
+void action_power(lv_event_t * e) {
+    const char *default_text = "Press and hold for\n5 seconds";
+    power_hold_event_t event;
+    switch (lv_event_get_code(e)) {
+    case LV_EVENT_PRESSED:
+        event = POWER_HOLD_PRESSED;
+        break;
+    case LV_EVENT_PRESSING:
+        event = POWER_HOLD_PRESSING;
+        break;
+    default:
+        event = POWER_HOLD_ENDED;
+        break;
+    }
+    bool power_on = strcmp(lv_label_get_text(objects.power_button_label), "Hold to power on") == 0;
+    bool page_up = lv_screen_active() == objects.power_screen;
+
+    int seconds = 0;
+    switch (power_hold_step(&power_hold, event, power_on, page_up, lv_tick_get(), REBOOT_HOLD_TIME * 1000, &seconds)) {
+    case POWER_HOLD_COUNT: {
+        char buf[100];
+        snprintf(buf, sizeof(buf), "Press and hold for\n%d seconds", seconds);
+        lv_label_set_text(objects.power_label, buf);
+        break;
+    }
+    case POWER_HOLD_SEND:
+        // The app says what comes of it.
+        lv_label_set_text(objects.power_label, default_text);
+        ui_call_rpc_handler(power_hold.power_on ? "dcPowerOn" : "dcPowerOff", NULL);
+        break;
+    case POWER_HOLD_RESET:
+        lv_label_set_text(objects.power_label, default_text);
+        break;
+    case POWER_HOLD_NOTHING:
+        break;
+    }
 }
 
 void action_local_access_on(lv_event_t * e) {

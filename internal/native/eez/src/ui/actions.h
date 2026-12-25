@@ -29,6 +29,8 @@ extern void action_switch_to_dhcpc(lv_event_t * e);
 extern void action_switch_to_local_access(lv_event_t * e);
 extern void action_local_access_on(lv_event_t * e);
 extern void action_console_screen_gesture(lv_event_t * e);
+extern void action_switch_to_power(lv_event_t * e);
+extern void action_power(lv_event_t * e);
 
 
 #ifdef __cplusplus

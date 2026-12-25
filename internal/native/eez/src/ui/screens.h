@@ -22,6 +22,7 @@ typedef struct _objects_t {
     lv_obj_t *switch_dhcp_client_screen;
     lv_obj_t *local_access_screen;
     lv_obj_t *console_screen;
+    lv_obj_t *power_screen;
     lv_obj_t *boot_logo;
     lv_obj_t *boot_screen_version;
     lv_obj_t *no_network_header_container;
@@ -58,6 +59,8 @@ typedef struct _objects_t {
     lv_obj_t *menu_btn_advanced_developer_mode;
     lv_obj_t *menu_btn_advanced_usb_emulation;
     lv_obj_t *menu_btn_advanced_reboot;
+    lv_obj_t *menu_btn_advanced_power;
+    lv_obj_t *menu_btn_advanced_power_label;
     lv_obj_t *menu_btn_dhcp_client;
     lv_obj_t *menu_btn_advanced_reset_config;
     lv_obj_t *menu_header_container_2;
@@ -127,6 +130,14 @@ typedef struct _objects_t {
     lv_obj_t *console_message_text;
     lv_obj_t *console_footer;
     lv_obj_t *console_resolution;
+    lv_obj_t *power_header;
+    lv_obj_t *power_header_label;
+    lv_obj_t *power_container;
+    lv_obj_t *power_label_container;
+    lv_obj_t *power_label;
+    lv_obj_t *power_button_container;
+    lv_obj_t *power_button;
+    lv_obj_t *power_button_label;
 } objects_t;
 
 extern objects_t objects;
@@ -146,6 +157,7 @@ enum ScreensEnum {
     SCREEN_ID_SWITCH_DHCP_CLIENT_SCREEN = 12,
     SCREEN_ID_LOCAL_ACCESS_SCREEN = 13,
     SCREEN_ID_CONSOLE_SCREEN = 14,
+    SCREEN_ID_POWER_SCREEN = 15,
 };
 
 void create_screen_boot_screen();
@@ -189,6 +201,9 @@ void tick_screen_local_access_screen();
 
 void create_screen_console_screen();
 void tick_screen_console_screen();
+
+void create_screen_power_screen();
+void tick_screen_power_screen();
 
 void tick_screen_by_id(enum ScreensEnum screenId);
 void tick_screen(int screen_index);
