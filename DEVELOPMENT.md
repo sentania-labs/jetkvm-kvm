@@ -392,7 +392,10 @@ On a device that is in use, keep `JETKVM_DEVICE_SSH=0` and leave
 `BASELINE_BINARY_PATH` unset, also for a spec that only reads. The global
 teardown resets the configuration of a device with a shell, and the global setup
 does when `BASELINE_BINARY_PATH` is set. `ui/e2e/enrollment-by-address.spec.ts`
-can then run on it: it undoes only what it did itself.
+can then run on it: it undoes only what it did itself. The same goes for
+`ui/e2e/enrollment-lifetime.spec.ts`, which does nothing until
+`JETKVM_ENROLLMENT_CLOUD_HOST` names an address of the test runner, and reboots
+the device only with `JETKVM_ALLOW_REBOOT=1`.
 
 `--no-deps` prevents excluded dependency projects from being added back to the
 selection. Choose exclusions for the available equipment and capabilities.
