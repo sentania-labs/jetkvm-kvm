@@ -835,6 +835,8 @@ func TestDCReadingsAndRepliesShareThePort(t *testing.T) {
 	ext := useFakeDCExtension(t, func(x *fakeDCExtension) {
 		x.fragment = true
 		x.lateDuplicates = true
+		// Long enough for readings to arrive in between on a busy machine.
+		x.dataDelay = 500 * time.Microsecond
 	})
 	probeDCExtension(t, ext)
 	image := dcFirmwareImage(20000)
@@ -859,7 +861,12 @@ func TestDCReadingsAndRepliesShareThePort(t *testing.T) {
 
 	startDCFirmwareUpdate(t, image)
 	seen := map[float64]bool{}
-	for dcFirmwareState(t).Update.Phase == dcFirmwarePhaseSending || dcFirmwareState(t).Update.Phase == dcFirmwarePhaseChecking {
+	for {
+		// One read for each decision: the phase changes between two reads.
+		phase := dcFirmwareState(t).Update.Phase
+		if phase != dcFirmwarePhaseSending && phase != dcFirmwarePhaseChecking {
+			break
+		}
 		seen[getDCState().Current] = true
 		time.Sleep(100 * time.Microsecond)
 	}
