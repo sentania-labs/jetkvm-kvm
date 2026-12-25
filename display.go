@@ -240,6 +240,7 @@ func updateStaticContents() {
 func configureDisplayOnNativeRestart() {
 	displayLogger.Info().Msg("native restarted, configuring display")
 	consolePage.nativeRestarted()
+	displayPower.nativeRestarted()
 	updateStaticContents()
 	requestDisplayUpdate(true, "native_restart")
 }
@@ -372,6 +373,7 @@ func initDisplay() {
 		displayLogger.Info().Msg("display inited")
 		applyConsolePageConfig()
 		startBacklight()
+		startDisplayPower()
 		requestDisplayUpdate(true, "init_display")
 	}()
 }
