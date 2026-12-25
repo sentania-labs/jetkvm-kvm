@@ -137,6 +137,7 @@ export function createDeviceState() {
         maxSize: 409600,
         update: null,
       },
+      getDCExtensionValues: { support: "unsupported", values: null },
       getDCPowerState: {
         isOn: false,
         voltage: 0,

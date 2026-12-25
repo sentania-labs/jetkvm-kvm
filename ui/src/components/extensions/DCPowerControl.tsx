@@ -2,8 +2,9 @@ import { PowerIcon } from "@phosphor-icons/react/Power";
 import { useCallback, useEffect, useState } from "react";
 
 import { JsonRpcResponse, useJsonRpc } from "@/hooks/useJsonRpc";
-import { DCFirmwareState } from "@/utils/dcFirmware";
+import { DCFirmwareState, isUpdateRunning } from "@/utils/dcFirmware";
 import { Button } from "@components/Button";
+import { DCExtensionValues } from "@components/extensions/DCExtensionValues";
 import { DCFirmwareUpdate } from "@components/extensions/DCFirmwareUpdate";
 import { InlineError } from "@components/InlineError";
 import LoadingSpinner from "@components/LoadingSpinner";
@@ -162,6 +163,7 @@ export function DCPowerControl() {
         </SettingsSection>
       )}
       {firmware && <DCFirmwareUpdate firmware={firmware} refresh={getDCFirmwareState} />}
+      <DCExtensionValues updating={isUpdateRunning(firmware?.update)} />
     </div>
   );
 }

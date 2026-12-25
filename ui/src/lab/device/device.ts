@@ -134,6 +134,23 @@ export function createLabDevice(scenario: string) {
     setVideoSleepMode: ({ duration }) => merge("getVideoSleepMode", { duration }),
     setDCPowerState: ({ enabled }) => merge("getDCPowerState", { isOn: enabled }),
     setDCRestoreState: ({ state: restoreState }) => merge("getDCPowerState", { restoreState }),
+    clearDCExtensionValues: () => {
+      const { values: measured } = values.getDCExtensionValues as { values: Params };
+      merge("getDCExtensionValues", {
+        values: {
+          ...measured,
+          minVoltage: null,
+          maxVoltage: null,
+          maxCurrent: null,
+          maxCurrentIsLimit: false,
+          sags: 0,
+          sagNow: false,
+          lastSagAt: null,
+          energyWh: 0,
+          energySeconds: 0,
+        },
+      });
+    },
     uploadDCFirmwareChunk: ({ offset, data }) => {
       dcFirmwareBytes = Number(offset) + atob(String(data)).length;
       return dcFirmwareBytes;

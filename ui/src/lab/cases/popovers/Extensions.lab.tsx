@@ -77,6 +77,26 @@ export default function ExtensionsLab() {
         <ExtensionPopover />
       </Case>
 
+      <Case title="DC power: measured values" scenario="dc-values">
+        <ExtensionPopover />
+      </Case>
+
+      <Case title="DC power: sag, no load, failed install" scenario="dc-values-attention">
+        <ExtensionPopover />
+      </Case>
+
+      <Case title="DC power: nothing measured yet" scenario="dc-values-new">
+        <ExtensionPopover />
+      </Case>
+
+      <Case
+        title="DC power: clear the measured values"
+        scenario="dc-values"
+        play={root => click(root, m.dc_values_clear())}
+      >
+        <ExtensionPopover />
+      </Case>
+
       <Case title="Serial console" scenario="serial-console">
         <ExtensionPopover />
       </Case>

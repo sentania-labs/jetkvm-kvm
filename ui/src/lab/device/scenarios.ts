@@ -38,6 +38,44 @@ const dcFirmwareUpdate = (state: DeviceState, update: object, version = "0.3.0")
   });
 };
 
+const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+
+const dcValues = (state: DeviceState, patch: object = {}) => {
+  extension(state, "dc-power", "getDCPowerState", { isOn: true, voltage: 12.1, current: 1.6 });
+  merge(state, "getDCFirmwareState", { version: "0.4.0-dev202612250350" });
+  state.values.getDCExtensionValues = {
+    support: "supported",
+    values: {
+      readAt: minutesAgo(0),
+      minVoltage: 11.8,
+      maxVoltage: 12.4,
+      maxCurrent: 2.148,
+      maxCurrentIsLimit: false,
+      sags: 3,
+      sagNow: false,
+      lastSagAt: minutesAgo(190),
+      energyWh: 1234.567,
+      energySeconds: 273_600,
+      lastPowerOn: { result: "confirmed", current: 0.85, at: minutesAgo(65) },
+      unconfirmedPowerOnAt: null,
+      starts: 12,
+      coldStarts: 9,
+      uptimeSeconds: 7200,
+      recentStarts: [
+        { number: 12, kind: "jump", ranSeconds: 93_600, at: minutesAgo(120) },
+        { number: 11, kind: "power", ranSeconds: 600, at: minutesAgo(1680) },
+        { number: 10, kind: "watchdog", ranSeconds: 45, at: null },
+        { number: 9, kind: "power", ranSeconds: null, at: null },
+      ],
+      lastInstall: { result: "jump", starts: 0 },
+      sagPercent: 90,
+      loadThreshold: 0.03,
+      loadSeconds: 5,
+      ...patch,
+    },
+  };
+};
+
 const wireguardKeys = [
   "7wC+wmmuhMq84y/W3caos4LeN4Fa0KxjxMerW5o4wGU=",
   "CjK/fQF8mnH7CUC/7YHHwDfAIp/ph5f6hITOYYGhfvg=",
@@ -406,6 +444,31 @@ export const scenarios: Record<string, (state: DeviceState) => void> = {
       phase: "failed",
       bytesSent: 96000,
       error: "the extension stopped answering at byte 96000 of 262144",
+    }),
+  "dc-values": state => dcValues(state),
+  "dc-values-attention": state =>
+    dcValues(state, {
+      maxCurrent: 15.999,
+      maxCurrentIsLimit: true,
+      sagNow: true,
+      lastPowerOn: { result: "unconfirmed", current: 0.012, at: minutesAgo(3) },
+      unconfirmedPowerOnAt: minutesAgo(3),
+      lastInstall: { result: "failed", starts: 0 },
+    }),
+  "dc-values-new": state =>
+    dcValues(state, {
+      minVoltage: null,
+      maxVoltage: null,
+      maxCurrent: null,
+      sags: 0,
+      lastSagAt: null,
+      energyWh: 0,
+      energySeconds: 12,
+      lastPowerOn: null,
+      starts: 1,
+      coldStarts: 1,
+      recentStarts: [{ number: 1, kind: "power", ranSeconds: null, at: minutesAgo(1) }],
+      lastInstall: { result: "none", starts: 0 },
     }),
   "serial-console": state => extension(state, "serial-console"),
   "serial-buttons": state =>
