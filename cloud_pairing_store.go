@@ -139,9 +139,12 @@ func (change *cloudPairingChange) save() error {
 		return fmt.Errorf("failed to encode config: %w", err)
 	}
 	data = append(data, '\n')
-	currentCA, mergedCA, addCA, err := extraCAFileWith(change.ca)
-	if err != nil {
-		return err
+	var currentCA, mergedCA []byte
+	addCA := false
+	if change.ca != nil {
+		if currentCA, mergedCA, addCA, err = extraCAFileWith(change.ca); err != nil {
+			return err
+		}
 	}
 
 	if change.operation.ctx.Err() != nil {

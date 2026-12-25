@@ -195,3 +195,16 @@ func TestCloudPairingCallerGoneDuringTheSave(t *testing.T) {
 	// The enrollment does not end with the caller either.
 	waitForPoll(t, h.cloud)
 }
+
+// Without a CA the pairing has nothing to do with the extra CA file, whatever is there.
+func TestCloudPairingWithoutACAIgnoresTheFile(t *testing.T) {
+	h := setupPairingTest(t, "noPassword")
+	if err := os.Symlink("elsewhere", extraCAPath); err != nil {
+		t.Fatal(err)
+	}
+	pairedCloudTransport.Store(transportWithRoots(certPool(h.ca.cert)))
+	h.expectPaired(h.complete(with(h.startProof(), map[string]any{"extraCaPem": nil})))
+	if target, err := os.Readlink(extraCAPath); err != nil || target != "elsewhere" {
+		t.Fatalf("the file is %q, %v", target, err)
+	}
+}
