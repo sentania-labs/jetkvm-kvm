@@ -90,7 +90,7 @@ func TestConsolePageWakesTheScreenWhenAPersonTouchesIt(t *testing.T) {
 	w.expectActions(1)
 	w.expectCounts(2, 0, 0)
 
-	// The touch is on the page when the page is still up a moment later.
+	// A tap wakes the screen when no second tap follows it.
 	w.touch()
 	w.expectActions(1)
 	w.advance(consoleTapSettle)
