@@ -3,7 +3,6 @@ package dchistory
 import (
 	"errors"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 )
@@ -50,7 +49,7 @@ type Page struct {
 	To         int64  `json:"to"`
 	Rows       []Row  `json:"rows"`
 	More       bool   `json:"more"`
-	// Missed tells that rows after the cursor are gone.
+	// Missed tells that rows after the cursor are gone, or may be.
 	Missed bool   `json:"missed"`
 	Cursor string `json:"cursor"`
 	// ClockSet is false while the KVM does not know the time.
@@ -60,12 +59,11 @@ type Page struct {
 // cursor is a position in the rows of one resolution.
 type cursor struct {
 	resolution string
-	// epoch is that of the recorder, for rows in memory.
-	epoch uint64
-	// next is the sequence number to go on from, and last the time of the
-	// row before it, or 0. For rows on the disk, last also proves that the
-	// file is still the one the cursor was made for.
+	// next is the sequence number to go on from. run and last are the run and
+	// the time of the row before it, or 0. They show whether next still
+	// counts the same rows.
 	next uint64
+	run  uint64
 	last int64
 	// Rows before the sequence number filterEnd, which are those that the
 	// first query found, are left out when they are older than since. Later
@@ -76,7 +74,7 @@ type cursor struct {
 }
 
 func (c cursor) String() string {
-	return fmt.Sprintf("%s.%d.%d.%d.%d.%d", c.resolution, c.epoch, c.next, c.last, c.filterEnd, c.since)
+	return fmt.Sprintf("%s.%d.%d.%d.%d.%d", c.resolution, c.run, c.next, c.last, c.filterEnd, c.since)
 }
 
 func parseCursor(text string) (c cursor, err error) {
@@ -86,7 +84,7 @@ func parseCursor(text string) (c cursor, err error) {
 		return c, bad
 	}
 	c.resolution = parts[0]
-	for i, to := range map[int]*uint64{1: &c.epoch, 2: &c.next, 4: &c.filterEnd} {
+	for i, to := range map[int]*uint64{1: &c.run, 2: &c.next, 4: &c.filterEnd} {
 		if *to, err = strconv.ParseUint(parts[i], 10, 63); err != nil {
 			return c, bad
 		}
@@ -134,39 +132,17 @@ func (r *Recorder) Query(q Query) (*Page, error) {
 	}
 	if q.Resolution == ResolutionAuto {
 		q.Resolution = ResolutionBucket
-		if clockSet && q.Since > 0 && now-q.Since <= RecentRows*1000 {
+		if clockSet && q.Since > 0 && now-q.Since <= RecentAge.Milliseconds() {
 			q.Resolution = ResolutionSecond
 		}
 	}
 
 	page := &Page{Resolution: q.Resolution, Rows: []Row{}, ClockSet: clockSet}
 	if q.Resolution == ResolutionSecond {
-		r.queryRecent(page, at, q.Since, limit)
+		r.queryRecent(page, at, q.Since, limit, now)
 		return page, nil
 	}
 	return page, r.store.query(page, at, q.Since, limit, now, clockSet)
-}
-
-// position is where a query starts: at the cursor when it fits the rows from
-// oldest to next, else at the time that the cursor or the query names.
-func position(at *cursor, fits bool, resolution string, oldest, next uint64, since int64) (c cursor, missed bool) {
-	switch {
-	case at == nil:
-		return cursor{resolution: resolution, next: oldest, filterEnd: next, since: since}, false
-	case !fits:
-		// The rows that the cursor counted are gone. Go on after the time of
-		// the last one that the client got.
-		c = cursor{resolution: resolution, next: oldest, last: at.last, filterEnd: next, since: at.since}
-		if at.last > 0 {
-			c.since = at.last + 1
-		}
-		return c, true
-	case at.next < oldest:
-		c = *at
-		c.next = oldest
-		return c, true
-	}
-	return *at, false
 }
 
 func (p *Page) add(row Row, length int64) {
@@ -178,27 +154,30 @@ func (p *Page) add(row Row, length int64) {
 }
 
 // take is the step of a query for one row. It returns false when the page is
-// full, and then the cursor stays before that row.
-func (p *Page) take(c *cursor, seq uint64, limit int, hidden bool, length int64, row Row) bool {
-	if !hidden && (seq >= c.filterEnd || row.Time >= c.since) {
+// full, and then the cursor stays before that row. A row from before tooOld is
+// left out; a client that has a cursor missed it.
+func (p *Page) take(c *cursor, seq uint64, run uint32, limit int, tooOld, length int64, follows bool, row Row) bool {
+	if wanted := seq >= c.filterEnd || row.Time >= c.since; wanted && row.Time < tooOld {
+		p.Missed = p.Missed || follows
+	} else if wanted {
 		if len(p.Rows) == limit {
 			p.More = true
 			return false
 		}
 		p.add(row, length)
 	}
-	c.next, c.last = seq+1, row.Time
+	c.next, c.run, c.last = seq+1, uint64(run), row.Time
 	return true
 }
 
-func (r *Recorder) queryRecent(page *Page, at *cursor, since int64, limit int) {
+func (r *Recorder) queryRecent(page *Page, at *cursor, since int64, limit int, now int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	next := r.recent.next
+	oldest, next := r.recent.oldest(), r.recent.next
 	if !r.clockSet {
 		// Readings without a time are not returned, and no cursor may pass
 		// them.
-		c := cursor{resolution: ResolutionSecond, epoch: r.epoch, next: r.recent.oldest(), filterEnd: r.recent.oldest()}
+		c := cursor{resolution: ResolutionSecond, run: uint64(r.run), next: oldest, filterEnd: oldest}
 		if at != nil {
 			c = *at
 		} else if since > 0 {
@@ -208,10 +187,19 @@ func (r *Recorder) queryRecent(page *Page, at *cursor, since int64, limit int) {
 		return
 	}
 
-	fits := at != nil && at.epoch == r.epoch && at.next <= next
-	c, missed := position(at, fits, ResolutionSecond, r.recent.oldest(), next, since)
-	c.epoch = r.epoch
-	page.Missed = missed
+	c := cursor{resolution: ResolutionSecond, next: oldest, filterEnd: next, since: since}
+	switch {
+	case at == nil:
+	case at.run != uint64(r.run) || at.next > next:
+		// All that this process has is newer than what the client got.
+		c.since, page.Missed = 0, true
+	default:
+		c = *at
+		if c.next < oldest {
+			c.next, page.Missed = oldest, true
+		}
+	}
+	c.run = uint64(r.run)
 	for seq := c.next; seq < next; seq++ {
 		row := r.recent.at(seq)
 		// Rows that are left out cost nothing but this test.
@@ -220,7 +208,7 @@ func (r *Recorder) queryRecent(page *Page, at *cursor, since int64, limit int) {
 			continue
 		}
 		restore := row.restoreState
-		if !page.take(&c, seq, limit, false, 0, Row{
+		if !page.take(&c, seq, r.run, limit, now-RecentAge.Milliseconds(), 0, at != nil, Row{
 			Time: row.time, Readings: 1, On: row.on,
 			MilliVolts:   Values{row.mV, row.mV, row.mV},
 			MilliAmps:    Values{row.mA, row.mA, row.mA},
@@ -239,44 +227,28 @@ func (s *store) query(page *Page, at *cursor, since int64, limit int, now int64,
 	if err := s.openLocked(); err != nil {
 		return fmt.Errorf("the history file cannot be read: %w", err)
 	}
-	tooOld, tooNew := int64(0), int64(math.MaxInt64)
+	var tooOld int64
 	if clockSet {
-		tooOld, tooNew = now-Retention.Milliseconds(), now+jumpMs
+		tooOld = now - Retention.Milliseconds()
 	}
 
-	oldest := s.oldestLocked()
-	fits := false
-	if at != nil && at.next <= s.next {
-		switch {
-		case at.next == 0 || at.next <= oldest || at.last == 0:
-			fits = true
-		default:
-			b, ok, err := s.atLocked(at.next - 1)
-			if err != nil {
-				return err
-			}
-			fits = ok && b.Start*1000 == at.last
+	c := cursor{resolution: ResolutionBucket, next: s.oldestLocked(), filterEnd: s.next, since: since}
+	// Both limits let a first query skip blocks. A client that has a cursor is
+	// told of rows that it missed for their age, so those are looked at.
+	notBefore := max(since, tooOld)
+	if at != nil {
+		var err error
+		if c, page.Missed, err = s.resumeLocked(*at); err != nil {
+			return err
 		}
-	}
-	c, missed := position(at, fits, ResolutionBucket, oldest, s.next, since)
-	page.Missed = missed
-
-	// Everything that is too old is left out, and everything before since
-	// among the rows of the first query. Both let the scan skip blocks.
-	skipEnd, notBefore := c.filterEnd, max(c.since, tooOld)
-	if c.next >= c.filterEnd {
-		skipEnd, notBefore = s.next, tooOld
+		notBefore = c.since
 	}
 	full := false
-	err := s.scanLocked(c.next, skipEnd, notBefore/1000, func(seq uint64, b Bucket) bool {
-		row := Row{
+	err := s.scanLocked(c.next, c.filterEnd, notBefore/1000, func(seq uint64, b storedBucket) bool {
+		full = !page.take(&c, seq, b.run, limit, tooOld, bucketMs, at != nil, Row{
 			Time: b.Start * 1000, Readings: b.Readings, On: b.On, Changed: b.Changed,
 			MilliVolts: b.MilliVolts, MilliAmps: b.MilliAmps, MilliWatts: b.MilliWatts,
-		}
-		// A row from the future was written while the clock was wrong. A
-		// client that follows gets it, for others its time comes.
-		hidden := row.Time < tooOld || (seq < c.filterEnd && row.Time > tooNew)
-		full = !page.take(&c, seq, limit, hidden, bucketMs, row)
+		})
 		return !full
 	})
 	if err != nil {
@@ -284,15 +256,43 @@ func (s *store) query(page *Page, at *cursor, since int64, limit int, now int64,
 	}
 	if !full && c.next < s.next {
 		// The scan skipped the end, or the last record is damaged.
-		b, ok, err := s.atLocked(s.next - 1)
+		b, _, err := s.atLocked(s.next - 1)
 		if err != nil {
 			return err
 		}
-		c.next, c.last = s.next, 0
-		if ok {
-			c.last = b.Start * 1000
-		}
+		c.next, c.run, c.last = s.next, uint64(b.run), b.Start*1000
 	}
 	page.Cursor = c.String()
 	return nil
+}
+
+// resumeLocked returns where a client with a cursor goes on, and if it may have
+// missed rows.
+func (s *store) resumeLocked(c cursor) (cursor, bool, error) {
+	oldest := s.oldestLocked()
+	if c.next <= oldest {
+		missed := c.next < oldest
+		c.next = oldest
+		return c, missed, nil
+	}
+	if c.next <= s.next {
+		b, ok, err := s.atLocked(c.next - 1)
+		if err != nil || c.run == 0 || (ok && uint64(b.run) == c.run && b.Start*1000 == c.last) {
+			return c, false, err
+		}
+	}
+	// Records were lost, and new ones may have their numbers. What was written
+	// after the run of the cursor is new to the client. If nothing of that run
+	// is left, all may be new.
+	next := oldest
+	err := s.scanLocked(oldest, 0, 0, func(seq uint64, b storedBucket) bool {
+		if seq >= c.next {
+			return false
+		}
+		if uint64(b.run) == c.run {
+			next = seq + 1
+		}
+		return true
+	})
+	return cursor{resolution: c.resolution, next: next}, true, err
 }

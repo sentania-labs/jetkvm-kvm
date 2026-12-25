@@ -36,8 +36,8 @@ func storedRows(t testing.TB, s *store) []Bucket {
 		t.Fatal(err)
 	}
 	var rows []Bucket
-	if err := s.scanLocked(s.oldestLocked(), 0, 0, func(_ uint64, b Bucket) bool {
-		rows = append(rows, b)
+	if err := s.scanLocked(s.oldestLocked(), 0, 0, func(_ uint64, b storedBucket) bool {
+		rows = append(rows, b.Bucket)
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -69,7 +69,7 @@ func TestStoreHasAFixedSize(t *testing.T) {
 	}
 	s.close()
 	info, err := os.Stat(path)
-	if err != nil || info.Size() != StoreBytes || StoreBytes != 12_441_600 {
+	if err != nil || info.Size() != StoreBytes || StoreBytes != 13_478_400 {
 		t.Fatalf("the file has %d bytes, want %d: %v", info.Size(), StoreBytes, err)
 	}
 }
@@ -138,11 +138,11 @@ func TestTornOverwrite(t *testing.T) {
 	}
 	next := make([]byte, 2*recordSize)
 	for i, b := range testBuckets(StoreRows+100, 2) {
-		encodeRecord(next[i*recordSize:], StoreRows+100+uint64(i), &b)
+		encodeRecord(next[i*recordSize:], StoreRows+100+uint64(i), 0, &b)
 	}
 	const offset = 100 * recordSize
 	// Each cut needs a scan of the whole file, so not every byte is tried.
-	for _, cut := range []int{1, 4, 10, 20, 47, 48, 49, 60, 95} {
+	for _, cut := range []int{1, 4, 10, 20, 51, 52, 53, 60, 103} {
 		if _, err := file.WriteAt(next[:cut], offset); err != nil {
 			t.Fatal(err)
 		}
@@ -341,9 +341,9 @@ func TestCursorThatIsTooOld(t *testing.T) {
 	g := newRig(t, testStart, true)
 	g.run(10)
 	cursor := g.query(Query{Resolution: ResolutionSecond}).Cursor
-	g.run(RecentRows + 50)
+	g.run(hourOfReadings + 50)
 	page := g.query(Query{Cursor: cursor})
-	if !page.Missed || page.Rows[0].Time != g.now()-RecentRows*1000 {
+	if !page.Missed || page.Rows[0].Time != g.now()-3_600_000 {
 		t.Fatalf("missed %v, from %d", page.Missed, page.From)
 	}
 }

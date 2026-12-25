@@ -8,7 +8,7 @@
 // time. Between two readings time is therefore taken from the monotonic clock,
 // and the wall clock only says where that stretch lies:
 //
-//   - A clock before Options.Earliest is not set. Readings are kept, but not
+//   - A clock before Options.Earliest, or after the year 2099, is not set. Readings are kept, but not
 //     returned and not written. A clock that was set and falls back to such a
 //     time is ignored.
 //   - When the clock is set or jumps by 10 seconds or more, everything that is
@@ -21,7 +21,10 @@
 //     No record is deleted for its age: one older than 30 days is left out of
 //     the answers and overwritten when its place is needed. A clock that is
 //     wrong for a while thus cannot empty the file. A record that such a clock
-//     dated in the future is left out of new queries until that time.
+//     dated in the future is returned with that time, to every client.
+//
+// The monotonic clock also runs while the system is suspended, so a suspend is
+// not taken for a jump.
 package dchistory
 
 import (
@@ -36,20 +39,29 @@ import (
 const (
 	// BucketSeconds is the length of a bucket on the disk.
 	BucketSeconds = 10
-	// RecentRows is one hour of readings, one a second.
-	RecentRows = 60 * 60
+	// RecentAge is the age up to which readings are returned.
+	RecentAge = time.Hour
+	// recentGap is the least time between two readings in memory. The
+	// extension sends one a second. If more arrive, the ones in between are
+	// only in the buckets, so that the memory always reaches back RecentAge.
+	recentGap = 500 * time.Millisecond
+	// recentRows is what fits in memory.
+	recentRows = int(RecentAge / recentGap)
 	// Retention is the age up to which buckets are returned.
 	Retention = 30 * 24 * time.Hour
 
 	// FlushAfter is how long a finished bucket waits to be written with
 	// others. A power cut loses that, plus the bucket that was being filled
-	// and one tick: at most 200 seconds of readings.
+	// and one tick: at most 200 seconds of readings. It loses more only when
+	// the clock is not set, jumps without time sync, or the disk fails.
 	FlushAfter = 3 * time.Minute
 	// TickInterval is how often the recorder looks if there is work.
 	TickInterval = 10 * time.Second
 	// ConfirmAfter is how long a clock that time sync has not confirmed must
-	// run without a jump before buckets are written with its time.
-	ConfirmAfter = 5 * time.Minute
+	// run without a jump before buckets are written with its time. It is not
+	// longer than FlushAfter, so that a KVM without a time server loses no
+	// more in a power cut than another one.
+	ConfirmAfter = FlushAfter
 
 	// pendingRows is how many finished buckets wait in memory while the time
 	// is not known or the disk cannot be written: one hour. Then the oldest
@@ -61,6 +73,10 @@ const (
 	// is a correction: later readings follow it, earlier ones stay.
 	jumpMs = bucketMs
 )
+
+// latest is the end of the times that the clock can show when it is set. The
+// file keeps 32 bits of the time, which last until 2106.
+var latest = time.Date(2100, time.January, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
 
 // Values are the minimum, the average and the maximum.
 type Values [3]int32
@@ -160,24 +176,25 @@ func (o *openBucket) bucket() Bucket {
 	}
 }
 
+func (o *openBucket) add(on bool, mV, mA, mW int32) {
+	first := o.count == 0
+	o.changed = !first && (o.changed || o.on != on)
+	o.on = on
+	o.mV.add(mV, first)
+	o.mA.add(mA, first)
+	o.mW.add(mW, first)
+	o.count++
+}
+
 // waitingBucket is a finished bucket that is not on the disk yet.
 type waitingBucket struct {
-	Bucket
+	openBucket
 	closedAt int64 // on the monotonic clock, in milliseconds
 }
 
 // Clock returns the Unix time and the time on a clock that never jumps, both
 // in milliseconds.
 type Clock func() (wall, mono int64)
-
-// SystemClock is the Clock of the system.
-func SystemClock() Clock {
-	start := time.Now()
-	return func() (int64, int64) {
-		now := time.Now()
-		return now.UnixMilli(), now.Sub(start).Milliseconds()
-	}
-}
 
 // Options configure a Recorder.
 type Options struct {
@@ -196,8 +213,9 @@ type Options struct {
 type Recorder struct {
 	opts  Options
 	store store
-	// epoch tells cursors into the memory of this run from those of others.
-	epoch uint64
+	// run is a random number that tells the rows of this process from those
+	// of others. It is not 0.
+	run uint32
 
 	// flushMu is held by the one flush that runs, across disk access.
 	flushMu     sync.Mutex
@@ -217,15 +235,17 @@ type Recorder struct {
 	steadySince int64
 	started     bool
 	dropped     int
+	// recentAt is the monotonic time of the newest reading in memory.
+	recentAt int64
+	// copied is the sequence number up to which a flush has a copy of the
+	// waiting buckets. Those cannot take more readings.
+	copied uint64
 }
 
 // New returns a Recorder. It does not touch the disk.
 func New(opts Options) *Recorder {
-	return &Recorder{
-		opts:  opts,
-		store: store{path: opts.Path},
-		epoch: uint64(rand.Uint32()),
-	}
+	run := 1 + rand.Uint32N(math.MaxUint32)
+	return &Recorder{opts: opts, run: run, store: store{path: opts.Path, run: run}}
 }
 
 func roundInt32(v float64) int32 {
@@ -243,41 +263,46 @@ func (r *Recorder) Record(reading Reading) {
 	defer r.mu.Unlock()
 	if r.recent.rows == nil {
 		// Only a KVM with the extension needs this memory.
-		r.recent = newRing[recentRow](RecentRows)
+		r.recent = newRing[recentRow](recentRows)
 		r.waiting = newRing[waitingBucket](pendingRows)
 	}
 	now, mono := r.nowLocked()
 
-	r.recent.push(recentRow{
-		time: now, mV: mV, mA: mA, mW: mW,
-		restoreState: int8(min(max(reading.RestoreState, math.MinInt8), math.MaxInt8)),
-		on:           reading.On,
-	})
+	if r.recent.size == 0 || mono-r.recentAt >= recentGap.Milliseconds() {
+		r.recentAt = mono
+		r.recent.push(recentRow{
+			time: now, mV: mV, mA: mA, mW: mW,
+			restoreState: int8(min(max(reading.RestoreState, math.MinInt8), math.MaxInt8)),
+			on:           reading.On,
+		})
+	}
+	r.bucketLocked(now-now%bucketMs, mono).add(reading.On, mV, mA, mW)
+}
 
-	start := now - now%bucketMs
-	// After a small step back of the clock the bucket stays open until the
-	// clock has caught up.
-	if r.open.count > 0 && start > r.open.start {
+// bucketLocked returns the bucket for a reading.
+func (r *Recorder) bucketLocked(start, mono int64) *openBucket {
+	if r.open.count > 0 && r.open.start == start {
+		return &r.open
+	}
+	// After a small step back of the clock the reading can belong to the
+	// bucket before.
+	if last := r.waiting.next - 1; r.waiting.size > 0 && last >= r.copied {
+		if b := r.waiting.at(last); b.start == start {
+			return &b.openBucket
+		}
+	}
+	if r.open.count > 0 {
 		r.closeBucketLocked(mono)
 	}
-	o := &r.open
-	first := o.count == 0
-	if first {
-		*o = openBucket{start: start, on: reading.On}
-	}
-	o.changed = o.changed || o.on != reading.On
-	o.on = reading.On
-	o.mV.add(mV, first)
-	o.mA.add(mA, first)
-	o.mW.add(mW, first)
-	o.count++
+	r.open = openBucket{start: start}
+	return &r.open
 }
 
 // nowLocked reads the clocks and follows a change of the wall clock.
 func (r *Recorder) nowLocked() (now, mono int64) {
 	wall, mono := r.opts.Clock()
 	offset := wall - mono
-	set := wall >= r.opts.Earliest.UnixMilli()
+	set := wall >= r.opts.Earliest.UnixMilli() && wall < latest
 
 	switch jump := offset - r.offset; {
 	case !r.started:
@@ -303,13 +328,13 @@ func (r *Recorder) moveLocked(by int64) {
 	}
 	grid := int64(math.Round(float64(by)/bucketMs)) * bucketMs
 	for seq := r.waiting.oldest(); seq < r.waiting.next; seq++ {
-		r.waiting.at(seq).Start += grid / 1000
+		r.waiting.at(seq).start += grid
 	}
 	r.open.start += grid
 }
 
 func (r *Recorder) closeBucketLocked(mono int64) {
-	if r.waiting.push(waitingBucket{Bucket: r.open.bucket(), closedAt: mono}) {
+	if r.waiting.push(waitingBucket{openBucket: r.open, closedAt: mono}) {
 		r.dropped++
 	}
 	r.open = openBucket{}
@@ -342,9 +367,10 @@ func (r *Recorder) flush(all bool) {
 	}
 	r.batch = r.batch[:0]
 	for seq := r.waiting.oldest(); seq < r.waiting.next; seq++ {
-		r.batch = append(r.batch, r.waiting.at(seq).Bucket)
+		r.batch = append(r.batch, r.waiting.at(seq).bucket())
 	}
 	end := r.waiting.next
+	r.copied = end
 	r.mu.Unlock()
 
 	if err := r.store.append(r.batch); err != nil {
@@ -352,6 +378,9 @@ func (r *Recorder) flush(all bool) {
 			r.opts.Logger.Warn().Err(err).Msg("DC power history cannot be written, will try again")
 		}
 		r.writeFailed = true
+		r.mu.Lock()
+		r.copied = 0
+		r.mu.Unlock()
 		return
 	}
 	r.writeFailed = false
@@ -379,6 +408,9 @@ func (r *Recorder) Run(stop <-chan struct{}) {
 		}
 	}
 }
+
+// Discard deletes the file. The Recorder writes nothing after it.
+func (r *Recorder) Discard() error { return r.store.discard() }
 
 // Close writes everything and closes the file.
 func (r *Recorder) Close() {

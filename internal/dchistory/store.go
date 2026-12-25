@@ -18,43 +18,48 @@ import (
 //
 // A record, little endian:
 //
-//	 0  uint32     CRC-32 (IEEE) of the bytes 4 to 47
-//	 4  uint32     start of the bucket, Unix time in seconds
-//	 8  uint16     lap: s / StoreRows
-//	10  uint8      number of readings
-//	11  uint8      bit 0: output on at the end, bit 1: output changed inside
-//	12  9 * int32  min, avg, max of mV, then of mA, then of mW
+//	 0  uint32     CRC-32 (IEEE) of the bytes 4 to 51
+//	 4  uint32     run: a random number of the process that wrote it, not 0
+//	 8  uint32     start of the bucket, Unix time in seconds
+//	12  uint16     lap: s / StoreRows
+//	14  uint16     bits 0 to 13: number of readings, bit 14: output on at the
+//	               end, bit 15: output changed inside
+//	16  9 * int32  min, avg, max of mV, then of mA, then of mW
 //
 // The checksum finds a record that a power cut left half written, and the lap
-// tells a record from the one that had its place 30 days before.
+// tells a record from the one that had its place 30 days before. The run tells
+// whether a cursor belongs to these records: when some were lost, others get
+// their sequence numbers.
 const (
-	recordSize = 48
+	recordSize = 52
 
 	// StoreRows is 30 days of 10-second buckets.
 	StoreRows = 30 * 24 * 60 * 60 / BucketSeconds
-	// StoreBytes is the largest size of the history file, 12,441,600 bytes.
+	// StoreBytes is the largest size of the history file, 13,478,400 bytes.
 	StoreBytes = StoreRows * recordSize
 
-	flagOn      = 1 << 0
-	flagChanged = 1 << 1
+	maxReadings = 1<<14 - 1
+	flagOn      = 1 << 14
+	flagChanged = 1 << 15
 
 	// blockRows is how many places of the ring share one entry in the index
 	// that lets a search by time skip what is too old.
 	blockRows = 1024
 )
 
-func encodeRecord(dst []byte, seq uint64, b *Bucket) {
-	binary.LittleEndian.PutUint32(dst[4:], uint32(b.Start))
-	binary.LittleEndian.PutUint16(dst[8:], uint16(seq/StoreRows))
-	dst[10] = uint8(min(b.Readings, 255))
-	dst[11] = 0
+func encodeRecord(dst []byte, seq uint64, run uint32, b *Bucket) {
+	binary.LittleEndian.PutUint32(dst[4:], run)
+	binary.LittleEndian.PutUint32(dst[8:], uint32(b.Start))
+	binary.LittleEndian.PutUint16(dst[12:], uint16(seq/StoreRows))
+	readings := uint16(min(b.Readings, maxReadings))
 	if b.On {
-		dst[11] |= flagOn
+		readings |= flagOn
 	}
 	if b.Changed {
-		dst[11] |= flagChanged
+		readings |= flagChanged
 	}
-	at := 12
+	binary.LittleEndian.PutUint16(dst[14:], readings)
+	at := 16
 	for _, v := range [...]*Values{&b.MilliVolts, &b.MilliAmps, &b.MilliWatts} {
 		for _, n := range v {
 			binary.LittleEndian.PutUint32(dst[at:], uint32(n))
@@ -66,31 +71,43 @@ func encodeRecord(dst []byte, seq uint64, b *Bucket) {
 
 // decodeRecord returns the record at a place of the ring, or false when it was
 // never written or is damaged.
-func decodeRecord(src []byte, place uint64) (seq uint64, b Bucket, ok bool) {
+func decodeRecord(src []byte, place uint64) (seq uint64, b storedBucket, ok bool) {
 	if binary.LittleEndian.Uint32(src) != crc32.ChecksumIEEE(src[4:recordSize]) {
-		return 0, Bucket{}, false
+		return 0, storedBucket{}, false
 	}
-	b.Start = int64(binary.LittleEndian.Uint32(src[4:]))
-	b.Readings = int(src[10])
-	b.On = src[11]&flagOn != 0
-	b.Changed = src[11]&flagChanged != 0
-	at := 12
+	b.run = binary.LittleEndian.Uint32(src[4:])
+	b.Start = int64(binary.LittleEndian.Uint32(src[8:]))
+	readings := binary.LittleEndian.Uint16(src[14:])
+	b.Readings = int(readings & maxReadings)
+	b.On = readings&flagOn != 0
+	b.Changed = readings&flagChanged != 0
+	at := 16
 	for _, v := range [...]*Values{&b.MilliVolts, &b.MilliAmps, &b.MilliWatts} {
 		for i := range v {
 			v[i] = int32(binary.LittleEndian.Uint32(src[at:]))
 			at += 4
 		}
 	}
-	return uint64(binary.LittleEndian.Uint16(src[8:]))*StoreRows + place, b, true
+	return uint64(binary.LittleEndian.Uint16(src[12:]))*StoreRows + place, b, true
 }
+
+type storedBucket struct {
+	Bucket
+	run uint32
+}
+
+var errDiscarded = errors.New("the history was deleted")
 
 // store is the history file. Its lock is held across disk access, so nothing
 // that the serial reader waits for may take it.
 type store struct {
 	path string
+	// run is written into each record.
+	run uint32
 
-	mu   sync.Mutex
-	file *os.File
+	mu        sync.Mutex
+	file      *os.File
+	discarded bool
 	// next is the sequence number that the next record gets. Everything
 	// before it is on the disk: it moves only after a sync.
 	next uint64
@@ -102,12 +119,26 @@ type store struct {
 }
 
 func (s *store) openLocked() error {
+	if s.discarded {
+		return errDiscarded
+	}
 	if s.file != nil {
 		return nil
 	}
 	file, err := os.OpenFile(s.path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return err
+	}
+	// Two writers would overwrite each other's records.
+	if err := lockFile(file); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("lock %s: %w", s.path, err)
+	}
+	if info, err := file.Stat(); err == nil && info.Size() > StoreBytes {
+		if err := file.Truncate(StoreBytes); err != nil {
+			_ = file.Close()
+			return err
+		}
 	}
 	// The name of a new file must survive a power cut too.
 	if dir, err := os.Open(filepath.Dir(s.path)); err == nil {
@@ -189,7 +220,7 @@ func (s *store) append(buckets []Bucket) error {
 		}
 		out := s.out[:run*recordSize]
 		for i := range run {
-			encodeRecord(out[i*recordSize:], seq+uint64(i), &buckets[done+i])
+			encodeRecord(out[i*recordSize:], seq+uint64(i), s.run, &buckets[done+i])
 		}
 		if _, err := s.file.WriteAt(out, int64(place)*recordSize); err != nil {
 			return err
@@ -207,14 +238,14 @@ func (s *store) append(buckets []Bucket) error {
 }
 
 // atLocked returns one record, or false when it is gone or damaged.
-func (s *store) atLocked(seq uint64) (Bucket, bool, error) {
+func (s *store) atLocked(seq uint64) (storedBucket, bool, error) {
 	if seq < s.oldestLocked() || seq >= s.next {
-		return Bucket{}, false, nil
+		return storedBucket{}, false, nil
 	}
 	place := seq % StoreRows
 	data, err := s.readLocked(place, 1)
 	if err != nil || len(data) == 0 {
-		return Bucket{}, false, err
+		return storedBucket{}, false, err
 	}
 	found, b, ok := decodeRecord(data, place)
 	return b, ok && found == seq, nil
@@ -223,7 +254,7 @@ func (s *store) atLocked(seq uint64) (Bucket, bool, error) {
 // scanLocked calls visit for each record from seq on, in the order they were
 // written, until visit returns false. Blocks that hold nothing from the time
 // notBefore on are skipped while seq is before filterEnd.
-func (s *store) scanLocked(seq, filterEnd uint64, notBefore int64, visit func(seq uint64, b Bucket) bool) error {
+func (s *store) scanLocked(seq, filterEnd uint64, notBefore int64, visit func(seq uint64, b storedBucket) bool) error {
 	for seq < s.next {
 		place := seq % StoreRows
 		blockEnd := seq + min(blockRows-place%blockRows, StoreRows-place)
@@ -236,7 +267,10 @@ func (s *store) scanLocked(seq, filterEnd uint64, notBefore int64, visit func(se
 			return err
 		}
 		if len(data) == 0 {
-			return nil
+			// The file is shorter than it was. The ring goes on at its
+			// beginning.
+			seq += StoreRows - place
+			continue
 		}
 		for ; len(data) > 0; data, seq, place = data[recordSize:], seq+1, place+1 {
 			found, b, ok := decodeRecord(data, place)
@@ -252,6 +286,18 @@ func (s *store) close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closeLocked()
+}
+
+// discard deletes the file, for good: nothing is written after it.
+func (s *store) discard() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.discarded = true
+	s.closeLocked()
+	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func (s *store) closeLocked() {
