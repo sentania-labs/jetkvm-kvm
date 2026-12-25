@@ -841,6 +841,7 @@ var factoryResetPaths = []string{
 	serialSettingsPath,
 	SerialCommandHistoryPath,
 	failsafeDefaultLastCrashPath,
+	cloudPairingStartsPath,
 	osServicesKeyPath,
 }
 

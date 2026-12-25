@@ -173,8 +173,10 @@ type cloudPairingManager struct {
 	mu        sync.Mutex
 	session   *cloudPairingSession
 	operation *cloudPairingOperation
-	// starts are the times of the pairings of the last hour. Nothing but time removes them.
-	starts []time.Time
+	// starts are the times of the pairings of the last hour. Nothing but time removes them:
+	// they are kept in a file, so a restart does not either.
+	starts       []time.Time
+	startsLoaded bool
 }
 
 var cloudPairing cloudPairingManager
@@ -252,6 +254,22 @@ func (p *cloudPairingManager) pending() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.operation != nil || p.sessionLocked() != nil
+}
+
+// enrolling reports that a proven request is at work.
+func (p *cloudPairingManager) enrolling() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.operation != nil
+}
+
+// endUnproven ends the pairing when nobody has proven it yet.
+func (p *cloudPairingManager) endUnproven() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.operation == nil {
+		p.endSessionLocked()
+	}
 }
 
 func (p *cloudPairingManager) getState() CloudPairingState {
@@ -345,6 +363,7 @@ func (p *cloudPairingManager) start(askedBy string) (CloudPairingStart, *cloudPa
 		}
 	})
 	p.starts = append(p.starts, now)
+	saveCloudPairingStarts(p.starts)
 	p.session = session
 	requestDisplayUpdate(false, "cloud_pairing")
 	cloudLogger.Info().Str("askedBy", askedBy).Msg("cloud pairing started")
@@ -353,6 +372,9 @@ func (p *cloudPairingManager) start(askedBy string) (CloudPairingStart, *cloudPa
 
 // startWaitLocked is how long the next start has to wait.
 func (p *cloudPairingManager) startWaitLocked(now time.Time) time.Duration {
+	if !p.startsLoaded {
+		p.starts, p.startsLoaded = loadCloudPairingStarts(now), true
+	}
 	for len(p.starts) > 0 && now.Sub(p.starts[0]) >= time.Hour {
 		p.starts = p.starts[1:]
 	}

@@ -55,6 +55,9 @@ type CloudEnrollmentState struct {
 	Error     string                `json:"error,omitempty"`
 	// ScreenSent tells that the cloud got an image of the connected computer's screen with this enrollment.
 	ScreenSent bool `json:"screenSent"`
+	// ByPairing tells that a cloud started this enrollment by the address of the device. That
+	// cloud claims it by itself: the user code is not one that a person can use.
+	ByPairing bool `json:"byPairing,omitempty"`
 }
 
 type CloudEnrollmentStart struct {
@@ -71,9 +74,8 @@ type cloudEnrollmentSession struct {
 	expiresAt time.Time
 	// screenSent is set when the cloud took the start that carried an image.
 	screenSent bool
-	// quiet keeps the user code off the built-in display: the cloud that paired the device
-	// claims the enrollment by itself, nobody enters the code.
-	quiet bool
+	// byPairing is CloudEnrollmentState.ByPairing. The display does not show such a code.
+	byPairing bool
 }
 
 type cloudEnrollmentManager struct {
@@ -181,10 +183,11 @@ func (m *cloudEnrollmentManager) setState(state CloudEnrollmentState) {
 }
 
 // start asks the cloud for an enrollment. With sendScreen it adds an image of the connected
-// computer's screen, when there is one.
+// computer's screen, when there is one. It is the owner who asks: a pairing that nobody has
+// proven ends for it. One that is proven is refused until it is cancelled.
 func (m *cloudEnrollmentManager) start(sendScreen bool) (CloudEnrollmentStart, error) {
 	// Refused here as well as below, so it does not wait for the cloud of the pairing.
-	if cloudPairing.pending() {
+	if cloudPairing.enrolling() {
 		return CloudEnrollmentStart{}, errCloudEnrollmentPairing
 	}
 	return m.startWith(sendScreen, nil)
@@ -200,18 +203,21 @@ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudE
 	m.mu.Lock()
 	if m.state.Status == CloudEnrollmentPending {
 		// An enrollment is waiting for approval. Asking again must not replace its code.
-		started := m.started
+		started, byPairing := m.started, m.state.ByPairing
 		m.mu.Unlock()
 		localAccessMu.Unlock()
-		if paired != nil {
+		switch {
+		case paired != nil:
 			return CloudEnrollmentStart{}, errCloudEnrollmentPending
+		case byPairing:
+			return CloudEnrollmentStart{}, errCloudEnrollmentPairing
 		}
 		return started, nil
 	}
 	cloudURL, transport := cloudAPIURL(), cloudTransport()
 	var refused error
 	switch {
-	case paired == nil && cloudPairing.pending():
+	case paired == nil && cloudPairing.enrolling():
 		refused = errCloudEnrollmentPairing
 	case paired != nil && paired.ctx.Err() != nil:
 		refused = errCloudEnrollmentCancelled
@@ -247,11 +253,14 @@ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudE
 	secretHash := sha256.Sum256([]byte(secret))
 
 	ctx, cancel := context.WithCancel(context.Background())
-	session := &cloudEnrollmentSession{cloudURL: cloudURL, secret: secret, cancel: cancel, quiet: paired != nil}
+	session := &cloudEnrollmentSession{cloudURL: cloudURL, secret: secret, cancel: cancel, byPairing: paired != nil}
 	// The pairing can end the start. Once the start has its answer it cannot any more.
 	detach := func() bool { return true }
 	if paired != nil {
 		detach = context.AfterFunc(paired.ctx, cancel)
+	}
+	if paired == nil {
+		cloudPairing.endUnproven()
 	}
 	// Cancel can stop the start while the cloud request is in flight.
 	m.current = session
@@ -353,6 +362,7 @@ func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudE
 		UserCode:   created.UserCode,
 		ExpiresAt:  &expiresAt,
 		ScreenSent: screenSent,
+		ByPairing:  session.byPairing,
 	})
 
 	m.wg.Add(1)
@@ -408,7 +418,7 @@ func (m *cloudEnrollmentManager) busy() bool {
 func (m *cloudEnrollmentManager) displayCode() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.state.Status != CloudEnrollmentPending || (m.current != nil && m.current.quiet) {
+	if m.state.Status != CloudEnrollmentPending || m.state.ByPairing {
 		return ""
 	}
 	return m.state.UserCode
@@ -457,7 +467,7 @@ func (m *cloudEnrollmentManager) finish(session *cloudEnrollmentSession, state C
 	}
 	session.cancel()
 	m.current = nil
-	state.ScreenSent = session.screenSent
+	state.ScreenSent, state.ByPairing = session.screenSent, session.byPairing
 	m.setState(state)
 }
 
@@ -581,7 +591,7 @@ func (m *cloudEnrollmentManager) approve(session *cloudEnrollmentSession, secret
 
 	session.cancel()
 	m.current = nil
-	m.setState(CloudEnrollmentState{Status: CloudEnrollmentApproved, ScreenSent: session.screenSent})
+	m.setState(CloudEnrollmentState{Status: CloudEnrollmentApproved, ScreenSent: session.screenSent, ByPairing: session.byPairing})
 	cloudLogger.Info().Msg("cloud enrollment approved")
 	return nil
 }

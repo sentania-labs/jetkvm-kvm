@@ -53,7 +53,9 @@ func setupPairingTest(t *testing.T, authMode string) *pairingTest {
 	h.config(authMode)
 	previousCA, previousLimiter, previousNow := extraCAPath, passwordRateLimiter, cloudPairingNow
 	previousLifetime := cloudPairingLifetime
+	previousStarts := cloudPairingStartsPath
 	extraCAPath = filepath.Join(t.TempDir(), "extra-ca.pem")
+	cloudPairingStartsPath = filepath.Join(t.TempDir(), "starts.json")
 	passwordRateLimiter = NewRateLimiter()
 	cloudPairingNow = func() time.Time { return time.Now().Add(time.Duration(h.ahead.Load())) }
 	resetPairing()
@@ -67,7 +69,7 @@ func setupPairingTest(t *testing.T, authMode string) *pairingTest {
 		pairedCloudTransport.Store(nil)
 		passwordRateLimiter.Stop()
 		extraCAPath, passwordRateLimiter, cloudPairingNow = previousCA, previousLimiter, previousNow
-		cloudPairingLifetime = previousLifetime
+		cloudPairingLifetime, cloudPairingStartsPath = previousLifetime, previousStarts
 	})
 	h.handler = setupRouter()
 	return h
@@ -77,7 +79,8 @@ func resetPairing() {
 	cloudPairing.cancel()
 	cloudPairing.mu.Lock()
 	defer cloudPairing.mu.Unlock()
-	cloudPairing.session, cloudPairing.operation, cloudPairing.starts = nil, nil, nil
+	cloudPairing.session, cloudPairing.operation = nil, nil
+	cloudPairing.starts, cloudPairing.startsLoaded = nil, false
 }
 
 func (h *pairingTest) serve(cert *testCert) {
@@ -501,6 +504,39 @@ func TestCloudPairingStartLimits(t *testing.T) {
 	h.start()
 }
 
+// A restart of the app gives no new starts, whatever the clock says after it.
+func TestCloudPairingStartLimitsOutliveARestart(t *testing.T) {
+	restart := func() {
+		cloudPairing.cancel()
+		cloudPairing.mu.Lock()
+		defer cloudPairing.mu.Unlock()
+		cloudPairing.starts, cloudPairing.startsLoaded = nil, false
+	}
+	h := setupPairingTest(t, "noPassword")
+	start := func() *httptest.ResponseRecorder { return h.send(http.MethodPost, "/cloud/pairing/start", "{}") }
+	for range 10 {
+		h.start()
+		restart()
+		expectRefusal(t, start(), 429, "rate_limited")
+		h.ahead.Add(int64(31 * time.Second))
+		restart()
+	}
+	expectRefusal(t, start(), 429, "rate_limited")
+
+	// The clock is not set yet: the starts lie in the future, and count from now on.
+	h.ahead.Add(int64(-240 * time.Hour))
+	restart()
+	expectRefusal(t, start(), 429, "rate_limited")
+	h.ahead.Add(int64(61 * time.Minute))
+	h.start()
+
+	if err := os.WriteFile(cloudPairingStartsPath, []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restart()
+	h.start()
+}
+
 func TestCloudPairingBodies(t *testing.T) {
 	h := setupPairingTest(t, "noPassword")
 	proof := h.startProof()
@@ -717,16 +753,64 @@ func TestCloudPairingEndsWhenAPasswordIsSet(t *testing.T) {
 	expectRefusal(t, h.complete(proof), 403, "wrong_proof")
 }
 
-func TestCloudPairingRefusesDoor2(t *testing.T) {
+// Nobody has proven the pairing: it does not keep the owner from door 2.
+func TestCloudPairingGivesWayToDoor2(t *testing.T) {
 	h := setupPairingTest(t, "noPassword")
 	config.CloudURL = h.cloud.server.URL
-	h.start()
-	if _, err := rpcStartCloudEnrollment(nil); !errors.Is(err, errCloudEnrollmentPairing) {
-		t.Fatalf("the enrollment gave %v", err)
-	}
-	_ = rpcCancelCloudPairing()
+	proof := h.startProof()
 	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
+	}
+	if state := rpcGetCloudPairingState(); state.Status != "idle" || state.Code != "" {
+		t.Fatalf("the pairing is %+v", state)
+	}
+	expectRefusal(t, h.complete(proof), 409, "pending")
+	_ = rpcCancelCloudEnrollment()
+	expectRefusal(t, h.complete(proof), 403, "wrong_proof")
+}
+
+// The owner's own start fails before it asks a cloud: the pairing is still there.
+func TestCloudPairingStaysWhenDoor2CannotStart(t *testing.T) {
+	h := setupPairingTest(t, "noPassword")
+	config.CloudURL = ""
+	proof := h.startProof()
+	if _, err := rpcStartCloudEnrollment(nil); err == nil {
+		t.Fatal("an enrollment without a cloud started")
+	}
+	h.expectPaired(h.complete(proof))
+}
+
+// The code of a pairing's enrollment is of no use to a person. It is marked, and door 2 does
+// not hand it out.
+func TestCloudPairingMarksItsEnrollment(t *testing.T) {
+	h := setupPairingTest(t, "noPassword")
+	state := func() string {
+		data, _ := json.Marshal(rpcGetCloudEnrollmentState())
+		return string(data)
+	}
+	h.expectPaired(h.complete(h.startProof()))
+	if got := state(); !strings.Contains(got, `"status":"pending"`) || !strings.Contains(got, `"byPairing":true`) {
+		t.Fatalf("the state is %s", got)
+	}
+	if started, err := rpcStartCloudEnrollment(nil); !errors.Is(err, errCloudEnrollmentPairing) {
+		t.Fatalf("door 2 gave %+v, %v", started, err)
+	}
+	h.cloud.mu.Lock()
+	h.cloud.answers = []fakeEnrollmentAnswer{{http.StatusOK, map[string]any{"status": "rejected"}}}
+	h.cloud.mu.Unlock()
+	waitForEnrollmentStatus(t, CloudEnrollmentRejected)
+	if got := state(); !strings.Contains(got, `"byPairing":true`) {
+		t.Fatalf("the state is %s", got)
+	}
+
+	h.cloud.mu.Lock()
+	h.cloud.answers = []fakeEnrollmentAnswer{{http.StatusOK, map[string]any{"status": "pending"}}}
+	h.cloud.mu.Unlock()
+	if _, err := rpcStartCloudEnrollment(nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := state(); strings.Contains(got, "byPairing") {
+		t.Fatalf("the state of door 2 is %s", got)
 	}
 }
 
@@ -975,7 +1059,7 @@ func TestCloudPairingRaceOneComplete(t *testing.T) {
 	}
 }
 
-// Door 2 and a pairing start together: one of them gets the device.
+// Door 2 and a pairing start together: the owner gets the device.
 func TestCloudPairingRaceWithDoor2(t *testing.T) {
 	h := setupPairingTest(t, "noPassword")
 	config.CloudURL = h.cloud.server.URL
@@ -989,8 +1073,8 @@ func TestCloudPairingRaceWithDoor2(t *testing.T) {
 			enrollments.Add(1)
 		}
 	})
-	if (pairings.Load() == 1) == (enrollments.Load() > 0) || pairings.Load() > 1 {
-		t.Fatalf("%d pairings and %d enrollments", pairings.Load(), enrollments.Load())
+	if pairings.Load() > 1 || enrollments.Load() != 4 || cloudPairing.pending() || len(h.cloud.starts) != 1 {
+		t.Fatalf("%d pairings, %d enrollments, pairing %+v", pairings.Load(), enrollments.Load(), rpcGetCloudPairingState())
 	}
 }
 

@@ -98,9 +98,8 @@ func TestCloudPairingDisplayIsNotHeldHostage(t *testing.T) {
 	updateCloudEnrollmentDisplay()
 	display.expect(t, consoleScreen, code)
 
-	// The owner ends it. Door 2 has the display again, with its own texts, and a page
-	// that waits for a press is never replaced.
-	_ = rpcCancelCloudPairing()
+	// Door 2 takes the display over, with its own texts, and nobody has to end the pairing
+	// for it.
 	if _, err := rpcStartCloudEnrollment(nil); err != nil {
 		t.Fatal(err)
 	}

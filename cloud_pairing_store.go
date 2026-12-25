@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"time"
 )
 
 // A pairing changes two files, the extra CA file and the config, and a restart can come
@@ -251,4 +253,45 @@ func recoverCloudPairing() {
 		_ = os.Remove(path)
 	}
 	settleFailedCloudPairing()
+}
+
+// cloudPairingStartsPath keeps the times of the last starts. On a device without a password
+// anyone on its network can restart the app, and that must not give new starts.
+var cloudPairingStartsPath = "/userdata/jetkvm/cloud-pairing-starts.json"
+
+// loadCloudPairingStarts returns the starts of the last hour. A time that is not over yet
+// comes from another setting of the clock and counts as now.
+func loadCloudPairingStarts(now time.Time) []time.Time {
+	data, err := os.ReadFile(cloudPairingStartsPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			logger.Warn().Err(err).Msg("failed to read the times of the last cloud pairings")
+		}
+		return nil
+	}
+	var saved []time.Time
+	if err := json.Unmarshal(data, &saved); err != nil {
+		logger.Warn().Err(err).Msg("the times of the last cloud pairings cannot be read")
+		return nil
+	}
+	var starts []time.Time
+	for _, start := range saved {
+		if ago := max(0, now.Round(0).Sub(start)); ago < time.Hour {
+			// Counted back from now, so a clock that is set later does not move them.
+			starts = append(starts, now.Add(-ago))
+		}
+	}
+	slices.SortFunc(starts, time.Time.Compare)
+	return starts
+}
+
+func saveCloudPairingStarts(starts []time.Time) {
+	data, err := json.Marshal(starts)
+	if err == nil {
+		err = writeFileAtomic(cloudPairingStartsPath, data, 0o600)
+	}
+	if err != nil {
+		// The limits still hold until the app restarts.
+		logger.Error().Err(err).Msg("failed to save the times of the last cloud pairings")
+	}
 }
