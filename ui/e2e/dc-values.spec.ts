@@ -1,11 +1,16 @@
 import { test, expect, type Page } from "@playwright/test";
 
+import { CLEAR_MIN_SECONDS, notCleared } from "./dc-values-clear";
 import { callJsonRpc, ensureRpcReady, withRpcPage } from "./helpers";
 
-// The values that the DC power extension measures itself, from its firmware
-// 0.4.0 on. These tests need a device whose active extension is the DC power
-// extension; without one they skip. With an older extension firmware they
-// check that the section says so.
+// The values that the DC power extension measures itself, if its firmware can.
+// These tests need a device whose active extension is the DC power extension;
+// without one they skip. With a firmware that reports no values they check that
+// the section says so.
+//
+// On a device in use, run them with JETKVM_DEVICE_SSH=0 and without
+// BASELINE_BINARY_PATH. With a device shell the suite's global teardown
+// deletes the configuration of the device, also when every test here skips.
 //
 // Everything here only reads, with one exception: with
 // JETKVM_DC_VALUES_CLEAR=1 the last test clears the energy counter, the
@@ -13,15 +18,20 @@ import { callJsonRpc, ensureRpcReady, withRpcPage } from "./helpers";
 // Nothing here sends a power command.
 
 const CLEAR = process.env.JETKVM_DC_VALUES_CLEAR === "1";
-const NEEDS_FIRMWARE = "Needs extension firmware 0.4.0 or later";
+const NEEDS_FIRMWARE =
+  "This extension firmware does not report these values. Update it to see them.";
 
-interface Values {
-  readAt: string | null;
+interface Range {
   minVoltage: number | null;
   maxVoltage: number | null;
   maxCurrent: number | null;
   sags: number | null;
   sagNow: boolean | null;
+}
+
+interface Values extends Range {
+  readAt: string | null;
+  sinceStart: Range | null;
   energyWh: number | null;
   energySeconds: number | null;
   starts: number | null;
@@ -79,7 +89,7 @@ async function openExtension(page: Page) {
 }
 
 test.describe("DC power extension values", () => {
-  test.describe.configure({ timeout: 90_000 });
+  test.describe.configure({ timeout: 120_000 });
   let state: State;
 
   test.beforeAll(async ({ browser }) => {
@@ -153,6 +163,7 @@ test.describe("DC power extension values", () => {
     const voltage = /^(\d+\.\d{2}\sV|unknown)$/;
     await expect(popover.getByTestId("dc-values-min-voltage")).toHaveText(voltage);
     await expect(popover.getByTestId("dc-values-max-voltage")).toHaveText(voltage);
+    await expect(popover.getByTestId("dc-values-start-min-voltage")).toHaveText(voltage);
     await expect(popover.getByTestId("dc-values-energy")).toHaveText(/^\d+\.\d+\sk?Wh$/);
     await expect(popover.getByTestId("dc-values-cold-starts")).toHaveText(/^\d+$/);
     await expect(popover.getByTestId("dc-values-starts").getByRole("listitem")).toHaveCount(
@@ -172,24 +183,38 @@ test.describe("DC power extension values", () => {
     test.skip(!CLEAR, "JETKVM_DC_VALUES_CLEAR is not 1 (clearing cannot be undone)");
     test.skip(state.support !== "supported", `the extension reports no values (${state.support})`);
     const popover = await openExtension(page);
+    await expect
+      .poll(async () => (await readState(page)).values?.energySeconds ?? 0, {
+        message: "an energy counter that has run long enough to tell it from a cleared one",
+        timeout: 60_000,
+      })
+      .toBeGreaterThanOrEqual(CLEAR_MIN_SECONDS);
     const before = (await settledState(page)).values!;
 
     await popover.getByRole("button", { name: "Clear", exact: true }).click();
-    const confirm = page
-      .locator("form")
-      .filter({ has: page.getByRole("heading", { name: /^Clear energy/ }) });
+    const confirm = page.getByRole("dialog", { name: /^Clear energy/ });
+    const clearedAt = Date.now();
     await confirm.getByRole("button", { name: "Clear", exact: true }).click();
     await expect(confirm).toHaveCount(0);
 
-    // The time the energy covers starts at zero; the energy itself may have
-    // been zero before.
+    // The KVM shows its own zeros at once. A round that began after that, so
+    // with a later uptime, carries what the extension has.
+    const shown = (await readState(page)).values?.uptimeSeconds ?? 0;
+    let after = before;
+    let sinceClear = 0;
     await expect
-      .poll(async () => (await readState(page)).values?.energySeconds ?? Infinity, {
-        timeout: 20_000,
-      })
-      .toBeLessThan(Math.min(before.energySeconds ?? 0, 30) + 1);
-    const after = (await readState(page)).values!;
-    expect(after.energyWh!).toBeLessThanOrEqual(before.energyWh!);
+      .poll(
+        async () => {
+          after = (await readState(page)).values ?? before;
+          sinceClear = (Date.now() - clearedAt) / 1000;
+          return (after.uptimeSeconds ?? 0) > shown;
+        },
+        { message: "a round after the clear", timeout: 20_000 },
+      )
+      .toBe(true);
+    expect(notCleared(before, after, sinceClear)).toEqual([]);
+    // The range since the start is not touched.
+    expect(after.sinceStart?.maxVoltage).toBeGreaterThanOrEqual(before.sinceStart?.maxVoltage ?? 0);
     expect(after.starts).toBe(before.starts);
     expect(after.coldStarts).toBe(before.coldStarts);
     expect(after.recentStarts.map(start => start.number)).toEqual(

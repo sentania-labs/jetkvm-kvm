@@ -410,7 +410,9 @@ The values that the DC power extension measures itself use `@dc-values`. Those
 tests skip unless the DC power extension is the active extension, and only
 read. With `JETKVM_DC_VALUES_CLEAR=1` one more test clears the energy counter,
 the voltage and current ranges and the count of sags of the extension, which
-cannot be undone. The notes above on `JETKVM_DEVICE_SSH=0` apply to them too.
+cannot be undone. Run them with `JETKVM_DEVICE_SSH=0` and without
+`BASELINE_BINARY_PATH` on a device in use: with a device shell the global
+teardown deletes the configuration, also when every test skips.
 
 Host suites require no-password access. If the device is protected, disable
 protection before running them; host-suite setup no longer deletes configuration
