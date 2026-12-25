@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { test, expect, type APIRequestContext, type Page } from "@playwright/test";
 
 import { callJsonRpc, waitForWebRTCReady } from "./helpers";
+import { pairingCleanup, TEST_CA_NAME, type DeviceNow, type OwnPairing } from "./pairing-cleanup";
 
 // A cloud pairs the device by its address (GET and POST /cloud/pairing...).
 //
@@ -23,7 +24,13 @@ import { callJsonRpc, waitForWebRTCReady } from "./helpers";
 //                                 URL and the extra CA are put back.
 //
 // They run only on a device without a password, and never on an adopted one.
-// The device takes one start in 30 seconds and ten in an hour.
+// The device takes one start in 30 seconds and ten in an hour. The spec undoes
+// only what it did itself (pairing-cleanup.ts).
+//
+// On a device that is in use, run it with JETKVM_DEVICE_SSH=0 and without
+// BASELINE_BINARY_PATH. The setup and teardown of the whole suite, not this
+// spec, reset the config of a device: the teardown when it has a shell, the
+// setup when BASELINE_BINARY_PATH is set. They do so for the reading case too.
 
 const allowed = process.env.JETKVM_ALLOW_PAIRING === "1";
 const cloudHost = process.env.JETKVM_PAIRING_CLOUD_HOST;
@@ -53,7 +60,7 @@ async function complete(request: APIRequestContext, fields: Record<string, unkno
   return { status: response.status(), body: (await response.json()) as Record<string, string> };
 }
 
-async function startPairing(page: Page) {
+async function startPairing(page: Page, own: OwnPairing) {
   let response = await page.request.post("/cloud/pairing/start", { data: {} });
   if (response.status() === 429) {
     const wait = Number(response.headers()["retry-after"]);
@@ -67,8 +74,21 @@ async function startPairing(page: Page) {
   const state = (await callJsonRpc(page, "getCloudPairingState")) as PairingState;
   expect(state.status).toBe("pending");
   expect(state.code).toMatch(/^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$/);
+  own.code = state.code;
   expect(state.askedBy).toBeTruthy();
   return { pairingId: started.pairingId, code: state.code! };
+}
+
+async function cleanUp(page: Page, own: OwnPairing) {
+  const now: DeviceNow = {
+    pairing: (await callJsonRpc(page, "getCloudPairingState")) as DeviceNow["pairing"],
+    enrollment: (await callJsonRpc(page, "getCloudEnrollmentState")) as DeviceNow["enrollment"],
+    cloud: (await callJsonRpc(page, "getCloudState")) as DeviceNow["cloud"],
+    extraCA: (await callJsonRpc(page, "getExtraCA")) as DeviceNow["extraCA"],
+  };
+  for (const { method, params } of pairingCleanup(own, now)) {
+    await callJsonRpc(page, method, params);
+  }
 }
 
 function startTestCloud(host: string, dir: string): Promise<{ server: Server; ca: string }> {
@@ -77,7 +97,8 @@ function startTestCloud(host: string, dir: string): Promise<{ server: Server; ca
   const key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"];
   writeFileSync(
     file("ca.cnf"),
-    "[req]\ndistinguished_name=dn\nx509_extensions=ca\nprompt=no\n[dn]\nCN=JetKVM pairing test CA\n" +
+    "[req]\ndistinguished_name=dn\nx509_extensions=ca\nprompt=no\n[dn]\n" +
+      `CN=${TEST_CA_NAME}\n` +
       "[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n",
   );
   writeFileSync(
@@ -136,6 +157,16 @@ test.describe("enrollment by address", { tag: "@enrollment-by-address" }, () => 
     expect(["", "noPassword", "password"]).toContain(info.authMode);
   });
 
+  test("only a device that was never set up gives the setup page the code", async ({ request }) => {
+    const { authMode } = await pairingInfo(request);
+    const response = await request.get("/cloud/pairing/local");
+    expect(response.status()).toBe(authMode === "" ? 200 : 404);
+    if (authMode === "") {
+      const state = (await response.json()) as PairingState;
+      expect(["idle", "pending"]).toContain(state.status);
+    }
+  });
+
   test.describe("on a device that may be paired", () => {
     test.skip(!allowed, "starts a pairing: set JETKVM_ALLOW_PAIRING=1 to run it");
 
@@ -150,9 +181,10 @@ test.describe("enrollment by address", { tag: "@enrollment-by-address" }, () => 
 
     test("wrong codes end the pairing and change nothing", async ({ page }) => {
       test.setTimeout(120_000);
-      const cloud = await callJsonRpc(page, "getCloudState");
-      const { pairingId, code } = await startPairing(page);
+      const cloud = (await callJsonRpc(page, "getCloudState")) as OwnPairing["before"];
+      const own: OwnPairing = { before: cloud };
       try {
+        const { pairingId, code } = await startPairing(page, own);
         const target = {
           pairingId,
           cloudApiUrl: "https://127.0.0.1:9",
@@ -174,7 +206,7 @@ test.describe("enrollment by address", { tag: "@enrollment-by-address" }, () => 
         expect((await pairingInfo(page.request)).pending).toBe(false);
         expect(await callJsonRpc(page, "getCloudState")).toEqual(cloud);
       } finally {
-        await callJsonRpc(page, "cancelCloudPairing");
+        await cleanUp(page, own);
       }
     });
 
@@ -186,23 +218,23 @@ test.describe("enrollment by address", { tag: "@enrollment-by-address" }, () => 
         extraCA.status !== "absent",
         "the device has an extra CA, which cannot be put back",
       );
-      const before = (await callJsonRpc(page, "getCloudState")) as { url: string; appUrl: string };
+      const before = (await callJsonRpc(page, "getCloudState")) as OwnPairing["before"];
+      const own: OwnPairing = { before };
 
       const dir = mkdtempSync(join(tmpdir(), "jetkvm-pairing-"));
       let server: Server | undefined;
-      let started = false;
       try {
         const cloud = await startTestCloud(cloudHost!, dir);
         server = cloud.server;
         const url = `https://${cloudHost}:${(server.address() as AddressInfo).port}`;
-        started = true;
-        const proof = await startPairing(page);
+        const proof = await startPairing(page, own);
         const target = { ...proof, cloudApiUrl: url, cloudAppUrl: url };
 
         const untrusted = await complete(page.request, target);
         expect(untrusted).toMatchObject({ status: 502, body: { error: "cloud_tls" } });
         expect(await callJsonRpc(page, "getCloudState")).toEqual(before);
 
+        own.cloudUrl = url;
         const paired = await complete(page.request, { ...target, extraCaPem: cloud.ca });
         expect(paired.status, JSON.stringify(paired.body)).toBe(200);
         expect(paired.body.userCode).toBe("BCDF-GHJK");
@@ -210,14 +242,10 @@ test.describe("enrollment by address", { tag: "@enrollment-by-address" }, () => 
         expect(await callJsonRpc(page, "getCloudState")).toMatchObject({ url, appUrl: url });
         expect(await callJsonRpc(page, "getCloudEnrollmentState")).toMatchObject({
           status: "pending",
+          byPairing: true,
         });
       } finally {
-        if (started) {
-          await callJsonRpc(page, "cancelCloudPairing");
-          await callJsonRpc(page, "cancelCloudEnrollment");
-          await callJsonRpc(page, "setCloudUrl", { apiUrl: before.url, appUrl: before.appUrl });
-          await callJsonRpc(page, "removeExtraCA");
-        }
+        await cleanUp(page, own);
         server?.closeAllConnections();
         server?.close();
         rmSync(dir, { recursive: true, force: true });

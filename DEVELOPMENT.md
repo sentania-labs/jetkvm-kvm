@@ -388,6 +388,12 @@ JETKVM_DEVICE_SSH=0 \
 ./node_modules/.bin/playwright test --no-deps --grep-invert '@ssh|@serial'
 ```
 
+On a device that is in use, keep `JETKVM_DEVICE_SSH=0` and leave
+`BASELINE_BINARY_PATH` unset, also for a spec that only reads. The global
+teardown resets the configuration of a device with a shell, and the global setup
+does when `BASELINE_BINARY_PATH` is set. `ui/e2e/enrollment-by-address.spec.ts`
+can then run on it: it undoes only what it did itself.
+
 `--no-deps` prevents excluded dependency projects from being added back to the
 selection. Choose exclusions for the available equipment and capabilities.
 H.265-specific assertions use `@h265`, custom EDID uses `@custom-edid`, and
