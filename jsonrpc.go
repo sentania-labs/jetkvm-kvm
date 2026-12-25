@@ -368,6 +368,10 @@ type DisplayScreen struct {
 }
 
 func rpcGetDisplayScreen() (*DisplayScreen, error) {
+	if nativeInstance == nil {
+		// The native process is not there yet, and no display with it.
+		return &DisplayScreen{}, nil
+	}
 	return &DisplayScreen{Screen: nativeInstance.UIGetCurrentScreen()}, nil
 }
 

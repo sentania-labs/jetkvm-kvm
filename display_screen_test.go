@@ -33,9 +33,13 @@ func TestGetDisplayScreenReturnsTheScreenOfTheDisplay(t *testing.T) {
 		t.Fatalf("getDisplayScreen needs the role %v, getDisplayRotation %v", got, want)
 	}
 
-	// An empty name is a display that has not started.
-	for _, screen := range []string{"home_screen", "console_screen", ""} {
+	// An empty name is a display that has not started. Before the native
+	// process is there the answer is the same, and not an error.
+	for _, screen := range []string{"home_screen", "console_screen", "", "no native process"} {
 		nativeInstance = &screenNative{screen: screen}
+		if screen == "no native process" {
+			nativeInstance, screen = nil, ""
+		}
 		result, err := callRPCHandler(zerolog.Nop(), handler, map[string]any{}, nil, nil)
 		if err != nil {
 			t.Fatalf("screen %q: %v", screen, err)
