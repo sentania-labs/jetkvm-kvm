@@ -530,9 +530,14 @@ func (m *cloudEnrollmentManager) pendLocked(session *cloudEnrollmentSession, sta
 	m.current = session
 	m.started = started
 	expiresAt := started.ExpiresAt
+	userCode := started.UserCode
+	if session.byPairing {
+		// Its cloud has the code. Nobody types it.
+		userCode = ""
+	}
 	m.setState(CloudEnrollmentState{
 		Status:     CloudEnrollmentPending,
-		UserCode:   started.UserCode,
+		UserCode:   userCode,
 		ExpiresAt:  &expiresAt,
 		ScreenSent: session.screenSent,
 		ByPairing:  session.byPairing,

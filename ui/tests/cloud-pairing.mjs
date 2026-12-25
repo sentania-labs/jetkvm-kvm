@@ -267,6 +267,14 @@ try {
     await page.getByText("access_pairing_adding").waitFor({ timeout: 5000 });
     assert.equal(await code.count(), 0, "no code for a pairing at work");
     assert.ok(!(await page.locator("#root").textContent()).includes("DFGH-JKLM"));
+
+    // The device gives no code at all.
+    await mountRoute(
+      { status: "pending" },
+      { status: "pending", byPairing: true, expiresAt: soon() },
+    );
+    await page.getByTestId("cloud-enrollment-by-pairing").waitFor({ timeout: 5000 });
+    assert.equal(await code.count(), 0, "no empty code either");
   });
 
   await check("the card says what the address is", async () => {

@@ -259,7 +259,6 @@ export const scenarios: Record<string, (state: DeviceState) => void> = {
     state.values.getCloudEnrollmentState = {
       status: "pending",
       byPairing: true,
-      userCode: "DFGH-JKLM",
       expiresAt: new Date(Date.now() + 872_000).toISOString(),
     };
   },

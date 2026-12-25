@@ -1021,3 +1021,12 @@ func TestCloudEnrollmentResumedPollsAreSpread(t *testing.T) {
 		}
 	}
 }
+
+func TestCloudEnrollmentOfAPairingHasNoCodeInTheState(t *testing.T) {
+	h := setupPairingTest(t, "noPassword")
+	h.expectPaired(h.complete(h.startProof()))
+	data, err := json.Marshal(rpcGetCloudEnrollmentState())
+	if err != nil || !strings.Contains(string(data), `"byPairing":true`) || strings.Contains(string(data), "userCode") {
+		t.Fatalf("the state is %s, %v", data, err)
+	}
+}

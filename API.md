@@ -243,6 +243,22 @@ write the list.
   screenshot, the web UI shows a border around the screen, the name of the
   token, and its last action.
 
+## Cloud enrollment
+
+`startCloudEnrollment` asks the cloud for a code. A person enters the code in
+the cloud to add the JetKVM.
+
+- The code can wait for up to 7 days. The cloud sets the time. The enrollment
+  continues after a restart of the JetKVM.
+- While it waits, a second call of `startCloudEnrollment` returns the same code.
+- While it waits, the cloud cannot add the same JetKVM by its address. The
+  JetKVM tells the cloud that an enrollment is pending. To add it by its
+  address, first call `cancelCloudEnrollment` or select **Cancel** on the page.
+- If `cancelCloudEnrollment` returns an error, the enrollment ended, but the
+  JetKVM could not remove it from its storage. It can return after a restart.
+- `getCloudEnrollmentState` gives no `userCode` when `byPairing` is true. Then
+  the cloud adds the JetKVM by its address, and nobody enters a code.
+
 ## Security
 
 - The JetKVM stores a hash of each token. It cannot show a token again.
