@@ -29,19 +29,18 @@ in file name order after the PRs are merged. A patch that does not apply fails
 the run and publishes nothing. Their SHA-256s are part of the inputs hash and
 are listed in the release notes.
 
-Today there are thirteen: `0001` to `0007`, `0011` to `0014`, `0016` and
-`0017`. The numbers `0008` to `0010` were three USB
-reconnect patches, taken out again until there is more data on the fault they
-were written for, and `0015` is kept for the screen RPC that is not in yet; the
-numbers are not reused.
+Today there are fourteen: `0001` to `0007`, `0011` to `0014` and `0016` to
+`0018`. The numbers `0008` to `0010` were three USB reconnect patches, taken out
+again until there is more data on the fault they were written for, and `0015`
+is kept for the screen RPC that is not in yet; the numbers are not reused.
 `0002` needs `0001`, `0003` needs PR 1944 from `overlay-prs.txt`, `0004`
 needs `0003`, `0005` needs `0003` and `0004`, `0006` needs `0002`, `0003` and
 `0004`, `0007` needs `0006`, `0011` needs `0003`, `0004` and `0005`,
 `0012` needs `0003`, `0004` and `0005`, `0013` needs `0002` and `0006`
 (only because they change the same UI lab files), `0014` needs `0012`
 and `0005`, `0016` needs `0013`, `0012` and `0005` (the display's screens are
-numbered in that order), and `0017` needs `0013` and `0016`; apart from that
-each is droppable on its own.
+numbered in that order), `0017` needs `0013` and `0016`, and `0018` needs
+`0017`; apart from that each is droppable on its own.
 
 `0001` lets the app trust an optional extra CA file,
 `/userdata/jetkvm/extra-ca.pem` (PEM, one or more CA certificates). They are
@@ -290,6 +289,13 @@ the version string; a stock extension shows no values. A question about the
 values never delays a power command by more than 600 ms. Times are the KVM's
 and are lost with a restart of the app. Its end-to-end tests use `@dc-values`.
 It needs `0013`, whose link and panel it extends, and `0016`.
+
+`0018` keeps the readings of the DC power extension: each one for an hour in
+memory, and 10 second buckets for 30 days in one file under `/userdata` (at
+most 12.9 MiB, written every 3 minutes). `GET /api/dc-power/history` and
+`getDCPowerHistory` return them. A factory reset removes the file. Its
+end-to-end tests use `@dc-history`. It needs `0017` (same documents and RPC
+table).
 
 To drop a patch, delete its file (or all of them to remove the fork's only
 code). To add or refresh one, commit it on top of upstream `dev`, the
