@@ -41,6 +41,7 @@ func hwReboot(force bool, postRebootAction *ota.PostRebootAction, delay time.Dur
 
 	// The secret of a pending enrollment does not outlive the reboot. Nobody should approve it after that.
 	cloudEnrollment.cancel()
+	cloudPairing.cancel()
 
 	writeJSONRPCEvent("willReboot", postRebootAction, currentSession)
 	requestedAt := time.Now()

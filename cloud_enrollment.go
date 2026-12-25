@@ -71,6 +71,9 @@ type cloudEnrollmentSession struct {
 	expiresAt time.Time
 	// screenSent is set when the cloud took the start that carried an image.
 	screenSent bool
+	// quiet keeps the user code off the built-in display: the cloud that paired the device
+	// claims the enrollment by itself, nobody enters the code.
+	quiet bool
 }
 
 type cloudEnrollmentManager struct {
@@ -88,10 +91,38 @@ type cloudEnrollmentManager struct {
 
 var cloudEnrollment cloudEnrollmentManager
 
+var (
+	errCloudEnrollmentPending   = errors.New("an enrollment is waiting for approval")
+	errCloudEnrollmentCancelled = errors.New("enrollment was cancelled")
+	errCloudEnrollmentAdopted   = errors.New("device is already adopted by a cloud account")
+	errCloudEnrollmentPairing   = errors.New("a pairing started from a cloud is pending")
+	errCloudRedirected          = errors.New("the cloud redirected the request")
+)
+
+// pairedCloudEnrollment is an enrollment that a pairing starts (see cloud_pairing.go). It
+// goes to a cloud that is not the configured one yet.
+type pairedCloudEnrollment struct {
+	// ctx ends the start, not the enrollment that comes from it.
+	ctx      context.Context
+	cloudURL string
+	// nonce goes back to the cloud in the request, and nowhere else: the cloud finds the
+	// enrollment of its own call by it.
+	nonce string
+	// transport reaches the cloud before its CA is stored. nil is the usual one.
+	transport http.RoundTripper
+	// commit stores the cloud in the config. It runs once the cloud took the request, with
+	// localAccessMu and the lock of the manager held. When it fails nothing is stored.
+	commit func() error
+}
+
 // cloudEnrollmentPost sends one JSON request to the cloud and decodes a 2xx answer into out.
 // It returns the status code. The body of an error answer is not read, and with a nil out no
 // body is read at all.
 func cloudEnrollmentPost(ctx context.Context, cloudURL string, path string, body any, out any) (int, error) {
+	return cloudEnrollmentPostVia(ctx, cloudTransport(), cloudURL, path, body, out)
+}
+
+func cloudEnrollmentPostVia(ctx context.Context, transport http.RoundTripper, cloudURL string, path string, body any, out any) (int, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return 0, fmt.Errorf("failed to encode the request: %w", err)
@@ -104,10 +135,11 @@ func cloudEnrollmentPost(ctx context.Context, cloudURL string, path string, body
 	req.Header.Set("Content-Type", "application/json")
 
 	client := &http.Client{
-		Timeout: CloudAPIRequestTimeout,
+		Transport: transport,
+		Timeout:   CloudAPIRequestTimeout,
 		// The request carries the enrollment secret. It goes to the configured cloud only.
 		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return errors.New("the cloud redirected the request")
+			return errCloudRedirected
 		},
 	}
 	resp, err := client.Do(req)
@@ -151,6 +183,15 @@ func (m *cloudEnrollmentManager) setState(state CloudEnrollmentState) {
 // start asks the cloud for an enrollment. With sendScreen it adds an image of the connected
 // computer's screen, when there is one.
 func (m *cloudEnrollmentManager) start(sendScreen bool) (CloudEnrollmentStart, error) {
+	// Refused here as well as below, so it does not wait for the cloud of the pairing.
+	if cloudPairing.pending() {
+		return CloudEnrollmentStart{}, errCloudEnrollmentPairing
+	}
+	return m.startWith(sendScreen, nil)
+}
+
+// startWith is start, for the configured cloud or for the one of a pairing.
+func (m *cloudEnrollmentManager) startWith(sendScreen bool, paired *pairedCloudEnrollment) (CloudEnrollmentStart, error) {
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
 
@@ -162,9 +203,29 @@ func (m *cloudEnrollmentManager) start(sendScreen bool) (CloudEnrollmentStart, e
 		started := m.started
 		m.mu.Unlock()
 		localAccessMu.Unlock()
+		if paired != nil {
+			return CloudEnrollmentStart{}, errCloudEnrollmentPending
+		}
 		return started, nil
 	}
-	cloudURL := config.CloudURL
+	cloudURL, transport := config.CloudURL, cloudTransport()
+	var refused error
+	switch {
+	case paired == nil && cloudPairing.pending():
+		refused = errCloudEnrollmentPairing
+	case paired != nil && paired.ctx.Err() != nil:
+		refused = errCloudEnrollmentCancelled
+	case paired != nil:
+		cloudURL = paired.cloudURL
+		if paired.transport != nil {
+			transport = paired.transport
+		}
+	}
+	if refused != nil {
+		m.mu.Unlock()
+		localAccessMu.Unlock()
+		return CloudEnrollmentStart{}, refused
+	}
 	if cloudURL == "" {
 		m.mu.Unlock()
 		localAccessMu.Unlock()
@@ -173,7 +234,7 @@ func (m *cloudEnrollmentManager) start(sendScreen bool) (CloudEnrollmentStart, e
 	if config.CloudToken != "" {
 		m.mu.Unlock()
 		localAccessMu.Unlock()
-		return CloudEnrollmentStart{}, errors.New("device is already adopted by a cloud account")
+		return CloudEnrollmentStart{}, errCloudEnrollmentAdopted
 	}
 
 	raw := make([]byte, 32)
@@ -186,7 +247,12 @@ func (m *cloudEnrollmentManager) start(sendScreen bool) (CloudEnrollmentStart, e
 	secretHash := sha256.Sum256([]byte(secret))
 
 	ctx, cancel := context.WithCancel(context.Background())
-	session := &cloudEnrollmentSession{cloudURL: cloudURL, secret: secret, cancel: cancel}
+	session := &cloudEnrollmentSession{cloudURL: cloudURL, secret: secret, cancel: cancel, quiet: paired != nil}
+	// The pairing can end the start. Once the start has its answer it cannot any more.
+	detach := func() bool { return true }
+	if paired != nil {
+		detach = context.AfterFunc(paired.ctx, cancel)
+	}
 	// Cancel can stop the start while the cloud request is in flight.
 	m.current = session
 	m.setState(CloudEnrollmentState{Status: CloudEnrollmentIdle})
@@ -202,15 +268,23 @@ func (m *cloudEnrollmentManager) start(sendScreen bool) (CloudEnrollmentStart, e
 		"deviceId":   GetDeviceID(),
 		"secretHash": hex.EncodeToString(secretHash[:]),
 	}
+	if paired != nil {
+		request["pairingNonce"] = paired.nonce
+	}
 	if sendScreen {
 		// The image is taken now, so the user sees what the computer shows at this request.
 		// Without an image the enrollment goes on.
-		if screen := cloudEnrollmentScreen(ctx); screen != "" {
+		screenCtx, endWait := ctx, context.CancelFunc(func() {})
+		if paired != nil {
+			screenCtx, endWait = context.WithTimeout(ctx, cloudPairingCaptureWait)
+		}
+		if screen := cloudEnrollmentScreen(screenCtx); screen != "" {
 			request["screen"] = screen
 		}
+		endWait()
 	}
 	_, screenSent := request["screen"]
-	status, err := cloudEnrollmentPost(ctx, cloudURL, "/devices/enrollments", request, &created)
+	status, err := cloudEnrollmentPostVia(ctx, transport, cloudURL, "/devices/enrollments", request, &created)
 
 	if err == nil {
 		switch {
@@ -225,12 +299,34 @@ func (m *cloudEnrollmentManager) start(sendScreen bool) (CloudEnrollmentStart, e
 		}
 	}
 
+	if paired != nil {
+		// Storing the cloud changes the config.
+		localAccessMu.Lock()
+		defer localAccessMu.Unlock()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.current != session {
+	attached := detach()
+	if m.current != session || !attached {
 		// Cancelled, or the cloud URL changed, while the request was in flight.
 		cancel()
-		return CloudEnrollmentStart{}, errors.New("enrollment was cancelled")
+		if m.current == session {
+			m.current = nil
+		}
+		if paired != nil {
+			// The cloud may have taken the request although its answer did not arrive.
+			expiresAt := created.ExpiresAt
+			if err != nil {
+				expiresAt = time.Now().Add(cloudEnrollmentWithdrawTimeout)
+			}
+			m.withdraw(transport, session, expiresAt)
+		}
+		return CloudEnrollmentStart{}, errCloudEnrollmentCancelled
+	}
+	if err == nil && paired != nil {
+		if err = paired.commit(); err != nil {
+			m.withdraw(transport, session, created.ExpiresAt)
+		}
 	}
 	if err != nil {
 		cancel()
@@ -286,14 +382,36 @@ func (m *cloudEnrollmentManager) cancel() {
 		m.current = nil
 		// Only an enrollment that has a code and has not ended is known to the cloud as pending.
 		if m.state.Status == CloudEnrollmentPending && time.Now().Before(session.expiresAt) {
-			m.withdrawals.Add(1)
-			go func() {
-				defer m.withdrawals.Done()
-				withdrawCloudEnrollment(session.cloudURL, session.secret, session.expiresAt)
-			}()
+			m.withdraw(cloudTransport(), session, session.expiresAt)
 		}
 	}
 	m.setState(CloudEnrollmentState{Status: CloudEnrollmentIdle})
+}
+
+// withdraw tells the cloud in the background that the enrollment is given up.
+func (m *cloudEnrollmentManager) withdraw(transport http.RoundTripper, session *cloudEnrollmentSession, expiresAt time.Time) {
+	m.withdrawals.Add(1)
+	go func() {
+		defer m.withdrawals.Done()
+		withdrawCloudEnrollmentVia(transport, session.cloudURL, session.secret, expiresAt)
+	}()
+}
+
+// busy reports that an enrollment is waiting for approval or is being asked for.
+func (m *cloudEnrollmentManager) busy() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.current != nil
+}
+
+// displayCode is the user code the built-in display has to show, or "".
+func (m *cloudEnrollmentManager) displayCode() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.state.Status != CloudEnrollmentPending || (m.current != nil && m.current.quiet) {
+		return ""
+	}
+	return m.state.UserCode
 }
 
 // withdrawCloudEnrollment tells the cloud that the device has given up a pending enrollment, so
@@ -302,6 +420,10 @@ func (m *cloudEnrollmentManager) cancel() {
 // is only logged, without the cloud's text. An enrollment that has expired by now is gone at
 // the cloud too, so nothing is sent for it.
 func withdrawCloudEnrollment(cloudURL string, secret string, expiresAt time.Time) {
+	withdrawCloudEnrollmentVia(cloudTransport(), cloudURL, secret, expiresAt)
+}
+
+func withdrawCloudEnrollmentVia(transport http.RoundTripper, cloudURL string, secret string, expiresAt time.Time) {
 	if !time.Now().Before(expiresAt) {
 		return
 	}
@@ -309,7 +431,7 @@ func withdrawCloudEnrollment(cloudURL string, secret string, expiresAt time.Time
 	ctx, cancel := context.WithTimeout(context.Background(), cloudEnrollmentWithdrawTimeout)
 	defer cancel()
 
-	status, err := cloudEnrollmentPost(ctx, cloudURL, "/devices/enrollments/cancel", map[string]string{
+	status, err := cloudEnrollmentPostVia(ctx, transport, cloudURL, "/devices/enrollments/cancel", map[string]string{
 		"deviceId": GetDeviceID(),
 		"secret":   secret,
 	}, nil)

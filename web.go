@@ -189,6 +189,12 @@ func setupRouter() *gin.Engine {
 	// We use this to setup the device in the welcome page
 	r.POST("/device/setup", jsonBodyMiddleware(), handleSetup)
 
+	// A cloud pairs the device by its address. The caller proves that it may with the code
+	// on the device or with the local password (see cloud_pairing.go).
+	r.GET("/cloud/pairing", handleCloudPairingInfo)
+	r.POST("/cloud/pairing/start", jsonBodyMiddleware(), handleCloudPairingStart)
+	r.POST("/cloud/pairing/complete", jsonBodyMiddleware(), handleCloudPairingComplete)
+
 	// A Prometheus metrics endpoint.
 	// Requires auth (cookie or basic auth) when password mode is enabled,
 	// open when localAuthMode is noPassword (consistent with other endpoints).
@@ -857,10 +863,19 @@ func handleCreatePassword(c *gin.Context) {
 		return
 	}
 
+	localAccessMu.Lock()
+	defer localAccessMu.Unlock()
+	if config.LocalAuthMode != "noPassword" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Password mode is not enabled"})
+		return
+	}
+
 	config.HashedPassword = string(hashedPassword)
 	token := uuid.New().String()
 	setLocalAuthToken(token)
 	config.LocalAuthMode = "password"
+	// From here on a pairing needs the password. A code that is up is worth nothing.
+	cloudPairing.cancel()
 	if err := SaveConfig(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save configuration"})
 		return
@@ -1026,8 +1041,7 @@ func handleSetup(c *gin.Context) {
 		return
 	}
 
-	config.LocalAuthMode = req.LocalAuthMode
-
+	hashedPassword := ""
 	if req.LocalAuthMode == "password" {
 		if req.Password == "" {
 			passwordRateLimiter.RecordFailure(ip)
@@ -1047,23 +1061,35 @@ func handleSetup(c *gin.Context) {
 		}
 
 		// Hash the password
-		hashedPassword, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+		hashed, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to hash password"})
 			return
 		}
+		hashedPassword = string(hashed)
+	}
 
-		config.HashedPassword = string(hashedPassword)
+	// A pairing can set the device up too. The first one that gets here does it.
+	localAccessMu.Lock()
+	defer localAccessMu.Unlock()
+	if config.LocalAuthMode != "" || config.HashedPassword != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Device is already set up"})
+		return
+	}
+
+	config.LocalAuthMode = req.LocalAuthMode
+	config.HashedPassword = hashedPassword
+	if req.LocalAuthMode == "password" {
 		token := uuid.New().String()
 		setLocalAuthToken(token)
 
 		// Set the cookie
 		setLocalAuthCookie(c, token)
 	} else {
-		// For noPassword mode, ensure the password field is empty
-		config.HashedPassword = ""
 		setLocalAuthToken("")
 	}
+	// A pairing that was started before the setup does not go on after it.
+	cloudPairing.cancel()
 
 	err := SaveConfig()
 	if err != nil {

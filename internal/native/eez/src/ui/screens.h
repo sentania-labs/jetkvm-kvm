@@ -123,6 +123,7 @@ typedef struct _objects_t {
     lv_obj_t *obj3;
     lv_obj_t *cloud_enrollment_header;
     lv_obj_t *cloud_enrollment_container;
+    lv_obj_t *cloud_enrollment_headline;
     lv_obj_t *cloud_enrollment_host;
     lv_obj_t *cloud_enrollment_code;
     lv_obj_t *console_header;

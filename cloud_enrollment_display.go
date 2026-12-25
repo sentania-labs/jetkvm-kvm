@@ -9,9 +9,16 @@ import (
 )
 
 const (
-	cloudEnrollmentPage      = "cloud_enrollment_screen"
-	cloudEnrollmentCodeLabel = "cloud_enrollment_code"
-	cloudEnrollmentHostLabel = "cloud_enrollment_host"
+	cloudEnrollmentPage          = "cloud_enrollment_screen"
+	cloudEnrollmentCodeLabel     = "cloud_enrollment_code"
+	cloudEnrollmentHostLabel     = "cloud_enrollment_host"
+	cloudEnrollmentHeadlineLabel = "cloud_enrollment_headline"
+
+	// The line under the headline is the host of the cloud, or the address that asked
+	// for a pairing. The display has no cloud to name for a pairing: the configured one
+	// is not the one that asked.
+	cloudEnrollmentHeadline = "Enter this code at"
+	cloudPairingHeadline    = "Cloud code, asked by"
 )
 
 // cloudEnrollmentScreenFrom are the screens the enrollment page may replace. A page that
@@ -55,7 +62,20 @@ func cloudEnrollmentDisplayHost() string {
 	return ""
 }
 
-// updateCloudEnrollmentDisplay shows the user code while an enrollment waits for approval
+// cloudEnrollmentDisplayContent is what the page has to show. Without a code there is
+// nothing to show. An enrollment and a pairing are never pending at the same time.
+func cloudEnrollmentDisplayContent() (code, headline, line string) {
+	if code := cloudEnrollment.displayCode(); code != "" {
+		return code, cloudEnrollmentHeadline, cloudEnrollmentDisplayHost()
+	}
+	if state := cloudPairing.getState(); state.Code != "" {
+		return state.Code, cloudPairingHeadline, state.AskedBy
+	}
+	return "", "", ""
+}
+
+// updateCloudEnrollmentDisplay shows the user code while an enrollment waits for approval,
+// or the code of a pending pairing,
 // and returns to the main screen when it ends. It shows the page once for each code, so a
 // user who leaves the page is not brought back to it.
 //
@@ -69,17 +89,15 @@ func updateCloudEnrollmentDisplay() {
 	// A touch after this point gets its own look at the page.
 	cloudEnrollmentTouchQueued.Store(false)
 
-	userCode := ""
-	if state := cloudEnrollment.getState(); state.Status == CloudEnrollmentPending {
-		userCode = state.UserCode
-	}
+	userCode, headline, line := cloudEnrollmentDisplayContent()
 	if userCode == "" {
 		endCloudEnrollmentDisplay()
 		return
 	}
 
 	// The host is read again on every update: the URL can change while the code is pending.
-	nativeInstance.UpdateLabelIfChanged(cloudEnrollmentHostLabel, cloudEnrollmentDisplayHost())
+	nativeInstance.UpdateLabelIfChanged(cloudEnrollmentHeadlineLabel, headline)
+	nativeInstance.UpdateLabelIfChanged(cloudEnrollmentHostLabel, line)
 
 	// The screen is read before the label is set. When the label then turns out to be
 	// unchanged, both answers came from the process that showed the page.

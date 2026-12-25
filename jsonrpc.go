@@ -850,6 +850,7 @@ var factoryResetPaths = []string{
 func beginConfigDiscard() func() {
 	localAccessMu.Lock()
 	cloudEnrollment.cancel()
+	cloudPairing.cancel()
 	return localAccessMu.Unlock
 }
 
@@ -1672,6 +1673,8 @@ var rpcHandlers = map[string]RPCHandler{
 	"startCloudEnrollment":       {Func: rpcStartCloudEnrollment, OptionalParams: []string{"sendScreen"}},
 	"getCloudEnrollmentState":    {Func: rpcGetCloudEnrollmentState},
 	"cancelCloudEnrollment":      {Func: rpcCancelCloudEnrollment},
+	"getCloudPairingState":       {Func: rpcGetCloudPairingState, Role: APIRoleWebUI},
+	"cancelCloudPairing":         {Func: rpcCancelCloudPairing, Role: APIRoleWebUI},
 	"getCloudState":              {Func: rpcGetCloudState},
 	"getNetworkState":            {Func: rpcGetNetworkState},
 	"getNetworkSettings":         {Func: rpcGetNetworkSettings},

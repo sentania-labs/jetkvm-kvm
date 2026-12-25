@@ -296,7 +296,7 @@ func handleCloudRegister(c *gin.Context) {
 		return
 	}
 
-	client := &http.Client{Timeout: CloudAPIRequestTimeout}
+	client := &http.Client{Transport: cloudTransport(), Timeout: CloudAPIRequestTimeout}
 
 	apiReq, err := http.NewRequest(http.MethodPost, config.CloudURL+"/devices/token", bytes.NewBuffer(jsonPayload))
 	if err != nil {
@@ -343,7 +343,8 @@ func handleCloudRegister(c *gin.Context) {
 	}
 
 	issuer := oidcIssuerOrGoogle(tokenResp.OIDCIssuer)
-	provider, err := oidc.NewProvider(c, issuer)
+	oidcCtx := withCloudTransport(c)
+	provider, err := oidc.NewProvider(oidcCtx, issuer)
 	if err != nil {
 		cloudLogger.Error().Err(err).Str("issuer", issuer).Msg("failed to initialize OIDC provider")
 		c.JSON(500, gin.H{"error": "Failed to initialize OIDC provider " + issuer})
@@ -355,7 +356,7 @@ func handleCloudRegister(c *gin.Context) {
 	}
 
 	verifier := provider.Verifier(oidcConfig)
-	idToken, err := verifier.Verify(c, req.OidcGoogle)
+	idToken, err := verifier.Verify(oidcCtx, req.OidcGoogle)
 	if err != nil {
 		cloudLogger.Warn().Err(err).Msg("OIDC token verification failed")
 		c.JSON(400, gin.H{"error": "Invalid OIDC token"})
@@ -376,6 +377,7 @@ func adoptCloudRegistration(secretToken string, googleIdentity string, oidcIssue
 	localAccessMu.Lock()
 	defer localAccessMu.Unlock()
 	cloudEnrollment.cancel()
+	cloudPairing.cancel()
 	return storeCloudCredential(secretToken, googleIdentity, oidcIssuer)
 }
 
@@ -449,6 +451,7 @@ func runWebsocketClient() error {
 
 	defer cancelDial()
 	c, resp, err := websocket.Dial(dialCtx, wsURL.String(), &websocket.DialOptions{
+		HTTPClient: cloudWebsocketClient(),
 		HTTPHeader: header,
 		OnPingReceived: func(ctx context.Context, payload []byte) bool {
 			scopedLogger.Debug().Bytes("payload", payload).Int("length", len(payload)).Msg("ping frame received")
@@ -509,6 +512,7 @@ func runWebsocketClient() error {
 func authenticateSession(ctx context.Context, c *websocket.Conn, req WebRTCSessionRequest) error {
 	oidcCtx, cancelOIDC := context.WithTimeout(ctx, CloudOidcRequestTimeout)
 	defer cancelOIDC()
+	oidcCtx = withCloudTransport(oidcCtx)
 	provider, err := oidc.NewProvider(oidcCtx, oidcIssuerOrGoogle(config.CloudOIDCIssuer))
 	if err != nil {
 		_ = wsjson.Write(context.Background(), c, gin.H{
@@ -651,7 +655,7 @@ func removeDeviceFromCloud(cloudURL string, cloudToken string) error {
 	}
 
 	req.Header.Set("Authorization", "Bearer "+cloudToken)
-	client := &http.Client{Timeout: CloudAPIRequestTimeout}
+	client := &http.Client{Transport: cloudTransport(), Timeout: CloudAPIRequestTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to send deregister request: %w", err)

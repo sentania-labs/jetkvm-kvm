@@ -447,10 +447,12 @@ go test -run TestAPIReferenceIsCurrent -update-api-reference .
 
 | Method | Parameters | Result |
 |---|---|---|
+| `cancelCloudPairing` |  |  |
 | `checkExtraCA` | `pem`: string | object |
 | `createApiToken` | `name`: string, `role`: string, `client`: string, `expiresInDays?`: number | object |
 | `emitTestLog` | `level`: string |  |
 | `getApiAccess` |  | object |
+| `getCloudPairingState` |  | object |
 | `getExtraCA` |  | object |
 | `getLocalAccess` |  | object |
 | `removeExtraCA` |  | object |

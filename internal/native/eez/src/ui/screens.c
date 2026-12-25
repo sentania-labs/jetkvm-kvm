@@ -2739,7 +2739,9 @@ void create_screen_cloud_enrollment_screen() {
                             {
                                 lv_obj_t *parent_obj = obj;
                                 {
+                                    // CloudEnrollmentHeadline
                                     lv_obj_t *obj = lv_label_create(parent_obj);
+                                    objects.cloud_enrollment_headline = obj;
                                     lv_obj_set_pos(obj, 0, 0);
                                     lv_obj_set_size(obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
                                     add_style_info_headline_label(obj);

@@ -10028,7 +10028,7 @@
                           },
                           "timeline": [],
                           "eventHandlers": [],
-                          "identifier": "",
+                          "identifier": "CloudEnrollmentHeadline",
                           "leftUnit": "px",
                           "topUnit": "px",
                           "widthUnit": "content",

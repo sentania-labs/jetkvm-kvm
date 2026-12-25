@@ -69,6 +69,7 @@ func Main() {
 	// NetBird uses the system pool for gRPC and relay connections. On devices
 	// without an OS certificate bundle, use the same roots as the HTTP client.
 	// This comes before anything that can make an HTTP request.
+	recoverCloudPairing()
 	installRootCAs()
 
 	go runWatchdog()
