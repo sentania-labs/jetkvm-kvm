@@ -105,6 +105,7 @@ tail -f /userdata/jetkvm/last.log
 ├── cmd/                      # Command line main
 ├── internal/                 # Internal Go packages
 │   ├── confparser/           # Configuration file implementation
+│   ├── dchistory/            # Past readings of the DC power extension
 │   ├── hidrpc/               # HIDRPC implementation for HID devices (keyboard, mouse, etc.)
 │   ├── keyboard/             # Keyboard layouts (layouts/*.json) and macro key codes
 │   ├── logging/              # Logging implementation
@@ -405,6 +406,12 @@ set up or is password protected, and change no access setting. Run them with
 `JETKVM_DEVICE_SSH=0` and without `BASELINE_BINARY_PATH` on a device whose
 configuration must be kept: with a device shell the suite's global teardown
 deletes the configuration, whichever tests were selected.
+
+The history of the DC power extension's readings uses `@dc-history`. Those
+tests only read. They skip unless the DC power extension is the active
+extension and sends readings, and the test of the stored buckets also needs the
+app to have run for more than 3 minutes. The remarks above about the global
+teardown apply to them too.
 
 Host suites require no-password access. If the device is protected, disable
 protection before running them; host-suite setup no longer deletes configuration
